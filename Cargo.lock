@@ -824,6 +824,7 @@ dependencies = [
  "crossterm",
  "dialoguer",
  "is-root",
+ "libc",
  "pcap",
  "ratatui",
 ]
