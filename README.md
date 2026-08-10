@@ -1,8 +1,8 @@
-# packet-tool
+# Pktbite
 
 **A fast terminal packet console for live debugging.**
 
-`packet-tool` is a Rust TUI sniffer aimed at quick triage over SSH or a local terminal. It is **not** a Wireshark replacement. It prioritizes a responsive live view, bounded memory, readable summaries, and easy handoff to deeper tools via pcap.
+`Pktbite` is a Rust TUI quick triage over SSH or a local terminal. 
 
 ```text
 #     time        iface    proto   len   source                → destination             info
@@ -19,9 +19,9 @@
 | **tcpdump** | Everywhere, scriptable | Hard to browse live |
 | **Wireshark** | Deepest analysis | Heavy RAM/GUI; awkward on servers |
 | **termshark** | Wireshark-in-terminal | Depends on tshark; heavier stack |
-| **packet-tool** | Live TUI, fixed memory, simple filters | Shallow decode by design |
+| **pktbite** | Live TUI, fixed memory, simple filters | Shallow decode by design |
 
-Use **packet-tool** to answer “what is talking right now?”, then export a pcap when you need full dissection.
+Use **pktbite** to answer “what is talking right now?”, then export a pcap when you need full dissection.
 
 ---
 
@@ -87,12 +87,12 @@ sudo pacman -S libpcap
 ## Build
 
 ```bash
-git clone <repo-url> packet-tool
-cd packet-tool
+git clone <repo-url> pktbite
+cd pktbite
 cargo build --release
 ```
 
-Binary: `./target/release/packet-tool`
+Binary: `./target/release/pktbite`
 
 ```bash
 cargo test
@@ -106,7 +106,7 @@ cargo run -- --help
 ### Quick start (interactive)
 
 ```bash
-sudo ./target/release/packet-tool
+sudo ./target/release/pktbite
 ```
 
 You will be prompted for:
@@ -117,25 +117,25 @@ You will be prompted for:
 
 ```bash
 # Single interface + BPF (skips preset menu)
-sudo packet-tool --iface eth0 --filter "port 53"
+sudo pktbite --iface eth0 --filter "port 53"
 
 # Multiple interfaces
-sudo packet-tool --iface eth0 --iface lo
-sudo packet-tool --multi
+sudo pktbite --iface eth0 --iface lo
+sudo pktbite --multi
 
 # Larger ring buffer + continuous pcap write
-sudo packet-tool --iface eth0 --buffer-size 50000 --write /tmp/live.pcap
+sudo pktbite --iface eth0 --buffer-size 50000 --write /tmp/live.pcap
 
 # All traffic, no filter prompt
-sudo packet-tool --iface eth0 --no-filter-prompt
+sudo pktbite --iface eth0 --no-filter-prompt
 
 # Offline analysis (no root)
-packet-tool --read ./capture.pcap
+pktbite --read ./capture.pcap
 
 # List interfaces
-sudo packet-tool --list-devices
+sudo pktbite --list-devices
 
-packet-tool --help
+pktbite --help
 ```
 
 ### CLI reference
@@ -294,7 +294,7 @@ src/
 While capturing, the in-memory ring holds the newest packets for the TUI. When it fills, older packets are written under:
 
 ```text
-./.packet-tool-spill-<timestamp>-<pid>/spill-XXXXXX.pcap
+./.pktbite-spill-<timestamp>-<pid>/spill-XXXXXX.pcap
 ```
 
 | Policy | Behavior |
@@ -311,9 +311,7 @@ Header status shows `spill:` packet counts and on-disk size.
 
 ## Design principles
 
-1. **Memory is a feature** — never keep unbounded fully dissected history.
-2. **Live UX is first-class** — follow, pause, rejoin live without freezing.
-3. **Filters should be forgiving** — presets + simple display language; BPF for power users.
+4. **Filters should be forgiving** — presets + simple display language; BPF for power users.
 4. **Interop over completeness** — pcap in/out instead of reimplementing Wireshark.
 5. **Server-native** — works over SSH, no GUI, predictable keys, clean terminal restore.
 
@@ -345,16 +343,7 @@ Header status shows `spill:` packet counts and on-disk size.
 
 ## License
 
-See repository license file if present; otherwise treat as unlicensed private code until one is added.
-
 ---
-
-## Roadmap ideas
-
-- Mid-session capture-filter reapply  
-- Configurable list columns  
-- SSH remote ingest (`ssh host tcpdump -w -`)  
-- Selection-only export and packet marks  
 
 Contributions and issue reports welcome once the project is published.
 This project is build by AI. but It’s quite useful, so I’m releasing it for others to use.
