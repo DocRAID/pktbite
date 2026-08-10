@@ -357,4 +357,5 @@ See repository license file if present; otherwise treat as unlicensed private co
 - Selection-only export and packet marks  
 
 Contributions and issue reports welcome once the project is published.
-This project is build by AI. but 
+This project is build by AI. but It’s quite useful, so I’m releasing it for others to use.
+
