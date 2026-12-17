@@ -8,3 +8,4 @@ pub mod model;
 pub mod pcap_io;
 pub mod profile;
 pub mod spill;
+pub mod stream;
