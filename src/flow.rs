@@ -1,0 +1,524 @@
+//! Passive analysis. Totals cover the complete capture, even after a tuple,
+//! endpoint, interface or finding leaves its bounded working set.
+mod table;
+mod tcp;
+#[cfg(test)]
+mod tests;
+
+use crate::model::*;
+use std::collections::VecDeque;
+use std::fmt::Write;
+use std::net::IpAddr;
+use std::sync::Arc;
+use table::Table;
+use tcp::Connection;
+
+const SECOND: u64 = 1_000_000_000;
+const HISTORY: usize = 60;
+const RATE_SLICES: usize = 100;
+const DNS_PENDING: usize = 32;
+const DNS_TIMEOUT: u64 = 30 * SECOND;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Traffic {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+impl Traffic {
+    fn add(&mut self, bytes: u64) {
+        self.packets += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Directions {
+    pub inbound: Traffic,
+    pub outbound: Traffic,
+    pub local: Traffic,
+    pub unknown: Traffic,
+}
+
+impl Directions {
+    fn add(&mut self, direction: Direction, bytes: u64) {
+        match direction {
+            Direction::Inbound => &mut self.inbound,
+            Direction::Outbound => &mut self.outbound,
+            Direction::Local => &mut self.local,
+            Direction::Unknown => &mut self.unknown,
+        }
+        .add(bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Latency {
+    pub samples: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    pub last_ns: u64,
+    sum_ns: u128,
+}
+
+impl Latency {
+    fn add(&mut self, ns: Option<u64>) {
+        if let Some(ns) = ns {
+            self.min_ns = if self.samples == 0 {
+                ns
+            } else {
+                self.min_ns.min(ns)
+            };
+            self.max_ns = self.max_ns.max(ns);
+            self.last_ns = ns;
+            self.samples += 1;
+            self.sum_ns += u128::from(ns);
+        }
+    }
+
+    pub fn mean_ns(self) -> Option<u64> {
+        self.sum_ns
+            .checked_div(u128::from(self.samples))
+            .map(|n| n as u64)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    pub sessions: u64,
+    pub tcp_packets: u64,
+    pub retransmissions: u64,
+    pub out_of_order: u64,
+    pub duplicate_acks: u64,
+    pub zero_windows: u64,
+    pub resets: u64,
+    pub rtt: Latency,
+    pub dns_queries: u64,
+    pub dns_responses: u64,
+    pub dns_errors: u64,
+    pub dns_latency: Latency,
+    pub problems: u64,
+    pub truncated: u64,
+    pub findings: u64,
+}
+
+impl Counters {
+    fn observe(&mut self, p: &Packet, finding: Finding, warning: bool) {
+        let a = p.analysis;
+        self.sessions += u64::from(a.session != 0 && a.session == p.frame.id);
+        self.tcp_packets += u64::from(p.parsed.tcp.is_some());
+        self.retransmissions += u64::from(a.retransmission);
+        self.out_of_order += u64::from(a.out_of_order);
+        self.duplicate_acks += u64::from(a.duplicate_ack);
+        self.zero_windows += u64::from(a.zero_window);
+        self.resets += u64::from(finding.reset);
+        self.rtt.add(a.rtt_ns);
+        if let Some(dns) = p.parsed.dns {
+            self.dns_queries += u64::from(!dns.response);
+            self.dns_responses += u64::from(dns.response);
+            self.dns_errors += u64::from(finding.rcode != 0);
+            self.dns_latency.add(a.dns_ns);
+        }
+        self.problems += u64::from(finding.problem);
+        self.truncated += u64::from(finding.truncated);
+        self.findings += u64::from(warning);
+    }
+}
+
+// No payload, formatted strings, or packet references are kept for the expert log.
+#[derive(Clone, Copy)]
+pub struct Finding {
+    pub id: u64,
+    problem: bool,
+    truncated: bool,
+    reset: bool,
+    retransmission: bool,
+    out_of_order: bool,
+    duplicate_ack: bool,
+    zero_window: bool,
+    rcode: u8,
+}
+
+impl Finding {
+    fn new(p: &Packet) -> Self {
+        Self {
+            id: p.frame.id,
+            problem: p.parsed.problem.is_some(),
+            truncated: p.frame.data.len() < p.frame.original_len as usize,
+            reset: p.parsed.tcp.is_some_and(TcpMeta::rst),
+            retransmission: p.analysis.retransmission,
+            out_of_order: p.analysis.out_of_order,
+            duplicate_ack: p.analysis.duplicate_ack,
+            zero_window: p.analysis.zero_window,
+            rcode: p.parsed.dns.filter(|d| d.response).map_or(0, |d| d.rcode),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.problem
+            || self.truncated
+            || self.reset
+            || self.retransmission
+            || self.out_of_order
+            || self.duplicate_ack
+            || self.zero_window
+            || self.rcode != 0
+    }
+
+    pub fn summary(self) -> String {
+        self.describe(None)
+    }
+
+    fn describe(self, detail: Option<&str>) -> String {
+        let mut text = String::new();
+        for (show, reason) in [
+            (self.problem, detail.unwrap_or("Dissection warning")),
+            (self.truncated, "Capture truncated"),
+            (self.reset, "TCP reset"),
+            (self.retransmission, "Suspected TCP retransmission"),
+            (self.out_of_order, "TCP out-of-order segment"),
+            (self.duplicate_ack, "TCP duplicate ACK"),
+            (self.zero_window, "TCP zero window"),
+        ] {
+            if show {
+                if !text.is_empty() {
+                    text.push_str("; ");
+                }
+                text.push_str(reason);
+            }
+        }
+        if self.rcode != 0 {
+            if !text.is_empty() {
+                text.push_str("; ");
+            }
+            let _ = write!(text, "DNS error (RCODE {})", self.rcode);
+        }
+        text
+    }
+}
+
+pub fn expert(p: &Packet) -> Option<String> {
+    let finding = Finding::new(p);
+    finding
+        .any()
+        .then(|| finding.describe(p.parsed.problem.as_deref()))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Activity {
+    pub total: Traffic,
+    /// A to B for tuples, sent by this IP for endpoints.
+    pub tx: Traffic,
+    pub rx: Traffic,
+    pub rtt: Latency,
+    pub dns_latency: Latency,
+    pub findings: u64,
+    pub last_id: u64,
+}
+
+impl Activity {
+    fn add(&mut self, p: &Packet, bytes: u64, tx: bool, rx: bool, warning: bool) {
+        self.total.add(bytes);
+        if tx {
+            self.tx.add(bytes);
+        }
+        if rx {
+            self.rx.add(bytes);
+        }
+        self.rtt.add(p.analysis.rtt_ns);
+        self.dns_latency.add(p.analysis.dns_ns);
+        self.findings += u64::from(warning);
+        self.last_id = p.frame.id;
+    }
+}
+
+#[derive(Clone)]
+pub struct Conversation {
+    pub key: FlowKey,
+    pub session: u64,
+    pub activity: Activity,
+}
+
+#[derive(Clone)]
+pub struct Endpoint {
+    pub ip: IpAddr,
+    pub activity: Activity,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct InterfaceStats {
+    pub total: Traffic,
+    pub directions: Directions,
+    pub last_id: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub pps: u64,
+    pub bps: u64,
+    pub total: Traffic,
+    pub directions: Directions,
+    pub counters: Counters,
+    /// One-second bins oldest first, including the current partial second.
+    pub history: Vec<Traffic>,
+    pub flow_count: usize,
+    pub endpoint_count: usize,
+    pub interface_count: usize,
+    pub flow_evictions: u64,
+    pub endpoint_evictions: u64,
+    pub interface_evictions: u64,
+    pub flows: Vec<Conversation>,
+    pub endpoints: Vec<Endpoint>,
+    pub interfaces: Vec<(Arc<str>, InterfaceStats)>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bin {
+    tick: u64,
+    traffic: Traffic,
+}
+
+impl Bin {
+    fn record(bins: &mut [Bin], tick: u64, bytes: u64) {
+        let index = (tick % bins.len() as u64) as usize;
+        let slot = &mut bins[index];
+        if slot.tick > tick {
+            return;
+        }
+        if slot.tick != tick {
+            *slot = Self {
+                tick,
+                traffic: Traffic::default(),
+            };
+        }
+        slot.traffic.add(bytes);
+    }
+}
+
+struct Query {
+    id: u16,
+    side: usize,
+    ts: u64,
+    repeated: bool,
+}
+
+#[derive(Default)]
+struct Flow {
+    activity: Activity,
+    session: u64,
+    last_ts: u64,
+    tcp: Option<Box<Connection>>,
+    queries: VecDeque<Query>,
+}
+
+impl Flow {
+    fn analyze(&mut self, p: &mut Packet, side: usize) {
+        let parsed = &p.parsed;
+        if parsed.src_port.is_none() || parsed.dst_port.is_none() {
+            return;
+        }
+        let timeout = match parsed.protocol {
+            Protocol::Tcp => 300 * SECOND,
+            Protocol::Udp => 60 * SECOND,
+            _ => return,
+        };
+        let now = p.frame.ts_ns;
+        if self.session == 0
+            || now.saturating_sub(self.last_ts) >= timeout
+            || self
+                .tcp
+                .as_ref()
+                .zip(parsed.tcp)
+                .is_some_and(|(conn, t)| conn.reused(side, t))
+        {
+            self.session = p.frame.id;
+            self.tcp = None;
+            self.queries.clear();
+            self.last_ts = now;
+        }
+        self.last_ts = self.last_ts.max(now);
+        p.analysis.session = self.session;
+        if let Some(t) = parsed.tcp {
+            self.tcp
+                .get_or_insert_with(Box::default)
+                .observe(side, t, now, &mut p.analysis);
+        }
+        if let Some(d) = parsed.dns {
+            p.analysis.dns_ns = self.dns(side, d, now);
+        }
+    }
+
+    fn dns(&mut self, side: usize, d: DnsMeta, now: u64) -> Option<u64> {
+        let sender = if d.response { 1 - side } else { side };
+        let index = self
+            .queries
+            .iter()
+            .position(|q| q.id == d.id && q.side == sender);
+        if d.response {
+            let q = self.queries.remove(index?)?;
+            return now
+                .checked_sub(q.ts)
+                .filter(|&elapsed| !q.repeated && elapsed <= DNS_TIMEOUT);
+        }
+        if let Some(i) = index {
+            // A retry makes it impossible to identify the triggering query.
+            let q = &mut self.queries[i];
+            q.repeated = now.saturating_sub(q.ts) <= DNS_TIMEOUT;
+            q.ts = now;
+        } else {
+            if self.queries.len() == DNS_PENDING {
+                self.queries.pop_front();
+            }
+            self.queries.push_back(Query {
+                id: d.id,
+                side,
+                ts: now,
+                repeated: false,
+            });
+        }
+        None
+    }
+}
+
+pub struct Analyzer {
+    latest: u64,
+    total: Traffic,
+    directions: Directions,
+    counters: Counters,
+    flows: Table<FlowKey, Flow>,
+    endpoints: Table<IpAddr, Activity>,
+    interfaces: Table<Arc<str>, InterfaceStats>,
+    finding_capacity: usize,
+    findings: VecDeque<Finding>,
+    seconds: [Bin; HISTORY],
+    slices: [Bin; RATE_SLICES],
+}
+
+impl Analyzer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            latest: 0,
+            total: Traffic::default(),
+            directions: Directions::default(),
+            counters: Counters::default(),
+            flows: Table::new(capacity),
+            endpoints: Table::new(capacity.saturating_mul(2)),
+            interfaces: Table::new(capacity.min(256)),
+            finding_capacity: capacity.min(1024),
+            findings: VecDeque::new(),
+            seconds: [Bin::default(); HISTORY],
+            slices: [Bin::default(); RATE_SLICES],
+        }
+    }
+
+    pub fn observe(&mut self, p: &mut Packet) {
+        p.analysis = Analysis::default();
+        let now = p.frame.ts_ns;
+        let direction = p.frame.direction;
+        let bytes = u64::from(p.frame.original_len).max(p.frame.data.len() as u64);
+        self.latest = self.latest.max(now);
+        self.total.add(bytes);
+        self.directions.add(direction, bytes);
+        Bin::record(&mut self.seconds, now / SECOND, bytes);
+        Bin::record(&mut self.slices, now / (SECOND / RATE_SLICES as u64), bytes);
+        if let Some(iface) = self.interfaces.touch(&p.frame.iface) {
+            iface.total.add(bytes);
+            iface.directions.add(direction, bytes);
+            iface.last_id = p.frame.id;
+        }
+
+        let current = p.flow_key().and_then(|key| {
+            let side = usize::from(p.parsed.source() != Some(key.a));
+            let flow = self.flows.touch(&key)?;
+            flow.analyze(p, side);
+            Some((flow, side))
+        });
+        let finding = Finding::new(p);
+        let warning = finding.any();
+        self.counters.observe(p, finding, warning);
+        if warning && self.finding_capacity != 0 {
+            if self.findings.len() == self.finding_capacity {
+                self.findings.pop_front();
+            }
+            self.findings.push_back(finding);
+        }
+        if let Some((flow, side)) = current {
+            flow.activity.add(p, bytes, side == 0, side == 1, warning);
+        }
+        let (src, dst) = (p.parsed.src, p.parsed.dst);
+        if let Some(a) = src.and_then(|ip| self.endpoints.touch(&ip)) {
+            a.add(p, bytes, true, src == dst, warning);
+        }
+        if src != dst {
+            if let Some(b) = dst.and_then(|ip| self.endpoints.touch(&ip)) {
+                b.add(p, bytes, false, true, warning);
+            }
+        }
+    }
+
+    /// `now_ns` is in capture time. The sliding one-second rate has 10 ms
+    /// resolution; gaps cost no extra work and stale ring entries read as zero.
+    pub fn snapshot(&self, now_ns: u64, limit: usize) -> Snapshot {
+        let now = now_ns.max(self.latest);
+        let tick = now / (SECOND / RATE_SLICES as u64);
+        let mut rate = Traffic::default();
+        for bin in &self.slices {
+            if tick - bin.tick < RATE_SLICES as u64 {
+                rate.packets += bin.traffic.packets;
+                rate.bytes = rate.bytes.saturating_add(bin.traffic.bytes);
+            }
+        }
+        let history = (0..HISTORY as u64)
+            .rev()
+            .map(|age| {
+                let Some(tick) = (now / SECOND).checked_sub(age) else {
+                    return Traffic::default();
+                };
+                let bin = self.seconds[(tick % HISTORY as u64) as usize];
+                if bin.tick == tick {
+                    bin.traffic
+                } else {
+                    Traffic::default()
+                }
+            })
+            .collect();
+        Snapshot {
+            pps: rate.packets,
+            bps: rate.bytes.saturating_mul(8),
+            total: self.total,
+            directions: self.directions,
+            counters: self.counters,
+            history,
+            flow_count: self.flows.len(),
+            endpoint_count: self.endpoints.len(),
+            interface_count: self.interfaces.len(),
+            flow_evictions: self.flows.evictions,
+            endpoint_evictions: self.endpoints.evictions,
+            interface_evictions: self.interfaces.evictions,
+            flows: self.flows.top(
+                limit,
+                |flow| flow.activity.total.bytes,
+                |key, flow| Conversation {
+                    key: key.clone(),
+                    session: flow.session,
+                    activity: flow.activity,
+                },
+            ),
+            endpoints: self.endpoints.top(
+                limit,
+                |a| a.total.bytes,
+                |ip, a| Endpoint {
+                    ip: *ip,
+                    activity: *a,
+                },
+            ),
+            interfaces: self.interfaces.top(
+                limit,
+                |i| i.total.bytes,
+                |name, stats| (name.clone(), *stats),
+            ),
+            findings: self.findings.iter().rev().take(limit).copied().collect(),
+        }
+    }
+}

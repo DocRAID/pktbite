@@ -1,0 +1,204 @@
+use super::*;
+
+fn packet(id: u64, ts_ns: u64, reverse: bool, protocol: Protocol) -> Packet {
+    let (a, b) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+    Packet {
+        frame: Frame {
+            id,
+            ts_ns,
+            iface: "eth".into(),
+            original_len: 64,
+            data: Arc::from([0u8; 64]),
+            direction: if reverse {
+                Direction::Inbound
+            } else {
+                Direction::Outbound
+            },
+            ..Frame::default()
+        },
+        parsed: Parsed {
+            src: Some(if reverse { b } else { a }),
+            dst: Some(if reverse { a } else { b }),
+            src_port: Some(if reverse { 53 } else { 1024 }),
+            dst_port: Some(if reverse { 1024 } else { 53 }),
+            protocol,
+            ..Parsed::default()
+        },
+        analysis: Analysis::default(),
+    }
+}
+
+fn segment(
+    a: &mut Analyzer,
+    id: u64,
+    reverse: bool,
+    seq: u32,
+    size: u32,
+    ack: u32,
+    flags: u16,
+) -> Analysis {
+    let mut p = packet(id, id * 10, reverse, Protocol::Tcp);
+    p.parsed.tcp = Some(TcpMeta {
+        seq,
+        ack,
+        flags,
+        window: 4096,
+        payload_len: size,
+    });
+    a.observe(&mut p);
+    p.analysis
+}
+
+#[test]
+fn fills_holes_across_wrap_without_mistaking_them_for_retries() {
+    let mut a = Analyzer::new(4);
+    segment(&mut a, 1, false, u32::MAX - 9, 8, 0, 0);
+    segment(&mut a, 2, false, 2, 4, 0, 0);
+    let gap = segment(&mut a, 3, false, u32::MAX - 1, 4, 0, 0);
+    assert!(gap.out_of_order && !gap.retransmission);
+    let retry = segment(&mut a, 4, false, u32::MAX, 5, 0, 0);
+    assert!(retry.retransmission && !retry.out_of_order);
+    let next = segment(&mut a, 5, false, 6, 8, 0, 0);
+    assert!(!next.out_of_order && !next.retransmission);
+    let stats = a.snapshot(50, 1).counters;
+    assert_eq!((stats.out_of_order, stats.retransmissions), (1, 1));
+}
+
+#[test]
+fn rtt_uses_advancing_acks_and_excludes_ambiguous_flights() {
+    let mut a = Analyzer::new(2);
+    segment(&mut a, 1, false, u32::MAX, 0, 0, 2);
+    let synack = segment(&mut a, 2, true, 20, 0, 0, 18);
+    assert_eq!(synack.rtt_ns, Some(10));
+    assert_eq!(segment(&mut a, 3, false, 0, 0, 21, 16).rtt_ns, Some(10));
+    segment(&mut a, 4, false, 0, 10, 21, 16);
+    assert!(segment(&mut a, 5, false, 0, 10, 21, 16).retransmission);
+    segment(&mut a, 6, false, 10, 10, 21, 16);
+    assert_eq!(segment(&mut a, 7, true, 21, 0, 20, 16).rtt_ns, None);
+    let dup = segment(&mut a, 8, true, 21, 0, 20, 16);
+    assert!(dup.duplicate_ack && dup.rtt_ns.is_none());
+    segment(&mut a, 9, false, 20, 10, 21, 16);
+    assert_eq!(segment(&mut a, 10, true, 21, 0, 30, 16).rtt_ns, Some(10));
+    let snap = a.snapshot(100, 1);
+    assert_eq!(snap.counters.rtt.samples, 3);
+    assert_eq!(snap.flows[0].activity.rtt.mean_ns(), Some(10));
+    assert_eq!(snap.endpoints[0].activity.rtt.samples, 3);
+}
+
+#[test]
+fn retried_syn_and_reused_tuple_have_different_histories() {
+    let mut a = Analyzer::new(4);
+    segment(&mut a, 1, false, 100, 0, 0, 2);
+    let retry = segment(&mut a, 2, false, 100, 0, 0, 2);
+    assert!(retry.retransmission && retry.session == 1);
+    assert_eq!(segment(&mut a, 3, true, 50, 0, 101, 18).rtt_ns, None);
+    segment(&mut a, 4, true, 51, 0, 101, 20);
+    let fresh = segment(&mut a, 5, false, 100, 0, 0, 2);
+    assert!(fresh.session == 5 && !fresh.retransmission);
+    assert_eq!(segment(&mut a, 6, false, 120, 0, 0, 2).session, 6);
+    let snap = a.snapshot(60, 1);
+    assert_eq!((snap.flow_count, snap.counters.sessions), (1, 3));
+    assert_eq!(snap.flows[0].activity.total.packets, 6);
+}
+
+#[test]
+fn window_changes_are_not_duplicate_acks_and_findings_are_actionable() {
+    let mut a = Analyzer::new(8);
+    segment(&mut a, 1, false, 55, 0, 10, 16);
+    let mut p = packet(2, 20, false, Protocol::Tcp);
+    p.parsed.tcp = Some(TcpMeta {
+        seq: 55,
+        ack: 10,
+        flags: 16,
+        window: 0,
+        payload_len: 0,
+    });
+    a.observe(&mut p);
+    assert!(!p.analysis.duplicate_ack && p.analysis.zero_window);
+    assert!(expert(&p).unwrap().contains("zero window"));
+    assert_eq!(a.snapshot(20, 1).findings[0].id, 2);
+    assert!(!segment(&mut a, 3, false, 55, 0, 10, 16).duplicate_ack);
+}
+
+#[test]
+fn dns_pairs_by_direction_and_id_and_discards_ambiguous_times() {
+    let mut a = Analyzer::new(4);
+    let mut dns = |id, ts, reverse, tx, response| {
+        let mut p = packet(id, ts, reverse, Protocol::Udp);
+        p.parsed.dns = Some(DnsMeta {
+            id: tx,
+            response,
+            rcode: 0,
+        });
+        a.observe(&mut p);
+        p.analysis
+    };
+    assert_eq!(dns(1, 10, false, 7, false).session, 1);
+    dns(2, 20, false, 8, false);
+    assert_eq!(dns(3, 25, false, 7, true).dns_ns, None);
+    assert_eq!(dns(4, 30, true, 8, true).dns_ns, Some(10));
+    assert_eq!(dns(5, 60, true, 7, true).dns_ns, Some(50));
+    dns(6, 80, false, 9, false);
+    assert_eq!(dns(7, 70, true, 9, true).dns_ns, None);
+    dns(8, 100, false, 42, false);
+    dns(9, 110, false, 42, false);
+    assert_eq!(dns(10, 120, true, 42, true).dns_ns, None);
+    assert_eq!(dns(11, 61 * SECOND, false, 7, false).session, 11);
+    let stats = a.snapshot(61 * SECOND, 1).counters.dns_latency;
+    assert_eq!(
+        (stats.min_ns, stats.mean_ns(), stats.max_ns),
+        (10, Some(30), 50)
+    );
+}
+
+#[test]
+fn rates_slide_across_second_boundaries_and_clear_after_gaps() {
+    let mut a = Analyzer::new(2);
+    a.observe(&mut packet(1, SECOND - 20_000_000, false, Protocol::Udp));
+    a.observe(&mut packet(2, SECOND, true, Protocol::Udp));
+    let s = a.snapshot(SECOND, 2);
+    assert_eq!((s.pps, s.bps), (2, 1024));
+    assert_eq!(s.history[HISTORY - 2].packets, 1);
+    assert_eq!(a.snapshot(2 * SECOND - 10_000_000, 0).pps, 1);
+    let gap = a.snapshot(62 * SECOND, 0);
+    assert_eq!((gap.pps, gap.bps), (0, 0));
+    assert!(gap.history.iter().all(|bin| bin.bytes == 0));
+    a.observe(&mut packet(3, 61 * SECOND, true, Protocol::Udp));
+    a.observe(&mut packet(4, SECOND, false, Protocol::Udp));
+    let late = a.snapshot(SECOND, 2);
+    assert_eq!(late.history.last().unwrap().packets, 1);
+    assert_eq!((late.pps, late.total.packets), (1, 4));
+}
+
+#[test]
+fn ranking_eviction_and_direction_totals_use_wire_lengths() {
+    let mut a = Analyzer::new(2);
+    for (i, tag) in [1, 2, 1, 3].into_iter().enumerate() {
+        let id = i as u64 + 1;
+        let mut p = packet(id, id, i == 2, Protocol::Udp);
+        p.parsed.vlan = Some(tag);
+        if i == 1 {
+            p.frame.direction = Direction::Unknown;
+        }
+        if i == 3 {
+            p.frame.direction = Direction::Local;
+            p.frame.original_len = 1500;
+        }
+        a.observe(&mut p);
+    }
+    let s = a.snapshot(4, 2);
+    assert_eq!((s.flow_count, s.flow_evictions), (2, 1));
+    assert_eq!(s.flows[0].key.vlan, Some(3));
+    assert_eq!(s.flows[1].session, 1);
+    assert_eq!(
+        (s.flows[1].activity.tx.bytes, s.flows[1].activity.rx.bytes),
+        (64, 64)
+    );
+    assert_eq!(s.endpoints[0].activity.total.bytes, 1692);
+    assert_eq!(s.interfaces[0].1.total.bytes, s.total.bytes);
+    assert_eq!(s.directions.local.bytes, 1500);
+    assert_eq!(s.directions.unknown.packets, 1);
+    assert_eq!(s.directions.inbound.bytes, 64);
+    assert_eq!(s.directions.outbound.bytes, 64);
+    assert_eq!(a.snapshot(4, 1).flows[0].key.vlan, Some(3));
+}
