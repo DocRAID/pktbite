@@ -1,0 +1,376 @@
+//! Capture presets are BPF; display filters and searches only inspect decoded packets.
+use crate::model::*;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+
+mod parser;
+#[cfg(test)]
+mod tests;
+
+pub const CAPTURE_PRESETS: &[(&str, &str)] = &[
+    ("All traffic", ""),
+    ("DNS", "port 53"),
+    ("HTTP", "tcp port 80"),
+    ("HTTPS", "port 443"),
+    ("ARP", "arp"),
+    ("ICMP", "icmp or icmp6"),
+    ("SSH", "tcp port 22"),
+    (
+        "DHCP / DHCPv6",
+        "udp and (port 67 or port 68 or port 546 or port 547)",
+    ),
+    ("TCP", "tcp"),
+    ("UDP", "udp"),
+    ("Custom BPF", "__custom__"),
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct DisplayFilter {
+    raw: String,
+    expression: Option<Expr>,
+}
+
+impl DisplayFilter {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            expression: Some(parser::parse(text)?),
+            raw: text.to_owned(),
+        })
+    }
+
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+    pub fn is_empty(&self) -> bool {
+        self.expression.is_none()
+    }
+    pub fn matches(&self, p: &Packet) -> bool {
+        self.expression.as_ref().is_none_or(|expr| expr.matches(p))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    All(Vec<Expr>),
+    Any(Vec<Expr>),
+    Not(Box<Expr>),
+    Term(Scope, Test),
+}
+
+impl Expr {
+    fn matches(&self, p: &Packet) -> bool {
+        match self {
+            Self::All(terms) => terms.iter().all(|t| t.matches(p)),
+            Self::Any(terms) => terms.iter().any(|t| t.matches(p)),
+            Self::Not(expr) => !expr.matches(p),
+            Self::Term(scope, test) => scope.matches(&p.parsed) && test.matches(p),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scope {
+    Any,
+    Transport(Protocol),
+    Ipv4,
+    Ipv6,
+    Application(&'static str),
+}
+
+impl Scope {
+    fn matches(self, p: &Parsed) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Transport(proto) => p.protocol == proto,
+            Self::Ipv4 => {
+                p.protocol == Protocol::Ipv4
+                    || (p.protocol != Protocol::Arp
+                        && p.src.or(p.dst).is_some_and(|ip| ip.is_ipv4()))
+            }
+            Self::Ipv6 => {
+                p.protocol == Protocol::Ipv6 || p.src.or(p.dst).is_some_and(|ip| ip.is_ipv6())
+            }
+            Self::Application(app) => {
+                (app == "DNS" && p.dns.is_some())
+                    || p.application
+                        .is_some_and(|label| label.eq_ignore_ascii_case(app))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+}
+
+impl Op {
+    fn number(self, a: u64, b: u64) -> bool {
+        match self {
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Contains => unreachable!("contains requires a text field"),
+        }
+    }
+
+    fn text(self, value: &[u8], needle: &str) -> bool {
+        match self {
+            Self::Contains => contains(value, needle),
+            Self::Eq => value.eq_ignore_ascii_case(needle.as_bytes()),
+            Self::Ne => !value.eq_ignore_ascii_case(needle.as_bytes()),
+            _ => unreachable!("ordering requires a numeric field"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Either,
+    Src,
+    Dst,
+}
+
+impl Side {
+    // != means no present endpoint equals the value; absent fields never satisfy !=.
+    fn matches<T>(
+        self,
+        src: Option<T>,
+        dst: Option<T>,
+        op: Op,
+        compare: impl Fn(T) -> bool,
+    ) -> bool {
+        match self {
+            Self::Src => src.is_some_and(compare),
+            Self::Dst => dst.is_some_and(compare),
+            Self::Either if op == Op::Ne => {
+                (src.is_some() || dst.is_some())
+                    && src.is_none_or(&compare)
+                    && dst.is_none_or(compare)
+            }
+            Self::Either => src.is_some_and(&compare) || dst.is_some_and(compare),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Number {
+    Id,
+    WireLen,
+    CapLen,
+    PayloadLen,
+    Vlan,
+    Stream,
+    TcpFlags,
+    Seq,
+    Ack,
+    Window,
+    TcpLen,
+    Rtt,
+    DnsId,
+    Rcode,
+    DnsTime,
+}
+
+impl Number {
+    fn get(self, p: &Packet) -> Option<u64> {
+        let d = &p.parsed;
+        Some(match self {
+            Self::Id => p.frame.id,
+            Self::WireLen => p.frame.original_len.into(),
+            Self::CapLen => p.frame.data.len() as u64,
+            Self::PayloadLen => p.payload().len() as u64,
+            Self::Vlan => d.vlan?.into(),
+            Self::Stream => return (p.analysis.session != 0).then_some(p.analysis.session),
+            Self::TcpFlags => d.tcp?.flags.into(),
+            Self::Seq => d.tcp?.seq.into(),
+            Self::Ack => d.tcp?.ack.into(),
+            Self::Window => d.tcp?.window.into(),
+            Self::TcpLen => d.tcp?.payload_len.into(),
+            Self::Rtt => p.analysis.rtt_ns?,
+            Self::DnsId => d.dns?.id.into(),
+            Self::Rcode => d.dns?.rcode.into(),
+            Self::DnsTime => p.analysis.dns_ns?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Flag {
+    Tcp(u16),
+    Retransmission,
+    DuplicateAck,
+    OutOfOrder,
+    ZeroWindow,
+    DnsResponse,
+    DnsQuery,
+    Problem,
+}
+
+impl Flag {
+    fn get(self, p: &Packet) -> Option<bool> {
+        Some(match self {
+            Self::Tcp(mask) => p.parsed.tcp?.flags & mask != 0,
+            Self::Retransmission => p.analysis.retransmission,
+            Self::DuplicateAck => p.analysis.duplicate_ack,
+            Self::OutOfOrder => p.analysis.out_of_order,
+            Self::ZeroWindow => p.analysis.zero_window,
+            Self::DnsResponse => p.parsed.dns?.response,
+            Self::DnsQuery => !p.parsed.dns?.response,
+            Self::Problem => p.parsed.problem.is_some(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Text {
+    Info,
+    Interface,
+    App,
+    Protocol,
+    Payload,
+    Frame,
+    Summary,
+    Free,
+}
+
+#[derive(Clone, Debug)]
+enum Test {
+    Present,
+    Address(Side, Op, IpAddr),
+    Port(Side, Op, u16),
+    Number(Number, Option<(Op, u64)>),
+    Flag(Flag, bool),
+    Text(Text, Op, String),
+}
+
+impl Test {
+    fn matches(&self, p: &Packet) -> bool {
+        let d = &p.parsed;
+        match *self {
+            Self::Present => true,
+            Self::Address(side, op, addr) => {
+                side.matches(d.src, d.dst, op, |ip| (ip == addr) == (op == Op::Eq))
+            }
+            Self::Port(side, op, port) => side.matches(d.src_port, d.dst_port, op, |v| {
+                op.number(v.into(), port.into())
+            }),
+            Self::Number(field, cmp) => field
+                .get(p)
+                .is_some_and(|v| cmp.is_none_or(|(op, value)| op.number(v, value))),
+            Self::Flag(flag, value) => flag.get(p) == Some(value),
+            Self::Text(field, op, ref s) => match field {
+                Text::Info => op.text(d.info.as_bytes(), s),
+                Text::Interface => op.text(p.frame.iface.as_bytes(), s),
+                Text::App => d.application.is_some_and(|app| op.text(app.as_bytes(), s)),
+                Text::Protocol => op.text(d.protocol.name().as_bytes(), s),
+                Text::Payload => op.text(p.payload(), s),
+                Text::Frame => op.text(&p.frame.data, s),
+                Text::Summary => contains(d.info.as_bytes(), s) || contains(p.payload(), s),
+                Text::Free => {
+                    contains(d.info.as_bytes(), s) || contains(p.frame.iface.as_bytes(), s)
+                }
+            },
+        }
+    }
+}
+
+// Needles are nonempty at construction. Compare bytes so invalid UTF-8 payloads
+// need neither lossy conversion nor an allocation for case folding.
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    bytes
+        .windows(needle.len())
+        .any(|w| w[0].eq_ignore_ascii_case(&needle[0]) && w.eq_ignore_ascii_case(needle))
+}
+
+#[derive(Clone, Debug)]
+pub struct Search(Query);
+
+#[derive(Clone, Debug)]
+enum Query {
+    Text(String),
+    Hex(Vec<u8>),
+    Filter(DisplayFilter),
+}
+
+impl Search {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("Enter a search term".into());
+        }
+        if let Some((prefix, value)) = text.split_once(':') {
+            if prefix.eq_ignore_ascii_case("filter") {
+                let filter = DisplayFilter::parse(value)?;
+                if filter.is_empty() {
+                    return Err("Expected a display filter after filter:".into());
+                }
+                return Ok(Self(Query::Filter(filter)));
+            }
+            if prefix.eq_ignore_ascii_case("hex") {
+                return parser::hex_bytes(value).map(|bytes| Self(Query::Hex(bytes)));
+            }
+        }
+        Ok(Self(Query::Text(text.to_owned())))
+    }
+
+    pub fn matches(&self, p: &Packet) -> bool {
+        match &self.0 {
+            Query::Filter(filter) => filter.matches(p),
+            Query::Hex(bytes) => p.frame.data.windows(bytes.len()).any(|w| w == bytes),
+            Query::Text(s) => {
+                let d = &p.parsed;
+                contains(d.info.as_bytes(), s)
+                    || contains(p.frame.iface.as_bytes(), s)
+                    || contains(d.protocol.name().as_bytes(), s)
+                    || d.application.is_some_and(|app| contains(app.as_bytes(), s))
+                    || d.problem
+                        .as_ref()
+                        .is_some_and(|issue| contains(issue.as_bytes(), s))
+                    || contains(p.payload(), s)
+                    || numeric_metadata(p, s)
+            }
+        }
+    }
+}
+
+fn numeric_metadata(p: &Packet, needle: &str) -> bool {
+    if !needle
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b".:[]".contains(&b))
+    {
+        return false;
+    }
+    // Format one endpoint at a time, including brackets for IPv6 with a port.
+    let mut buf = [0; 64];
+    let d = &p.parsed;
+    for (ip, port) in [(d.src, d.src_port), (d.dst, d.dst_port)] {
+        let mut out = &mut buf[..];
+        match (ip, port) {
+            (Some(ip), Some(port)) => write!(out, "{}", SocketAddr::new(ip, port)),
+            (Some(ip), None) => write!(out, "{ip}"),
+            (None, Some(port)) => write!(out, "{port}"),
+            (None, None) => continue,
+        }
+        .expect("a socket address fits in 64 bytes");
+        let remaining = out.len();
+        if contains(&buf[..buf.len() - remaining], needle) {
+            return true;
+        }
+    }
+    false
+}

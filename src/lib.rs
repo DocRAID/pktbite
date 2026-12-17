@@ -1,4 +1,6 @@
 //! Passive packet analysis shared by the capture pipeline, offline reader and TUI.
 pub mod buffer;
+pub mod filter;
 pub mod function;
 pub mod model;
+pub mod profile;
