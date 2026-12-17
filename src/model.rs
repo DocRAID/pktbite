@@ -1,0 +1,230 @@
+//! Capture metadata is kept independent of dissection and of how bytes are stored.
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Direction {
+    Inbound,
+    Outbound,
+    Local,
+    #[default]
+    Unknown,
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Inbound => "in",
+            Self::Outbound => "out",
+            Self::Local => "local",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Frame {
+    /// Assigned by the single ingest owner, in recording order, starting at 1.
+    pub id: u64,
+    pub ts_ns: u64,
+    pub iface: Arc<str>,
+    /// Portable pcap LINKTYPE, not the platform-specific DLT value.
+    pub linktype: u32,
+    pub original_len: u32,
+    pub direction: Direction,
+    pub data: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+    Icmpv6,
+    Arp,
+    Ipv4,
+    Ipv6,
+    #[default]
+    Other,
+}
+
+impl Protocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Icmp => "ICMP",
+            Self::Icmpv6 => "ICMPv6",
+            Self::Arp => "ARP",
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+            Self::Other => "Other",
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpMeta {
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u16,
+    pub window: u16,
+    /// Payload length declared by the network/transport headers, before snaplen truncation.
+    pub payload_len: u32,
+}
+
+impl TcpMeta {
+    pub fn syn(self) -> bool {
+        self.flags & 2 != 0
+    }
+    pub fn fin(self) -> bool {
+        self.flags & 1 != 0
+    }
+    pub fn rst(self) -> bool {
+        self.flags & 4 != 0
+    }
+    pub fn has_ack(self) -> bool {
+        self.flags & 16 != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DnsMeta {
+    pub id: u16,
+    pub response: bool,
+    pub rcode: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Parsed {
+    pub protocol: Protocol,
+    pub application: Option<&'static str>,
+    pub src: Option<IpAddr>,
+    pub dst: Option<IpAddr>,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub vlan: Option<u16>,
+    pub tcp: Option<TcpMeta>,
+    pub dns: Option<DnsMeta>,
+    pub info: String,
+    /// Absolute, captured payload bytes only, excluding link padding and transport headers.
+    pub payload: Range<usize>,
+    pub problem: Option<String>,
+}
+
+impl Parsed {
+    pub fn label(&self) -> &'static str {
+        self.application.unwrap_or(self.protocol.name())
+    }
+    pub fn source(&self) -> Option<SocketAddr> {
+        Some(SocketAddr::new(self.src?, self.src_port.unwrap_or(0)))
+    }
+    pub fn destination(&self) -> Option<SocketAddr> {
+        Some(SocketAddr::new(self.dst?, self.dst_port.unwrap_or(0)))
+    }
+    pub fn src_display(&self) -> String {
+        address(self.src, self.src_port)
+    }
+    pub fn dst_display(&self) -> String {
+        address(self.dst, self.dst_port)
+    }
+}
+
+fn address(ip: Option<IpAddr>, port: Option<u16>) -> String {
+    match (ip, port) {
+        (Some(ip), Some(port)) => SocketAddr::new(ip, port).to_string(),
+        (Some(ip), None) => ip.to_string(),
+        _ => "-".into(),
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FlowKey {
+    pub iface: Arc<str>,
+    pub vlan: Option<u16>,
+    pub protocol: Protocol,
+    pub a: SocketAddr,
+    pub b: SocketAddr,
+}
+
+impl fmt::Display for FlowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.protocol, self.iface)?;
+        if let Some(tag) = self.vlan {
+            write!(f, ".{tag}")?;
+        }
+        write!(f, " {} ↔ {}", self.a, self.b)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Analysis {
+    /// ID of the first observed frame of this transport session (0 if not applicable).
+    pub session: u64,
+    pub retransmission: bool,
+    pub duplicate_ack: bool,
+    pub out_of_order: bool,
+    pub zero_window: bool,
+    pub rtt_ns: Option<u64>,
+    pub dns_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Packet {
+    pub frame: Frame,
+    pub parsed: Parsed,
+    pub analysis: Analysis,
+}
+
+impl Packet {
+    pub fn flow_key(&self) -> Option<FlowKey> {
+        let p = &self.parsed;
+        let (a, b) = (p.source()?, p.destination()?);
+        Some(FlowKey {
+            iface: Arc::clone(&self.frame.iface),
+            vlan: p.vlan,
+            protocol: p.protocol,
+            a: a.min(b),
+            b: a.max(b),
+        })
+    }
+
+    pub fn in_flow(&self, key: &FlowKey) -> bool {
+        let p = &self.parsed;
+        if self.frame.iface != key.iface || p.protocol != key.protocol || p.vlan != key.vlan {
+            return false;
+        }
+        let pair = (p.source(), p.destination());
+        pair == (Some(key.a), Some(key.b)) || pair == (Some(key.b), Some(key.a))
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        self.frame
+            .data
+            .get(self.parsed.payload.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Layer and field spans are half-open absolute offsets in the captured frame.
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub name: String,
+    pub range: Range<usize>,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: &'static str,
+    pub value: String,
+    pub range: Range<usize>,
+}
