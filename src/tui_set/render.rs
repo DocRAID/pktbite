@@ -1,0 +1,536 @@
+use super::*;
+use pktbite::{flow, profile::Column};
+use ratatui::{
+    layout::{Constraint, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    Frame,
+};
+use std::borrow::Cow;
+
+const HELP: &[&str] = &[
+    "PACKETS",
+    "Arrows / j k    Move selection by stable packet number; PgUp/PgDn page",
+    "Home / End      First / last packet; f toggle follow; g go to number",
+    "Enter           Protocol tree and linked hex/ASCII; Esc to return",
+    "v               Toggle list preview on wide or tall screens",
+    "m or Space      Toggle mark; M show only marks; Esc leave focused view",
+    "F or Ctrl+F     Find text, hex:de ad be ef, or filter:tcp.port == 80",
+    "n / N           Next / previous match; y copy summary and captured bytes",
+    "FILTERS",
+    "/               Display expression, Up/Down history, Ctrl+U clear input",
+    "                tcp and (port 80 or port 443)  |  dns and not dns.response",
+    "x               Clear display filter (does not change BPF or recording)",
+    "ANALYSIS",
+    "a or Tab        Dashboard: rates, conversations, endpoints, latency, expert",
+    "t               Conversations; Enter focus a flow; Esc unfocus",
+    "K               Capture source, recording, kernel loss and overflow",
+    "s               Follow selected TCP/UDP session (ignores display filter)",
+    "                Tab direction, x text/hex, / find, n/N repeat, w save raw",
+    "CAPTURE AND EXPORT",
+    "p               Freeze/resume view only; live recording continues",
+    "r               Stop and drain live capture / restart same interfaces",
+    "c               Clear live window after confirmation, never the capture file",
+    "e               Export displayed packets: .pcapng .pcap .csv .json",
+    "C / R / P       Edit columns / add color rule / save new JSON profile",
+    "Esc             Cancel editing or a running operation / navigate back",
+    "q / Ctrl+C      Quit from list / quit anywhere and drain capture",
+];
+
+impl App {
+    pub(super) fn render(&mut self, f: &mut Frame) -> io::Result<()> {
+        let area = f.area();
+        if area.width < 18 || area.height < 5 {
+            f.render_widget(
+                Paragraph::new("Resize terminal\nCtrl+C quit").fg(Color::Yellow),
+                area,
+            );
+            return Ok(());
+        }
+        let lines = if area.height >= 12 { 3 } else { 1 };
+        let own_hint = matches!(self.mode, Mode::Stream | Mode::Detail);
+        let notice = self.job.is_some()
+            || self.message.is_some()
+            || self
+                .live_status
+                .as_ref()
+                .is_some_and(|s| s.fatal.is_some() || s.warning.is_some());
+        let footer = if self.editor.is_some() {
+            2
+        } else if own_hint {
+            u16::from(notice)
+        } else if area.height >= 10 && (self.mode == Mode::List || notice) {
+            2
+        } else {
+            1
+        };
+        let header = Rect::new(area.x, area.y, area.width, lines);
+        let content = Rect::new(
+            area.x,
+            area.y + lines,
+            area.width,
+            area.height - lines - footer,
+        );
+        let bottom = Rect::new(area.x, content.bottom(), area.width, footer);
+        self.header(f, header);
+        match self.mode {
+            Mode::List => self.list(f, content)?,
+            Mode::Detail => {
+                let packet = self.current()?;
+                self.detail.render(f, content, &packet);
+            }
+            Mode::Stream => self.stream.as_mut().unwrap().render(f, content),
+            Mode::Stats => self.dashboard.render(f, content, &self.stats),
+            Mode::Kernel => self.kernel_info(f, content),
+            Mode::Help => self.text_page(
+                f,
+                content,
+                " Shortcuts  •  j/k scroll  •  Esc back ",
+                HELP.iter().map(|s| s.to_string()).collect(),
+            ),
+        }
+        if let Some(edit) = &self.editor {
+            edit.render(f, bottom);
+        } else if footer > 0 {
+            self.footer(f, bottom);
+        }
+        Ok(())
+    }
+    fn header(&self, f: &mut Frame, area: Rect) {
+        let source = match (&self.live_status, &self.store) {
+            (Some(s), _) if s.fatal.is_some() => "ERROR".to_owned(),
+            (Some(s), _) if s.running => "LIVE".into(),
+            (Some(_), _) => "STOPPED".into(),
+            (_, Store::Offline(file)) if file.loading() => format!("INDEX {}%", file.percent()),
+            _ => "FILE".into(),
+        };
+        let hold = if self.frozen {
+            " FROZEN"
+        } else if self.held() {
+            " HOLD"
+        } else if self.view.follow {
+            " FOLLOW"
+        } else {
+            ""
+        };
+        let tone = match &self.live_status {
+            Some(s) if s.fatal.is_some() => Color::LightRed,
+            _ if self.held() => Color::Yellow,
+            _ => Color::LightGreen,
+        };
+        let total = self.store.ids();
+        let mut spans = vec![
+            Span::styled(
+                " pktbite ",
+                Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+            ),
+            Span::styled(
+                format!(" {source}{hold} "),
+                Style::default().fg(tone).bold(),
+            ),
+            Span::raw(format!(
+                "{}/{} shown  ",
+                self.view.len(),
+                total.end - total.start
+            )),
+        ];
+        if let Some(status) = &self.live_status {
+            let (drops, unknown) = self.drops();
+            let lost = if unknown {
+                format!("{drops}+?")
+            } else {
+                drops.to_string()
+            };
+            spans.push(Span::styled(
+                format!("drop {lost}  "),
+                Style::default().fg(if drops > 0 {
+                    Color::LightRed
+                } else {
+                    Color::Gray
+                }),
+            ));
+            if self.recording.is_some() {
+                spans.push(Span::styled(
+                    format!("REC {}  ", status.written),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            spans.push(Span::raw(format!("seen {}  ", status.received)));
+        }
+        let snap = &self.stats;
+        spans.push(Span::styled(
+            format!(
+                "{} pps  {} bps  {} flows",
+                snap.pps, snap.bps, snap.flow_count
+            ),
+            Style::default().fg(Color::LightCyan),
+        ));
+        let mut rows = vec![Line::from(spans)];
+        if area.height > 1 {
+            let display = if self.view.filter().is_empty() {
+                "all"
+            } else {
+                self.view.filter().raw()
+            };
+            let tag = if self.view.marked_only() {
+                "MARKED ONLY"
+            } else {
+                "marks"
+            };
+            let mut tags = vec![
+                Span::styled(" Display  ", Style::default().fg(Color::Cyan)),
+                Span::raw(display),
+                Span::styled(
+                    format!("    {tag} {}", self.view.mark_count()),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ];
+            if let Some(key) = self.view.focus() {
+                tags.push(Span::styled(
+                    format!("    Focus {key}  [Esc clear]"),
+                    Style::default().fg(Color::Magenta),
+                ));
+            }
+            if self.view.pending(&self.store) {
+                tags.push(Span::raw("    Filtering…"));
+            }
+            match self.mode {
+                Mode::Stats=>rows.push(Line::styled(" All captured packets • not limited by the display filter",Style::default().fg(Color::Cyan))),
+                Mode::Stream=>rows.push(Line::styled(" Session • all retained packets in both directions, independent of display filter",Style::default().fg(Color::Cyan))),
+                _=>rows.push(Line::from(tags)),
+            }
+            let mut origin = vec![Span::styled(" Source   ", Style::default().fg(Color::Cyan))];
+            if self.session.is_some() {
+                let bpf = if self.bpf.is_empty() {
+                    "all"
+                } else {
+                    &self.bpf
+                };
+                origin.push(Span::raw(format!("BPF: {bpf}    ")));
+            }
+            origin.push(Span::raw(&self.source));
+            rows.push(Line::from(origin));
+        }
+        f.render_widget(Paragraph::new(rows), area);
+    }
+    fn drops(&self) -> (u64, bool) {
+        let lost = self
+            .kernel
+            .iter()
+            .fold(0u64, |n, (_, s)| n.saturating_add(s.dropped));
+        let unknown = self.kernel.is_empty()
+            || self
+                .kernel
+                .iter()
+                .any(|(_, s)| !s.available || s.error.is_some());
+        (lost, unknown)
+    }
+    fn footer(&self, f: &mut Frame, area: Rect) {
+        let hint=match self.mode {
+            Mode::List=>"↑↓ move   Enter detail   / filter   F find   s stream   a stats   e export   ? help   q quit",
+            Mode::Kernel|Mode::Help=>"↑↓ scroll   PgUp/PgDn page   Esc back   Ctrl+C quit",
+            Mode::Stats=>"Tab sections   ↑↓ select   Enter focus / jump   Esc back",
+            Mode::Detail|Mode::Stream=>"",
+        };
+        let status = self.live_status.as_ref();
+        let alert = status.and_then(|s| s.fatal.as_deref().or(s.warning.as_deref()));
+        let (status, color): (Cow<'_, str>, Color) = if let Some(msg) = alert {
+            (Cow::Borrowed(msg), Color::LightRed)
+        } else if let Some(job) = &self.job {
+            let name = match job {
+                Job::Search(_) => "Searching".to_string(),
+                Job::Stream { next, .. } => format!("Reassembling session • packet #{next}"),
+                Job::Export(w) => format!("Exporting {} / {}", w.count(), self.view.len()),
+            };
+            (format!("{name}  •  Esc cancel").into(), Color::Yellow)
+        } else if let Some((text, error)) = &self.message {
+            (
+                Cow::Borrowed(text.as_str()),
+                if *error {
+                    Color::LightRed
+                } else {
+                    Color::LightGreen
+                },
+            )
+        } else if let Some(s) = status {
+            (format!("Spill {}   pruned {}   discarded {}   p freeze   r stop/restart   K capture details",s.spill.retained,s.spill.pruned,s.discarded).into(),if s.discarded+s.spill.pruned>0{Color::Yellow}else{Color::Gray})
+        } else {
+            (Cow::Borrowed("m mark   M marked only   t conversations   v preview   C columns   R colors   P profile"),Color::Gray)
+        };
+        let mut lines = vec![];
+        if area.height > 1 || alert.is_some() || self.job.is_some() || self.message.is_some() {
+            lines.push(Line::styled(
+                format!(" {status}"),
+                Style::default().fg(color),
+            ));
+        }
+        if !hint.is_empty() {
+            lines.push(Line::styled(
+                format!(" {hint}"),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        f.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn list(&mut self, f: &mut Frame, area: Rect) -> io::Result<()> {
+        let mut table_area = area;
+        let mut preview = None;
+        if self.profile.preview() && !self.view.is_empty() {
+            if area.width >= 140 && area.height >= 18 {
+                table_area.width = area.width - area.width / 3;
+                preview = Some(Rect::new(
+                    table_area.right(),
+                    area.y,
+                    area.width - table_area.width,
+                    area.height,
+                ));
+            } else if area.height >= 24 && area.width >= 60 {
+                table_area.height = area.height - area.height / 3;
+                preview = Some(Rect::new(
+                    area.x,
+                    table_area.bottom(),
+                    area.width,
+                    area.height - table_area.height,
+                ));
+            }
+        }
+        if self.view.is_empty() {
+            let empty = if self.view.pending(&self.store) || self.store.loading() {
+                " Indexing / filtering…"
+            } else if self.view.marked_only() {
+                " No marked packets here. Press M to leave marks-only mode."
+            } else if self.view.focus().is_some() {
+                " No packets in this flow in the current window. Esc clears focus."
+            } else if !self.view.filter().is_empty() {
+                " No packets match. Press / to edit or x to clear the display filter."
+            } else if self.session.is_some() {
+                " Waiting for packets…  K capture details   ? help   q quit"
+            } else {
+                " Empty capture. Press ? for help or q to quit."
+            };
+            f.render_widget(Paragraph::new(empty).fg(Color::Yellow), area);
+            return Ok(());
+        }
+        let layout = columns(self.profile.columns(), table_area.width);
+        let header = Row::new(
+            std::iter::once(Cell::from(" ")).chain(
+                layout
+                    .iter()
+                    .map(|(c, _)| Cell::from(c.name().to_ascii_uppercase())),
+            ),
+        )
+        .style(Style::default().fg(Color::Black).bg(Color::Cyan).bold());
+        let range = self
+            .view
+            .viewport(table_area.height.saturating_sub(1) as usize);
+        let mut rows = Vec::with_capacity(range.len());
+        for index in range {
+            let id = self.view.id(index).unwrap();
+            let p = self.store.packet(id)?;
+            let selected = self.view.selected() == Some(id);
+            let mark = match (selected, self.view.marked(id)) {
+                (true, true) => ">*",
+                (true, false) => "> ",
+                (false, true) => " *",
+                _ => "  ",
+            };
+            let cells = std::iter::once(Cell::from(mark))
+                .chain(layout.iter().map(|(c, _)| Cell::from(cell(*c, &p))));
+            let color = self.profile.color(&p);
+            let style = if selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(if color == Color::Reset {
+                        Color::White
+                    } else {
+                        color
+                    })
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            rows.push(Row::new(cells).style(style));
+        }
+        let widths = std::iter::once(Constraint::Length(2))
+            .chain(layout.iter().map(|(_, width)| Constraint::Length(*width)));
+        f.render_widget(
+            Table::new(rows, widths).header(header).column_spacing(1),
+            table_area,
+        );
+        if let Some(rect) = preview {
+            let p = self.current()?;
+            detail::preview(f, rect, &p);
+        }
+        Ok(())
+    }
+    fn kernel_info(&mut self, f: &mut Frame, area: Rect) {
+        let mut lines = vec![format!("Source: {}", self.source)];
+        if let Some(s) = &self.live_status {
+            lines.push(format!(
+                "BPF: {}",
+                if self.bpf.is_empty() {
+                    "all"
+                } else {
+                    &self.bpf
+                }
+            ));
+            lines.push(format!(
+                "Ingested {}    written {}    {} files    {} bytes",
+                s.received, s.written, s.files, s.bytes
+            ));
+            if let Some(recording) = &self.recording {
+                lines.push(format!("Recording: {}", recording.display()));
+            }
+            lines.push(format!(
+                "Spill: {} packets, {} bytes retained; {} pruned",
+                s.spill.retained, s.spill.bytes, s.spill.pruned
+            ));
+            lines.push(format!(
+                "Discarded {}    cleared {}",
+                s.discarded, s.cleared
+            ));
+            for (name, k) in &self.kernel {
+                lines.push(String::new());
+                lines.push(name.clone());
+                if k.available {
+                    lines.push(format!(
+                        "  driver received {}    kernel dropped {}    interface dropped {}",
+                        k.received, k.dropped, k.interface_dropped
+                    ));
+                } else {
+                    lines.push("  Driver counters unavailable".into());
+                }
+                if let Some(error) = &k.error {
+                    lines.push(format!("  {error}"));
+                }
+            }
+            lines.push(
+                "Driver counters are platform-specific; a missing counter is not zero.".into(),
+            );
+        } else {
+            lines.push("Offline analysis: driver drop counts are not available.".into());
+        }
+        self.text_page(f, area, " Capture details  •  Esc back ", lines);
+    }
+    fn text_page(&mut self, f: &mut Frame, area: Rect, title: &str, lines: Vec<String>) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::Cyan));
+        let height = block.inner(area).height as usize;
+        self.scroll = self.scroll.min(lines.len().saturating_sub(height));
+        let lines = lines
+            .into_iter()
+            .skip(self.scroll)
+            .take(height)
+            .map(|s| {
+                let section = s.len() > 1 && s.chars().all(|c| c.is_uppercase() || c == ' ');
+                if section {
+                    Line::styled(s, Style::default().fg(Color::Cyan).bold())
+                } else {
+                    Line::from(s)
+                }
+            })
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(lines).block(block), area);
+    }
+}
+
+fn cell(c: Column, p: &Packet) -> String {
+    use Column::*;
+    let d = &p.parsed;
+    let f = &p.frame;
+    let timing = |t: Option<u64>| {
+        t.map_or_else(String::new, |n| format!("{:.3} ms", n as f64 / 1_000_000.0))
+    };
+    match c {
+        No => f.id.to_string(),
+        Time => format!(
+            "{:02}:{:02}:{:02}.{:06}",
+            f.ts_ns / 3_600_000_000_000 % 24,
+            f.ts_ns / 60_000_000_000 % 60,
+            f.ts_ns / 1_000_000_000 % 60,
+            f.ts_ns / 1000 % 1_000_000
+        ),
+        Iface => f.iface.to_string(),
+        Proto => d.label().to_string(),
+        Len => f.original_len.to_string(),
+        Caplen => f.data.len().to_string(),
+        Direction => f.direction.to_string(),
+        Src => d.src_display(),
+        Dst => d.dst_display(),
+        Info => d.info.clone(),
+        Sport => d.src_port.map(|p| p.to_string()).unwrap_or_default(),
+        Dport => d.dst_port.map(|p| p.to_string()).unwrap_or_default(),
+        Vlan => d.vlan.map(|v| v.to_string()).unwrap_or_default(),
+        Stream => {
+            if p.analysis.session == 0 {
+                String::new()
+            } else {
+                p.analysis.session.to_string()
+            }
+        }
+        Flags => d
+            .tcp
+            .map(|t| format!("0x{:03x}", t.flags))
+            .unwrap_or_default(),
+        Seq => d.tcp.map(|t| t.seq.to_string()).unwrap_or_default(),
+        Ack => d.tcp.map(|t| t.ack.to_string()).unwrap_or_default(),
+        Rtt => timing(p.analysis.rtt_ns),
+        DnsTime => timing(p.analysis.dns_ns),
+        Expert => flow::expert(p).unwrap_or_default(),
+        Linktype => f.linktype.to_string(),
+    }
+}
+
+fn columns(requested: &[Column], width: u16) -> Vec<(Column, u16)> {
+    use Column::*;
+    let defaults = requested == Column::DEFAULT;
+    let mut available = width.saturating_sub(2);
+    let mut columns = Vec::with_capacity(requested.len());
+    for &col in requested {
+        if defaults
+            && (width < 108 && col == Iface
+                || width < 89 && col == Time
+                || width < 70 && col == Len
+                || width < 56 && matches!(col, Src | Dst))
+        {
+            continue;
+        }
+        let target = match col {
+            No => 7,
+            Time => 15,
+            Iface => 12,
+            Proto => 8,
+            Len | Caplen | Sport | Dport | Vlan | Flags => 6,
+            Src | Dst => {
+                if width >= 118 {
+                    21
+                } else {
+                    15
+                }
+            }
+            Info | Expert => 16,
+            Rtt | DnsTime => 12,
+            Stream | Direction | Linktype => 9,
+            Seq | Ack => 10,
+        };
+        let keep = if defaults && col != Info { 9 } else { 0 };
+        let n = available.saturating_sub(1 + keep).min(target);
+        if n < 3 {
+            continue;
+        }
+        available -= n + 1;
+        columns.push((col, n));
+    }
+    if !columns.is_empty() {
+        let ix = columns
+            .iter()
+            .position(|(c, _)| matches!(c, Info | Expert))
+            .unwrap_or(columns.len() - 1);
+        columns[ix].1 += available;
+    }
+    columns
+}

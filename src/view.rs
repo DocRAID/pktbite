@@ -240,7 +240,8 @@ impl View {
 
     /// One bounded quantum of filtering or indexing. A second pass over newly
     /// indexed packets is unnecessary, even when a profile sets a startup filter.
-    pub fn sync(&mut self, store: &mut Store) -> io::Result<Option<u64>> {
+    /// A frozen window may still be re-filtered without reading another frame.
+    pub fn sync(&mut self, store: &mut Store, advance_source: bool) -> io::Result<Option<u64>> {
         let range = store.ids();
         let expired = self.selected.filter(|id| !range.contains(id));
         if range.is_empty() {
@@ -271,7 +272,7 @@ impl View {
                 break;
             }
         }
-        if self.next == range.end {
+        if advance_source && self.next == range.end {
             if let Store::Offline(file) = store {
                 if file.loading() {
                     file.step(|p| self.observe(p))?;
@@ -377,7 +378,7 @@ mod tests {
             if let Store::Live(w) = s {
                 w.sync_from(&r.window);
             }
-            v.sync(s).unwrap()
+            v.sync(s, true).unwrap()
         };
         sync(&mut view, &mut store, &ring);
         assert!(view.select_id(3));
@@ -402,14 +403,14 @@ mod tests {
         }
         let mut store = Store::Live(ring.window);
         let mut view = View::new(DisplayFilter::default(), true);
-        view.sync(&mut store).unwrap();
+        view.sync(&mut store, true).unwrap();
         view.toggle_mark();
         let mut find = Find::new(Search::parse("hex:02").unwrap(), &view, false);
         assert_eq!(find.step(&mut view, &mut store).unwrap(), Some(true));
         assert_eq!(view.selected(), Some(2));
         view.toggle_mark();
         view.toggle_marked_only();
-        view.sync(&mut store).unwrap();
+        view.sync(&mut store, true).unwrap();
         assert_eq!((view.len(), view.id(0), view.id(1)), (2, Some(2), Some(8)));
         view.toggle_mark();
         assert_eq!((view.len(), view.selected()), (1, Some(8)));

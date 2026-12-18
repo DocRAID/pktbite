@@ -1,0 +1,334 @@
+use super::*;
+use crossterm::event::KeyEvent;
+
+impl App {
+    pub(super) fn key(&mut self, key: KeyEvent) -> io::Result<()> {
+        use KeyCode::*;
+        let code = key.code;
+        self.message = None;
+        if self.job.is_some() {
+            match code {
+                Esc => {
+                    if let Some(Job::Search(cancelled)) = self.job.take() {
+                        self.last_find = Some(cancelled.query);
+                    }
+                    self.note("Cancelled");
+                }
+                Char('q') => self.exit = true,
+                _ => {}
+            }
+            return Ok(());
+        }
+        if let Some(mut edit) = self.editor.take() {
+            match code {
+                Esc => return Ok(()),
+                Enter => match self.apply(edit.kind, &edit.text) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => edit.error = Some(err.to_string()),
+                },
+                _ => edit.key(key, self.profile.history()),
+            }
+            self.editor = Some(edit);
+            return Ok(());
+        }
+        match self.mode {
+            Mode::List => self.list_key(key)?,
+            Mode::Help | Mode::Kernel => match code {
+                Esc | Char('q' | '?' | 'K') => self.mode = Mode::List,
+                Down | Char('j') => self.scroll = self.scroll.saturating_add(1),
+                Up | Char('k') => self.scroll = self.scroll.saturating_sub(1),
+                PageDown => self.scroll = self.scroll.saturating_add(10),
+                PageUp => self.scroll = self.scroll.saturating_sub(10),
+                Home => self.scroll = 0,
+                End => self.scroll = usize::MAX,
+                _ => {}
+            },
+            Mode::Stats => match self.dashboard.key(code, &self.stats) {
+                dashboard::Action::Back => self.mode = Mode::List,
+                dashboard::Action::Focus(key) => {
+                    self.view.focus_on(Some(key));
+                    self.mode = Mode::List;
+                }
+                dashboard::Action::Goto(id) => {
+                    self.mode = Mode::List;
+                    self.goto(id)?;
+                }
+                dashboard::Action::None => {}
+            },
+            Mode::Detail => {
+                let p = self.current()?;
+                match self.detail.key(code, &p) {
+                    detail::Action::Back => self.mode = Mode::List,
+                    detail::Action::Next => self.view.move_by(1),
+                    detail::Action::Previous => self.view.move_by(-1),
+                    detail::Action::Stream => self.start_stream()?,
+                    detail::Action::Copy(value) => self.copy(&value)?,
+                    detail::Action::None => {}
+                }
+            }
+            Mode::Stream => match self.stream.as_mut().unwrap().key(code) {
+                stream::Action::Back => {
+                    self.stream = None;
+                    self.mode = if self.from_detail {
+                        Mode::Detail
+                    } else {
+                        Mode::List
+                    };
+                }
+                stream::Action::Find => self.prompt(Input::StreamFind),
+                stream::Action::Save => self.prompt(Input::StreamSave),
+                stream::Action::Message(msg) => self.note(msg),
+                stream::Action::None => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn list_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        use KeyCode::*;
+        match key.code {
+            Char('q') => self.exit = true,
+            Char('?') | F(1) => {
+                self.mode = Mode::Help;
+                self.scroll = 0;
+            }
+            Char('K') => {
+                self.mode = Mode::Kernel;
+                self.scroll = 0;
+            }
+            Char('p') => {
+                self.frozen = !self.frozen;
+                self.note(if !self.frozen {
+                    "View resumed"
+                } else if self.session.is_some() {
+                    "View frozen; live recording is independent"
+                } else {
+                    "View frozen; indexing paused"
+                });
+            }
+            Char('r') => {
+                let session = self
+                    .session
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("restart applies to live capture only"))?;
+                if session.refresh(None).running {
+                    session.stop()?;
+                    self.note("Capture stopped and pending frames drained | r restart");
+                } else {
+                    session.restart()?;
+                    self.note("Capture restarted");
+                }
+                self.refresh_live()?;
+            }
+            Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.require_complete()?;
+                self.prompt(Input::Find);
+            }
+            Char('f') => self.view.end(!self.view.follow),
+            Char('j') | Down => self.view.move_by(1),
+            Char('k') | Up => self.view.move_by(-1),
+            Home => self.view.move_by(isize::MIN),
+            End => self.view.end(self.session.is_some()),
+            PageDown => self.view.move_by(self.view.rows as isize),
+            PageUp => self.view.move_by(-(self.view.rows as isize)),
+            Enter => {
+                self.current()?;
+                self.mode = Mode::Detail;
+                self.detail = Detail::default();
+            }
+            Char('/') => self.prompt(Input::Filter),
+            Char('x') => self.view.set_filter("").map_err(io::Error::other)?,
+            Esc if self.view.focus().is_some() => self.view.focus_on(None),
+            Esc if self.view.marked_only() => self.view.toggle_marked_only(),
+            Char('t') => {
+                self.dashboard.open_flows();
+                self.mode = Mode::Stats;
+            }
+            Tab | Char('a') => {
+                self.dashboard.open_overview();
+                self.mode = Mode::Stats;
+            }
+            Char('s') => self.start_stream()?,
+            Char('g') => self.prompt(Input::Goto),
+            Char('F' | 'n' | 'N') => {
+                self.require_complete()?;
+                let repeat = if key.code == Char('F') {
+                    None
+                } else {
+                    self.last_find.take()
+                };
+                if let Some(search) = repeat {
+                    self.job = Some(Job::Search(Find::new(
+                        search,
+                        &self.view,
+                        key.code == Char('N'),
+                    )));
+                } else {
+                    self.prompt(Input::Find);
+                }
+            }
+            Char('m' | ' ') => {
+                if self.view.toggle_mark().is_none() {
+                    self.note("No packet selected");
+                }
+            }
+            Char('M') => self.view.toggle_marked_only(),
+            Char('e') => {
+                self.require_complete()?;
+                self.prompt(Input::Export);
+            }
+            Char('v') => self.profile.toggle_preview(),
+            Char('C') => self.prompt(Input::Columns),
+            Char('P') => self.prompt(Input::Profile),
+            Char('R') => self.prompt(Input::Color),
+            Char('c') if self.session.is_some() => self.prompt(Input::Clear),
+            Char('c') => self.note("Offline files are read-only"),
+            Char('y') => {
+                let packet = self.current()?;
+                if packet.frame.data.len() > 1024 * 1024 {
+                    return Err(io::Error::other(
+                        "packet exceeds 1 MiB clipboard limit; export instead",
+                    ));
+                }
+                self.copy(&export::packet_text(&packet)?)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn prompt(&mut self, kind: Input) {
+        let initial = match kind {
+            Input::Filter => self.view.filter().raw().into(),
+            Input::Columns => self
+                .profile
+                .columns()
+                .iter()
+                .map(|c| c.name())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        let mut edit = Editor::new(kind, initial);
+        if kind == Input::StreamSave {
+            edit.hint = Some(self.stream.as_ref().unwrap().save_description());
+        }
+        if kind == Input::Export {
+            edit.hint = Some(format!(
+                "{} displayed packets to a NEW .pcapng / .pcap / .csv / .json | Esc cancel",
+                self.view.len()
+            ));
+        }
+        self.editor = Some(edit);
+    }
+
+    fn goto(&mut self, id: u64) -> io::Result<()> {
+        if self.view.select_id(id) {
+            return Ok(());
+        }
+        let reason = if self.store.ids().contains(&id) {
+            "hidden by this view"
+        } else {
+            "expired or not indexed"
+        };
+        Err(io::Error::other(format!("Packet #{id} is {reason}")))
+    }
+    fn require_complete(&self) -> io::Result<()> {
+        if self.store.loading() || self.view.pending(&self.store) {
+            return Err(io::Error::other(
+                "Indexing/filtering: resume and wait for completion before this operation",
+            ));
+        }
+        self.store.check_source()
+    }
+    fn start_stream(&mut self) -> io::Result<()> {
+        self.require_complete()?;
+        let p = self.current()?;
+        let builder = StreamBuilder::new(&p).map_err(io::Error::other)?;
+        self.job = Some(Job::Stream {
+            builder: Box::new(builder),
+            session: p.analysis.session,
+            next: self.store.ids().start,
+        });
+        Ok(())
+    }
+    fn apply(&mut self, kind: Input, text: &str) -> io::Result<()> {
+        let path = Path::new(text.trim());
+        match kind {
+            Input::Filter => {
+                self.view.set_filter(text).map_err(io::Error::other)?;
+                self.profile.remember(self.view.filter());
+            }
+            Input::Find => {
+                let expr = Search::parse(text).map_err(io::Error::other)?;
+                self.job = Some(Job::Search(Find::new(expr, &self.view, false)));
+            }
+            Input::Goto => self.goto(
+                text.trim()
+                    .parse()
+                    .map_err(|_| io::Error::other("Enter a packet number"))?,
+            )?,
+            Input::Export => {
+                self.require_complete()?;
+                if self.view.is_empty() {
+                    return Err(io::Error::other("No packets to export"));
+                }
+                self.job = Some(Job::Export(Box::new(Exporter::create(path)?)));
+            }
+            Input::Columns => self.profile.set_columns(text).map_err(io::Error::other)?,
+            Input::Color => {
+                self.profile.add_rule(text).map_err(io::Error::other)?;
+                self.note(format!("{} custom color rules", self.profile.rule_count()));
+            }
+            Input::Profile => {
+                self.profile.save(path, self.view.filter())?;
+                self.note(format!("Saved profile to {}", path.display()));
+            }
+            Input::StreamFind => self
+                .stream
+                .as_mut()
+                .unwrap()
+                .search(text)
+                .map_err(io::Error::other)?,
+            Input::StreamSave => {
+                let count = self.stream.as_ref().unwrap().save(path)?;
+                self.note(format!("Saved {count} stream bytes"));
+            }
+            Input::Clear => {
+                if !text.trim().eq_ignore_ascii_case("yes") {
+                    return Err(io::Error::other(
+                        "Type yes to clear, or Esc to keep packets",
+                    ));
+                }
+                self.session.as_mut().unwrap().clear();
+                self.view.clear();
+                self.frozen = false;
+                self.refresh_live()?;
+                self.note("Live clear requested; recordings retained");
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, text: &str) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            clipboard_win::set_clipboard_string(text)
+                .map_err(|e| io::Error::other(format!("Clipboard: {e}")))?;
+            self.note(format!("Copied {} bytes", text.len()));
+        }
+        #[cfg(unix)]
+        {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            use std::io::Write;
+            if text.len() > 74_000 {
+                return Err(io::Error::other("Text too large for OSC 52; use export"));
+            }
+            let mut out = stdout().lock();
+            write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
+            out.flush()?;
+            self.note("Clipboard request sent via OSC 52 (terminal support required)");
+        }
+        Ok(())
+    }
+}

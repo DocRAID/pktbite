@@ -1,0 +1,158 @@
+use super::*;
+use crossterm::event::KeyCode::*;
+use pktbite::{model::Frame, pcap_io::Recording};
+use ratatui::backend::TestBackend;
+
+fn submit_path(app: &mut App, key: char, path: &Path) {
+    send(app, Char(key));
+    app.editor.as_mut().unwrap().paste(path.to_str().unwrap());
+    app.key(Enter.into()).unwrap();
+}
+
+fn trace(dir: &Path, count: u64) -> App {
+    let path = dir.join("ui.pcapng");
+    let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+    let mut data = vec![0; 14];
+    data[12] = 8;
+    data.extend([
+        0x45, 0, 0, 30, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 8, 1, 8, 2, 0, 10, 0, 0,
+    ]);
+    for id in 1..=count {
+        data.truncate(42);
+        data.extend((id as u16).to_be_bytes());
+        w.write(&Frame {
+            id,
+            ts_ns: id * 1000,
+            linktype: 1,
+            iface: "en0".into(),
+            original_len: data.len() as u32,
+            data: data.clone().into(),
+            ..Frame::default()
+        })
+        .unwrap();
+    }
+    w.finish().unwrap();
+    let file = Offline::open(&path, vec![]).unwrap();
+    App::file(
+        file,
+        "fixture".into(),
+        Profile::default(),
+        DisplayFilter::default(),
+    )
+}
+fn send(app: &mut App, code: KeyCode) {
+    app.key(code.into()).unwrap();
+    app.advance().unwrap();
+}
+fn idle(app: &mut App) {
+    while app.busy() {
+        app.advance().unwrap();
+    }
+    app.snapshot().unwrap();
+}
+fn text(app: &mut App, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|f| app.render(f).unwrap()).unwrap();
+    term.backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>()
+}
+
+#[test]
+fn freeze_and_modal_hold_indexing_without_resetting_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 4100);
+    app.advance().unwrap();
+    send(&mut app, Char('p'));
+    let before = app.view.len();
+    assert!(before > 0 && before < 4100);
+    app.advance().unwrap();
+    assert_eq!(app.view.len(), before);
+    assert!(text(&mut app, 110, 30).contains("FROZEN"));
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste("udp");
+    send(&mut app, Enter);
+    idle(&mut app);
+    assert_eq!(app.store.ids().end, before as u64 + 1);
+    assert_eq!(app.view.len(), before);
+    send(&mut app, Enter);
+    assert!(text(&mut app, 110, 30).contains("Ethernet"));
+    send(&mut app, Esc);
+    send(&mut app, Char('p'));
+    idle(&mut app);
+    assert_eq!((app.view.len(), app.view.selected()), (4100, Some(1)));
+    assert!(text(&mut app, 12, 3).contains("Resize"));
+}
+
+#[test]
+fn invalid_filter_keeps_view_history_and_error_editor_then_marks_export_exact_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 4);
+    idle(&mut app);
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste("udp");
+    send(&mut app, Enter);
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste(" and port 99999");
+    send(&mut app, Enter);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    assert_eq!(app.view.filter().raw(), "udp");
+    assert_eq!(app.profile.history()[0], "udp");
+    send(&mut app, Esc);
+    send(&mut app, Down);
+    send(&mut app, Char('m'));
+    send(&mut app, Char('M'));
+    assert_eq!(app.view.selected(), Some(2));
+    let path = dir.path().join("marked.json");
+    submit_path(&mut app, 'e', &path);
+    send(&mut app, Esc);
+    assert!(!path.exists());
+    submit_path(&mut app, 'e', &path);
+    idle(&mut app);
+    let rows: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["number"], 2);
+    assert_eq!(rows[0]["protocol"], "UDP");
+}
+
+#[test]
+fn copy_uses_captured_bytes_and_never_includes_adjacent_field_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 2);
+    idle(&mut app);
+    let p = app.current().unwrap();
+    let summary = export::packet_text(&p).unwrap();
+    assert!(summary.contains("\"number\": 1"));
+    assert!(summary.ends_with("00 0a 00 00 00 01"));
+    let mut detail = Detail::default();
+    detail.key(Tab, &p);
+    for _ in 0..12 {
+        detail.key(Right, &p);
+    }
+    assert!(matches!(detail.key(Char('y'),&p),detail::Action::Copy(s) if s=="08 00"));
+    detail.key(Tab, &p);
+    assert!(matches!(detail.key(Char('y'),&p),detail::Action::Copy(s) if s=="0x0800"));
+}
+
+#[test]
+fn follow_stream_reads_whole_session_not_just_marked_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 4);
+    idle(&mut app);
+    send(&mut app, Char('m'));
+    send(&mut app, Char('M'));
+    send(&mut app, Enter);
+    send(&mut app, Char('s'));
+    idle(&mut app);
+    let path = dir.path().join("whole.bin");
+    submit_path(&mut app, 'w', &path);
+    assert_eq!(std::fs::read(path).unwrap(), [0, 1, 0, 2, 0, 3, 0, 4]);
+    send(&mut app, Esc);
+    assert!(app.mode == Mode::Detail);
+    send(&mut app, Esc);
+    assert!(app.mode == Mode::List);
+}
