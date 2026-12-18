@@ -92,6 +92,22 @@ fn section_switch_binary_resolution_negative_offset_and_legacy_blocks() {
 }
 
 #[test]
+fn truncated_payload_reports_the_record_and_absolute_offset_after_buffering() {
+    let bytes = hex("d4c3b2a1 02000400 00000000 00000000 ffff0000 01000000
+                   01000000 00000000 01000000 01000000 aa
+                   02000000 00000000 04000000 04000000 beef");
+    let mut reader = CaptureReader::new(BufReader::new(bytes.as_slice())).unwrap();
+    assert_eq!(next(&mut reader).0.id, 1);
+    let error = reader.next_frame().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    let message = error.to_string();
+    assert!(
+        message.contains("#2") && message.contains("offset 57"),
+        "{message}"
+    );
+}
+
+#[test]
 fn malformed_length_trailer_option_interface_and_partial_eof_fail() {
     assert!(CaptureReader::new(&[][..]).is_err());
     for tail in [

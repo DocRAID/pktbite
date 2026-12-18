@@ -42,7 +42,19 @@ struct Input<R> {
 
 impl<R: Read> Input<R> {
     fn exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
-        self.reader.read_exact(bytes)?;
+        if let Err(error) = self.reader.read_exact(bytes) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "truncated capture: expected {} bytes at offset {}",
+                        bytes.len(),
+                        self.offset
+                    ),
+                ));
+            }
+            return Err(error);
+        }
         self.offset += bytes.len() as u64;
         Ok(())
     }
@@ -504,9 +516,12 @@ impl<R: Read> CaptureReader<R> {
     /// excluding block headers, padding, flags and other options.
     pub fn next_frame(&mut self) -> io::Result<Option<(Frame, u64)>> {
         let next = match &mut self.format {
-            Format::Pcap(pcap) => pcap.next(&mut self.input)?,
-            Format::Pcapng(section, names) => section.next(&mut self.input, names)?,
-        };
+            Format::Pcap(pcap) => pcap.next(&mut self.input),
+            Format::Pcapng(section, names) => section.next(&mut self.input, names),
+        }
+        .map_err(|err| {
+            io::Error::new(err.kind(), format!("reading frame #{}: {err}", self.id + 1))
+        })?;
         let Some((mut frame, offset)) = next else {
             return Ok(None);
         };
