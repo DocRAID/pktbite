@@ -1,0 +1,430 @@
+//! Sequential dissection plus an on-demand byte store. A file is never mapped
+//! into the process: concurrent truncation returns an I/O error, not a fault.
+use crate::{
+    flow::{Analyzer, Snapshot},
+    function::infer_direction,
+    live::{MAX_FLOWS, TOP_ROWS},
+    model::{Analysis, Direction, Frame, Packet},
+    parse,
+    pcap_io::CaptureReader,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    net::IpAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+
+const PAGE: usize = 65_536;
+const CACHE_PACKETS: usize = 512;
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const INDEX_SIZE: usize = 56;
+type Row = [u8; INDEX_SIZE];
+
+struct Location {
+    offset: u64,
+    interface: u32,
+    captured: u32,
+    original: u32,
+    ts_ns: u64,
+    direction: Direction,
+    analysis: Analysis,
+}
+
+// Fixed-size private scratch records allow direct lookup in O(1). Presence bits
+// keep a real zero RTT distinguishable from a missing measurement.
+impl Location {
+    fn encode(&self) -> Row {
+        let a = self.analysis;
+        let flags = u8::from(a.retransmission)
+            | (u8::from(a.duplicate_ack) << 1)
+            | (u8::from(a.out_of_order) << 2)
+            | (u8::from(a.zero_window) << 3)
+            | (u8::from(a.rtt_ns.is_some()) << 4)
+            | (u8::from(a.dns_ns.is_some()) << 5);
+        let mut row = [0; INDEX_SIZE];
+        for (chunk, value) in row.chunks_exact_mut(8).zip([
+            self.offset,
+            self.ts_ns,
+            a.session,
+            a.rtt_ns.unwrap_or(0),
+            a.dns_ns.unwrap_or(0),
+        ]) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        row[40..44].copy_from_slice(&self.interface.to_ne_bytes());
+        row[44..48].copy_from_slice(&self.captured.to_ne_bytes());
+        row[48..52].copy_from_slice(&self.original.to_ne_bytes());
+        row[52] = flags;
+        row[53] = match self.direction {
+            Direction::Inbound => 1,
+            Direction::Outbound => 2,
+            Direction::Local => 3,
+            Direction::Unknown => 0,
+        };
+        row
+    }
+
+    fn decode(row: &Row) -> Self {
+        let long = |i: usize| u64::from_ne_bytes(row[i..i + 8].try_into().unwrap());
+        let word = |i: usize| u32::from_ne_bytes(row[i..i + 4].try_into().unwrap());
+        let flags = row[52];
+        Self {
+            offset: long(0),
+            ts_ns: long(8),
+            interface: word(40),
+            captured: word(44),
+            original: word(48),
+            direction: match row[53] {
+                1 => Direction::Inbound,
+                2 => Direction::Outbound,
+                3 => Direction::Local,
+                _ => Direction::Unknown,
+            },
+            analysis: Analysis {
+                session: long(16),
+                retransmission: flags & 1 != 0,
+                duplicate_ack: flags & 2 != 0,
+                out_of_order: flags & 4 != 0,
+                zero_window: flags & 8 != 0,
+                rtt_ns: (flags & 16 != 0).then(|| long(24)),
+                dns_ns: (flags & 32 != 0).then(|| long(32)),
+            },
+        }
+    }
+}
+
+struct ReaderAt {
+    input: BufReader<File>,
+    pos: u64,
+}
+
+impl ReaderAt {
+    fn new(file: File) -> Self {
+        Self {
+            input: BufReader::with_capacity(128 * 1024, file),
+            pos: 0,
+        }
+    }
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.pos != offset {
+            // seek_relative reuses buffered data for consecutive packet records.
+            self.input.seek_relative(offset as i64 - self.pos as i64)?;
+        }
+        self.input.read_exact(buf)?;
+        self.pos = offset + buf.len() as u64;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    disk: Option<ReaderAt>,
+    saved: u64,
+    tail: Vec<Row>,
+}
+
+impl Index {
+    fn push(&mut self, row: Row) -> io::Result<()> {
+        if self.tail.len() == PAGE {
+            if self.disk.is_none() {
+                self.disk = Some(ReaderAt::new(tempfile::tempfile()?));
+            }
+            let disk = self.disk.as_mut().unwrap();
+            let start = disk.input.seek(SeekFrom::End(0))?;
+            disk.input.get_mut().write_all(self.tail.as_flattened())?;
+            disk.pos = start + self.tail.as_flattened().len() as u64;
+            self.saved += self.tail.len() as u64;
+            self.tail.clear();
+        }
+        self.tail.push(row);
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.saved + self.tail.len() as u64
+    }
+    fn location(&mut self, id: u64) -> io::Result<Location> {
+        if id == 0 || id > self.len() {
+            return Err(io::Error::other(format!("packet #{id} is not indexed")));
+        }
+        if id > self.saved {
+            return Ok(Location::decode(&self.tail[(id - 1 - self.saved) as usize]));
+        }
+        let mut row = [0; INDEX_SIZE];
+        self.disk
+            .as_mut()
+            .unwrap()
+            .read((id - 1) * INDEX_SIZE as u64, &mut row)?;
+        Ok(Location::decode(&row))
+    }
+}
+
+/// Bounded FIFO of rendered packets. Bulk filtering and export bypass this cache.
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<u64, Arc<Packet>>,
+    order: VecDeque<u64>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn insert(&mut self, p: Arc<Packet>) {
+        let bytes = p.frame.data.len();
+        while self.entries.len() >= CACHE_PACKETS || self.bytes + bytes > CACHE_BYTES {
+            let Some(first) = self.order.pop_front() else {
+                break;
+            };
+            self.bytes -= self.entries.remove(&first).unwrap().frame.data.len();
+        }
+        self.bytes += bytes;
+        self.order.push_back(p.frame.id);
+        self.entries.insert(p.frame.id, p);
+    }
+}
+
+pub struct Offline {
+    input: Option<CaptureReader<BufReader<File>>>,
+    data: ReaderAt,
+    source_len: u64,
+    modified: Option<SystemTime>,
+    index: Index,
+    names: HashMap<(Arc<str>, u32), u32>,
+    interfaces: Vec<(Arc<str>, u32)>,
+    local: Vec<IpAddr>,
+    cache: Cache,
+    analyzer: Analyzer,
+    progress: u64,
+}
+
+impl Offline {
+    pub fn open(path: &Path, local: Vec<IpAddr>) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other(
+                "offline navigation requires a regular file",
+            ));
+        }
+        let data = ReaderAt::new(File::open(path)?);
+        Ok(Self {
+            input: Some(CaptureReader::new(BufReader::with_capacity(
+                256 * 1024,
+                file,
+            ))?),
+            data,
+            source_len: meta.len(),
+            modified: meta.modified().ok(),
+            index: Index::default(),
+            names: HashMap::new(),
+            interfaces: Vec::new(),
+            local,
+            cache: Cache::default(),
+            analyzer: Analyzer::new(MAX_FLOWS),
+            progress: 0,
+        })
+    }
+    pub fn len(&self) -> u64 {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn loading(&self) -> bool {
+        self.input.is_some()
+    }
+    pub fn percent(&self) -> u64 {
+        if self.loading() {
+            self.progress.saturating_mul(100) / self.source_len.max(1)
+        } else {
+            100
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.analyzer.snapshot(0, TOP_ROWS)
+    }
+    pub fn check_source(&self) -> io::Result<()> {
+        let meta = self.data.input.get_ref().metadata()?;
+        if meta.len() != self.source_len || meta.modified().ok() != self.modified {
+            return Err(io::Error::other(
+                "capture changed while open; reopen the file before continuing",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Limit interactive indexing to short quanta, including on large snaplen files.
+    pub fn step(&mut self, mut observe: impl FnMut(&Packet)) -> io::Result<()> {
+        let start = Instant::now();
+        let Some(reader) = &mut self.input else {
+            return Ok(());
+        };
+        for _ in 0..4096 {
+            let Some((frame, offset)) = reader.next_frame()? else {
+                self.input = None;
+                return self.check_source();
+            };
+            let identity = (frame.iface.clone(), frame.linktype);
+            let interface = *self.names.entry(identity).or_insert_with(|| {
+                let ix = self.interfaces.len() as u32;
+                self.interfaces.push((frame.iface.clone(), frame.linktype));
+                ix
+            });
+            let mut p = parse::decode(frame);
+            infer_direction(&mut p, &self.local);
+            self.analyzer.observe(&mut p);
+            let row = Location {
+                offset,
+                interface,
+                ts_ns: p.frame.ts_ns,
+                original: p.frame.original_len,
+                captured: p.frame.data.len() as u32,
+                direction: p.frame.direction,
+                analysis: p.analysis,
+            };
+            self.index.push(row.encode())?;
+            self.progress = offset + p.frame.data.len() as u64;
+            observe(&p);
+            if start.elapsed() >= Duration::from_millis(8) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, id: u64, loc: Location) -> io::Result<Packet> {
+        let (iface, linktype) = &self.interfaces[loc.interface as usize];
+        let mut data: Arc<[u8]> = std::iter::repeat_n(0, loc.captured as usize).collect();
+        self.data
+            .read(loc.offset, Arc::get_mut(&mut data).unwrap())?;
+        let mut p = parse::decode(Frame {
+            id,
+            ts_ns: loc.ts_ns,
+            iface: iface.clone(),
+            linktype: *linktype,
+            original_len: loc.original,
+            direction: loc.direction,
+            data,
+        });
+        p.analysis = loc.analysis;
+        Ok(p)
+    }
+
+    pub fn packet(&mut self, id: u64) -> io::Result<Arc<Packet>> {
+        if let Some(p) = self.cache.entries.get(&id) {
+            return Ok(p.clone());
+        }
+        let loc = self.index.location(id)?;
+        let packet = Arc::new(self.read(id, loc)?);
+        self.cache.insert(packet.clone());
+        Ok(packet)
+    }
+
+    /// For stream reconstruction, reject other sessions using only index metadata.
+    pub fn visit(
+        &mut self,
+        id: u64,
+        session: Option<u64>,
+        mut f: impl FnMut(&Packet) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let loc = self.index.location(id)?;
+        if session.is_none_or(|s| s == loc.analysis.session) {
+            if let Some(p) = self.cache.entries.get(&id) {
+                f(p)?;
+            } else {
+                f(&self.read(id, loc)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcap_io::Recording;
+
+    #[test]
+    fn disk_index_seeks_both_ways_and_preserves_zero_timing_and_flags() {
+        let mut index = Index::default();
+        for i in 1..=(2 * PAGE + 5) as u64 {
+            index
+                .push(
+                    Location {
+                        offset: i * 100,
+                        interface: 1,
+                        captured: 99,
+                        original: 120,
+                        ts_ns: i * 3,
+                        direction: Direction::Outbound,
+                        analysis: Analysis {
+                            session: i / 11,
+                            duplicate_ack: true,
+                            dns_ns: Some(0),
+                            ..Analysis::default()
+                        },
+                    }
+                    .encode(),
+                )
+                .unwrap();
+        }
+        assert_eq!(index.tail.len(), 5);
+        for i in [PAGE as u64 + 2, 1, index.len(), PAGE as u64, 3] {
+            let loc = index.location(i).unwrap();
+            assert_eq!(
+                (loc.offset, loc.ts_ns, loc.direction),
+                (i * 100, i * 3, Direction::Outbound)
+            );
+            assert_eq!(
+                (
+                    loc.analysis.session,
+                    loc.analysis.dns_ns,
+                    loc.analysis.rtt_ns
+                ),
+                (i / 11, Some(0), None)
+            );
+            assert!(loc.analysis.duplicate_ack);
+        }
+    }
+
+    #[test]
+    fn lazy_reads_survive_eviction_and_never_substitute_a_changed_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("trace.pcapng");
+        let mut writer = Recording::create(&path, &[], 0, 0).unwrap();
+        for i in 1u64..=600 {
+            writer
+                .write(&Frame {
+                    ts_ns: i * 7,
+                    original_len: 10,
+                    linktype: 1,
+                    iface: Arc::from("ethernet"),
+                    data: Arc::from(i.to_be_bytes()),
+                    ..Frame::default()
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        drop(writer);
+        let mut file = Offline::open(&path, Vec::new()).unwrap();
+        while file.loading() {
+            file.step(|_| {}).unwrap();
+        }
+        assert_eq!(file.snapshot().total.packets, 600);
+        for i in (1u64..=600).chain([2, 1, 599]) {
+            let p = file.packet(i).unwrap();
+            assert_eq!(p.frame.data.as_ref(), &i.to_be_bytes());
+            assert_eq!(p.frame.ts_ns, i * 7);
+        }
+        assert_eq!(file.cache.entries.len(), CACHE_PACKETS);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(32)
+            .unwrap();
+        assert!(file.check_source().is_err());
+    }
+}
