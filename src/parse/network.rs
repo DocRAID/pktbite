@@ -349,9 +349,12 @@ fn jumbo_length(b: &[u8]) -> Option<usize> {
 }
 
 fn sum_words(b: &[u8]) -> u64 {
-    let pairs = b.chunks_exact(2);
-    let odd = u64::from(pairs.remainder().first().copied().unwrap_or(0)) << 8;
-    odd + pairs.map(|w| u64::from(u16be(w, 0))).sum::<u64>()
+    let (pairs, rest) = b.as_chunks::<2>();
+    let odd = u64::from(rest.first().copied().unwrap_or(0)) << 8;
+    odd + pairs
+        .iter()
+        .map(|&w| u64::from(u16::from_be_bytes(w)))
+        .sum::<u64>()
 }
 
 fn checksum_status(mut sum: u64) -> &'static str {

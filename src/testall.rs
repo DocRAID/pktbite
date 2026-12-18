@@ -19,8 +19,10 @@ pub fn run() -> io::Result<()> {
     ];
     data.extend_from_slice(b"\x07example\x03org\x00\x00\x01\x00\x01");
     let sum: u32 = data[14..34]
-        .chunks_exact(2)
-        .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u32::from(u16::from_be_bytes(b)))
         .sum();
     let check = !((sum as u16).wrapping_add((sum >> 16) as u16));
     data[24..26].copy_from_slice(&check.to_be_bytes());

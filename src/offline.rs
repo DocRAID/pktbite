@@ -46,14 +46,14 @@ impl Location {
             | (u8::from(a.rtt_ns.is_some()) << 4)
             | (u8::from(a.dns_ns.is_some()) << 5);
         let mut row = [0; INDEX_SIZE];
-        for (chunk, value) in row.chunks_exact_mut(8).zip([
+        for (chunk, value) in row.as_chunks_mut::<8>().0.iter_mut().zip([
             self.offset,
             self.ts_ns,
             a.session,
             a.rtt_ns.unwrap_or(0),
             a.dns_ns.unwrap_or(0),
         ]) {
-            chunk.copy_from_slice(&value.to_ne_bytes());
+            *chunk = value.to_ne_bytes();
         }
         row[40..44].copy_from_slice(&self.interface.to_ne_bytes());
         row[44..48].copy_from_slice(&self.captured.to_ne_bytes());
