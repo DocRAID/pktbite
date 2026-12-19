@@ -410,6 +410,16 @@ impl App {
                 "Ingested {}    recorder accepted {}    flushed {}    synced {}",
                 s.received, s.accepted, s.written, s.synced
             ));
+            lines.push(format!("Analyzed {} (ordered frames)", s.analyzed));
+            for (name, queue) in [("Capture", s.capture_queue), ("Analysis", s.analysis_queue)] {
+                if name == "Analysis" && self.recording.is_none() {
+                    continue;
+                }
+                lines.push(format!(
+                    "{name} queue: {} frames, {} B / 32 MiB; peak {} B; {} waits",
+                    queue.packets, queue.bytes, queue.high_water, queue.waits,
+                ));
+            }
             if let Some(recording) = &self.recording {
                 lines.push(format!(
                     "Recording: {} ({} files, {} flushed bytes)",

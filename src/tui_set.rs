@@ -22,7 +22,7 @@ use pktbite::{
     filter::{DisplayFilter, Search},
     flow::Snapshot,
     function::KernelStats,
-    live::{Session, Status},
+    live::{Session, Status, TOP_ROWS},
     model::Packet,
     offline::Offline,
     profile::Profile,
@@ -72,6 +72,7 @@ pub struct App {
     live_status: Option<Status>,
     kernel: Vec<(String, KernelStats)>,
     stats: Arc<Snapshot>,
+    ranked: bool,
     mode: Mode,
     dashboard: Dashboard,
     detail: Detail,
@@ -101,6 +102,7 @@ impl App {
             live_status: None,
             kernel: Vec::new(),
             stats: Arc::default(),
+            ranked: false,
             mode: Mode::List,
             dashboard: Dashboard::default(),
             detail: Detail::default(),
@@ -163,19 +165,24 @@ impl App {
             return Ok(());
         };
         session.reap()?;
+        session.dashboard(self.mode == Mode::Stats);
         let status = session.refresh((!hold).then_some(window));
-        if !hold {
+        if !hold || self.mode == Mode::Stats {
             self.stats = status.stats.clone();
         }
         self.live_status = Some(status);
-        self.kernel = session.kernel();
+        if self.mode == Mode::Kernel {
+            self.kernel = session.kernel();
+        }
         Ok(())
     }
     fn snapshot(&mut self) -> io::Result<()> {
         if let Store::Offline(file) = &self.store {
             file.check_source()?;
-            if self.stats.total.packets != file.len() {
-                self.stats = Arc::new(file.snapshot());
+            let rank = self.mode == Mode::Stats;
+            if self.stats.total.packets != file.len() || (rank && !self.ranked) {
+                self.stats = Arc::new(file.snapshot(if rank { TOP_ROWS } else { 0 }));
+                self.ranked = rank;
             }
         }
         Ok(())

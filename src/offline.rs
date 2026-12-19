@@ -3,7 +3,7 @@
 use crate::{
     flow::{Analyzer, Snapshot},
     function::infer_direction,
-    live::{MAX_FLOWS, TOP_ROWS},
+    live::MAX_FLOWS,
     model::{Analysis, Direction, Frame, Packet},
     parse,
     pcap_io::CaptureReader,
@@ -258,8 +258,8 @@ impl Offline {
             100
         }
     }
-    pub fn snapshot(&self) -> Snapshot {
-        self.analyzer.snapshot(0, TOP_ROWS)
+    pub fn snapshot(&self, limit: usize) -> Snapshot {
+        self.analyzer.snapshot(0, limit)
     }
     pub fn check_source(&self) -> io::Result<()> {
         let meta = self.data.input.get_ref().metadata()?;
@@ -445,7 +445,8 @@ mod tests {
         while file.loading() {
             file.step(|_| {}).unwrap();
         }
-        assert_eq!(file.snapshot().total.packets, 600);
+        assert_eq!(file.snapshot(0).total.packets, 600);
+        assert_eq!(file.snapshot(1).interfaces[0].1.total.packets, 600);
         for i in (1u64..=600).chain([2, 1, 599]) {
             let p = file.packet(i).unwrap();
             assert_eq!(p.frame.data.as_ref(), &i.to_be_bytes());
