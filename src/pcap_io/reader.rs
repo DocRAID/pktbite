@@ -219,6 +219,7 @@ impl Classic {
         let frame = Frame {
             id: 0,
             ts_ns: seconds as u64 * SECOND + ns,
+            timestamp_missing: false,
             iface: self.name.clone(),
             linktype: self.linktype,
             original_len,
@@ -401,6 +402,7 @@ impl Section {
             Frame {
                 id: 0,
                 ts_ns,
+                timestamp_missing: simple,
                 iface: iface.name.clone(),
                 linktype: iface.linktype,
                 original_len,

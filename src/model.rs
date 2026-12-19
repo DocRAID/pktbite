@@ -28,13 +28,21 @@ impl fmt::Display for Direction {
 pub struct Frame {
     /// Assigned by the single ingest owner, in recording order, starting at 1.
     pub id: u64,
+    /// Only meaningful when `timestamp_missing` is false. Zero is a valid epoch.
     pub ts_ns: u64,
+    pub timestamp_missing: bool,
     pub iface: Arc<str>,
     /// Portable pcap LINKTYPE, not the platform-specific DLT value.
     pub linktype: u32,
     pub original_len: u32,
     pub direction: Direction,
     pub data: Arc<[u8]>,
+}
+
+impl Frame {
+    pub fn timestamp(&self) -> Option<u64> {
+        (!self.timestamp_missing).then_some(self.ts_ns)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]

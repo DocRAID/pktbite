@@ -29,6 +29,7 @@ pub fn run() -> io::Result<()> {
     let frame = Frame {
         id: 1,
         ts_ns: 1_700_000_012_345_678_901,
+        timestamp_missing: false,
         iface: Arc::from("diagnostic"),
         linktype: 1,
         original_len: data.len() as u32,

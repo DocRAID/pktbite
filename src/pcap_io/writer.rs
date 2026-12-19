@@ -45,7 +45,13 @@ fn interface_size(ng: bool, name: &str) -> u32 {
     }
 }
 
-fn write_interface(out: &mut impl Write, ng: bool, name: &str, linktype: u32) -> io::Result<u32> {
+fn write_interface(
+    out: &mut impl Write,
+    ng: bool,
+    name: &str,
+    linktype: u32,
+    snap: u32,
+) -> io::Result<u32> {
     let len = interface_size(ng, name);
     if ng {
         words(
@@ -54,7 +60,7 @@ fn write_interface(out: &mut impl Write, ng: bool, name: &str, linktype: u32) ->
                 INTERFACE,
                 len,
                 linktype,
-                MAX_PACKET,
+                snap,
                 2 | (name.len() as u32) << 16,
             ],
         )?;
@@ -62,7 +68,7 @@ fn write_interface(out: &mut impl Write, ng: bool, name: &str, linktype: u32) ->
         // if_tsresol: 10^-9 seconds, then opt_endofopt and the length trailer.
         words(out, [0x0001_0009, 9, 0, len])?;
     } else {
-        words(out, [PCAP_NANO, 0x0004_0002, 0, 0, MAX_PACKET, linktype])?;
+        words(out, [PCAP_NANO, 0x0004_0002, 0, 0, snap, linktype])?;
     }
     Ok(len)
 }
@@ -70,6 +76,9 @@ fn write_interface(out: &mut impl Write, ng: bool, name: &str, linktype: u32) ->
 fn packet_size(ng: bool, frame: &Frame, captured: u32) -> u32 {
     if !ng {
         return 16 + captured;
+    }
+    if frame.timestamp_missing {
+        return 16 + aligned(captured);
     }
     let options = match frame.direction {
         Direction::Unknown => 0,
@@ -87,7 +96,11 @@ fn write_packet(
     captured: u32,
     len: u32,
 ) -> io::Result<()> {
-    let ts = frame.ts_ns;
+    let Some(ts) = frame.timestamp() else {
+        words(out, [SIMPLE, len, frame.original_len])?;
+        padded(out, &frame.data)?;
+        return words(out, [len]);
+    };
     if !ng {
         words(
             out,
@@ -139,7 +152,7 @@ type Identity = (Arc<str>, u32);
 // in the packet path.
 #[derive(Default)]
 struct Interfaces {
-    list: Vec<Identity>,
+    list: Vec<(Arc<str>, u32, u32)>, // name, LINKTYPE, snapshot length
     indices: HashMap<Identity, u32>,
     name_bytes: usize,
 }
@@ -148,12 +161,18 @@ impl Interfaces {
     fn index(&self, name: &Arc<str>, linktype: u32) -> Option<u32> {
         match self.list.as_slice() {
             [] => None,
-            [(first, link)] => (*link == linktype && first == name).then_some(0),
+            [(first, link, _)] => (*link == linktype && first == name).then_some(0),
             _ => self.indices.get(&(name.clone(), linktype)).copied(),
         }
     }
 
-    fn validate_new(&self, ng: bool, name: &str, linktype: u32) -> io::Result<()> {
+    fn validate_new(
+        &self,
+        ng: bool,
+        name: &str,
+        linktype: u32,
+        new_section: bool,
+    ) -> io::Result<()> {
         if !ng && !self.list.is_empty() {
             return Err(bad_input("classic pcap supports one interface and LINKTYPE; use .pcapng for mixed interfaces"));
         }
@@ -162,8 +181,9 @@ impl Interfaces {
         }
         if ng
             && (name.len() > u16::MAX as usize
-                || self.list.len() >= MAX_INTERFACES
-                || self.name_bytes + name.len() > MAX_NAME_BYTES)
+                || (!new_section
+                    && (self.list.len() >= MAX_INTERFACES
+                        || self.name_bytes + name.len() > MAX_NAME_BYTES)))
         {
             return Err(bad_input(
                 "pcapng interface metadata exceeds the format or safety limits",
@@ -172,46 +192,63 @@ impl Interfaces {
         Ok(())
     }
 
-    fn add(&mut self, name: &Arc<str>, linktype: u32) -> u32 {
+    fn clear(&mut self) {
+        self.list.clear();
+        self.indices.clear();
+        self.name_bytes = 0;
+    }
+
+    fn add(&mut self, name: &Arc<str>, linktype: u32, snap: u32) -> u32 {
         let index = self.list.len() as u32;
         self.name_bytes += name.len();
-        self.list.push((name.clone(), linktype));
+        self.list.push((name.clone(), linktype, snap));
         self.indices.insert((name.clone(), linktype), index);
         index
     }
 }
 
+const SECTION_SIZE: u32 = 28;
+
 struct Segment {
     out: BufWriter<File>,
     bytes: u64,
+    has_packets: bool,
     first_ts: Option<u64>,
 }
 
 impl Segment {
     fn open(path: &Path, ng: bool, interfaces: &Interfaces) -> io::Result<Self> {
-        let mut out = BufWriter::with_capacity(128 * 1024, create_new(path)?);
-        let mut bytes = 0;
-        if ng {
-            // Section version 1.0, unknown length (no backpatching required).
-            words(
-                &mut out,
-                [SECTION, 28, ORDER_MAGIC, 1, u32::MAX, u32::MAX, 28],
-            )?;
-            bytes = 28;
-        }
-        for (name, link) in &interfaces.list {
-            bytes += u64::from(write_interface(&mut out, ng, name, *link)?);
-        }
-        Ok(Self {
-            out,
-            bytes,
+        let mut segment = Self {
+            out: BufWriter::with_capacity(128 * 1024, create_new(path)?),
+            bytes: 0,
+            has_packets: false,
             first_ts: None,
-        })
+        };
+        if ng {
+            segment.start_section()?;
+        }
+        for (name, link, snap) in &interfaces.list {
+            segment.bytes += u64::from(write_interface(&mut segment.out, ng, name, *link, *snap)?);
+        }
+        Ok(segment)
     }
 
-    fn sync(&mut self) -> io::Result<()> {
-        self.out.flush()?;
-        self.out.get_ref().sync_all()
+    fn start_section(&mut self) -> io::Result<()> {
+        // Section version 1.0, unknown length (no backpatching required).
+        words(
+            &mut self.out,
+            [
+                SECTION,
+                SECTION_SIZE,
+                ORDER_MAGIC,
+                1,
+                u32::MAX,
+                u32::MAX,
+                SECTION_SIZE,
+            ],
+        )?;
+        self.bytes += u64::from(SECTION_SIZE);
+        Ok(())
     }
 }
 
@@ -227,6 +264,9 @@ pub struct Recording {
     segment: Segment,
     closed_bytes: u64,
     count: u64,
+    written: u64,
+    written_bytes: u64,
+    synced: u64,
     files: u64,
     failed: bool,
     finished: bool,
@@ -245,8 +285,8 @@ impl Recording {
         let mut table = Interfaces::default();
         for (name, link) in interfaces {
             if table.index(name, *link).is_none() {
-                table.validate_new(ng, name, *link)?;
-                table.add(name, *link);
+                table.validate_new(ng, name, *link, false)?;
+                table.add(name, *link, MAX_PACKET);
             }
         }
         let segment = Segment::open(path, ng, &table)?;
@@ -259,6 +299,9 @@ impl Recording {
             segment,
             closed_bytes: 0,
             count: 0,
+            written: 0,
+            written_bytes: 0,
+            synced: 0,
             files: 1,
             failed: false,
             finished: false,
@@ -266,7 +309,7 @@ impl Recording {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        self.segment.sync()?;
+        self.checkpoint()?;
         let mut filename = self.path.file_stem().unwrap_or_default().to_owned();
         filename.push(format!(".{:04}", self.files + 1));
         if let Some(ext) = self.path.extension() {
@@ -292,55 +335,123 @@ impl Recording {
         let captured =
             u32::try_from(frame.data.len()).map_err(|_| bad_input("packet too large"))?;
         check_lengths(captured, frame.original_len, MAX_PACKET)?;
-        if !self.ng && frame.ts_ns / SECOND > u32::MAX as u64 {
-            return Err(bad_input(
-                "timestamp exceeds classic pcap range; use .pcapng",
-            ));
+        if !self.ng {
+            let ts = frame.timestamp().ok_or_else(|| {
+                bad_input("classic pcap requires a timestamp for every packet; use .pcapng")
+            })?;
+            if ts / SECOND > u32::MAX as u64 {
+                return Err(bad_input(
+                    "timestamp exceeds classic pcap range; use .pcapng",
+                ));
+            }
         }
-        let index = self.interfaces.index(&frame.iface, frame.linktype);
+        // SPBs imply interface 0 and min(wire length, snaplen) bytes. A
+        // snaplen of zero means unlimited, not a zero-byte truncation.
+        let snap = if frame.timestamp_missing && captured < frame.original_len {
+            if captured == 0 {
+                return Err(bad_input(
+                    "pcapng cannot encode a simple packet truncated to zero bytes",
+                ));
+            }
+            captured
+        } else {
+            MAX_PACKET
+        };
+        let mut index = self.interfaces.index(&frame.iface, frame.linktype);
+        let new_section = self
+            .interfaces
+            .list
+            .first()
+            .is_some_and(|&(_, _, first_snap)| {
+                if frame.timestamp_missing {
+                    index != Some(0) || frame.original_len.min(first_snap) != captured
+                } else {
+                    index == Some(0) && captured > first_snap
+                }
+            });
+        if new_section {
+            index = None;
+        }
         let header = if index.is_none() {
             self.interfaces
-                .validate_new(self.ng, &frame.iface, frame.linktype)?;
-            interface_size(self.ng, &frame.iface)
+                .validate_new(self.ng, &frame.iface, frame.linktype, new_section)?;
+            interface_size(self.ng, &frame.iface) + if new_section { SECTION_SIZE } else { 0 }
         } else {
             0
         };
         let len = packet_size(self.ng, frame, captured);
+        let size_limit = self.rotate_bytes != 0
+            && self.segment.has_packets
+            && self.segment.bytes + u64::from(header + len) > self.rotate_bytes;
+        let time_limit = self.rotate_seconds != 0
+            && self
+                .segment
+                .first_ts
+                .zip(frame.timestamp())
+                .is_some_and(|(start, now)| {
+                    now.saturating_sub(start) / SECOND >= self.rotate_seconds
+                });
+        if new_section {
+            self.interfaces.clear();
+        }
+        // Rotation already emits a section header. Reuse it rather than
+        // repeating the previous section's incompatible interface table.
+        let rotate = size_limit || time_limit;
+        if rotate {
+            self.rotate().inspect_err(|_| self.failed = true)?;
+        }
         // An I/O failure may leave a partial block. Never append another packet
         // after it or silently report a successful finish.
         self.failed = true;
-        if let Some(start) = self.segment.first_ts {
-            let size_limit = self.rotate_bytes != 0
-                && self.segment.bytes + u64::from(header + len) > self.rotate_bytes;
-            let time_limit = self.rotate_seconds != 0
-                && frame.ts_ns.saturating_sub(start) / SECOND >= self.rotate_seconds;
-            if size_limit || time_limit {
-                self.rotate()?;
-            }
+        if new_section && !rotate {
+            self.segment.start_section()?;
         }
         let index = match index {
             Some(index) => index,
             None => {
-                let bytes =
-                    write_interface(&mut self.segment.out, self.ng, &frame.iface, frame.linktype)?;
+                let bytes = write_interface(
+                    &mut self.segment.out,
+                    self.ng,
+                    &frame.iface,
+                    frame.linktype,
+                    snap,
+                )?;
                 self.segment.bytes += u64::from(bytes);
-                self.interfaces.add(&frame.iface, frame.linktype)
+                self.interfaces.add(&frame.iface, frame.linktype, snap)
             }
         };
         write_packet(&mut self.segment.out, self.ng, index, frame, captured, len)?;
         self.segment.bytes += u64::from(len);
-        self.segment.first_ts.get_or_insert(frame.ts_ns);
+        self.segment.has_packets = true;
+        if self.segment.first_ts.is_none() {
+            self.segment.first_ts = frame.timestamp();
+        }
         self.count += 1;
         self.failed = false;
         Ok(())
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
+        self.check_io()?;
         self.segment
             .out
             .flush()
             .inspect_err(|_| self.failed = true)?;
-        self.check_io()
+        self.written = self.count;
+        self.written_bytes = self.bytes();
+        Ok(())
+    }
+
+    /// Flush and sync the current file without closing the recording.
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.segment
+            .out
+            .get_ref()
+            .sync_all()
+            .inspect_err(|_| self.failed = true)?;
+        self.synced = self.written;
+        Ok(())
     }
 
     fn check_io(&self) -> io::Result<()> {
@@ -354,7 +465,7 @@ impl Recording {
 
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
-            self.segment.sync().inspect_err(|_| self.failed = true)?;
+            self.checkpoint()?;
             self.finished = true;
         }
         self.check_io()?;
@@ -370,7 +481,59 @@ impl Recording {
     pub fn count(&self) -> u64 {
         self.count
     }
+    /// Packets confirmed by a successful flush, including rotated files.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+    /// Logical bytes (including headers) through the last successful flush.
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+    /// Packets confirmed by a successful sync_all, including rotated files.
+    pub fn synced(&self) -> u64 {
+        self.synced
+    }
     pub fn files(&self) -> u64 {
         self.files
+    }
+}
+
+#[test]
+fn failed_append_or_flush_cannot_confirm_more_data() {
+    for buffered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failure.pcapng");
+        let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+        let packet = Frame {
+            iface: "eth".into(),
+            linktype: 1,
+            original_len: 1,
+            data: Arc::from([1]),
+            ..Frame::default()
+        };
+        out.write(&packet).unwrap();
+        out.checkpoint().unwrap();
+        out.write(&packet).unwrap();
+        out.flush().unwrap();
+        let bytes = out.written_bytes();
+
+        // A read-only file fails deterministically on the first OS write.
+        // Buffering postpones that error until after write() accepts the packet.
+        out.segment.out =
+            BufWriter::with_capacity(if buffered { 4096 } else { 1 }, File::open(&path).unwrap());
+        if buffered {
+            out.write(&packet).unwrap();
+            assert!(out.flush().is_err());
+        } else {
+            assert!(out.write(&packet).is_err());
+        }
+        assert!(out.write(&packet).is_err());
+        assert!(out.checkpoint().is_err());
+        assert!(out.finish().is_err());
+        assert_eq!(out.count(), if buffered { 3 } else { 2 });
+        assert_eq!(
+            (out.written(), out.synced(), out.written_bytes()),
+            (2, 1, bytes)
+        );
     }
 }

@@ -82,11 +82,16 @@ fn section_switch_binary_resolution_negative_offset_and_legacy_blocks() {
         (192, 1000, &b"A"[..])
     );
     let (simple, offset) = next(&mut reader);
-    assert_eq!((offset, simple.original_len, simple.ts_ns), (212, 5, 0));
+    assert_eq!(
+        (offset, simple.original_len, simple.timestamp()),
+        (212, 5, None)
+    );
+    assert_eq!(legacy.timestamp(), Some(1000));
     assert_eq!(&*simple.data, &[1, 2, 3]);
     assert!(Arc::ptr_eq(&legacy.iface, &simple.iface));
     let (last, offset) = next(&mut reader);
     assert_eq!((offset, last.id, last.linktype), (280, 4, 101));
+    assert_eq!(last.timestamp(), None);
     assert_ne!(last.iface, simple.iface);
     assert!(reader.next_frame().unwrap().is_none());
 }
@@ -169,7 +174,10 @@ fn ng_dynamic_interfaces_nanoseconds_and_disk_lazy_offsets() {
     for (i, expected) in frames.iter().enumerate() {
         let (f, offset) = next(&mut reader);
         assert_eq!(f.id, i as u64 + 1);
-        assert_eq!((f.ts_ns, f.direction), (expected.ts_ns, expected.direction));
+        assert_eq!(
+            (f.timestamp(), f.direction),
+            (Some(expected.ts_ns), expected.direction)
+        );
         assert_eq!(
             (f.iface, f.linktype),
             (expected.iface.clone(), expected.linktype)
@@ -182,6 +190,131 @@ fn ng_dynamic_interfaces_nanoseconds_and_disk_lazy_offsets() {
         assert_eq!(f.data, expected.data);
     }
     assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn simple_packets_round_trip_between_timed_interfaces_and_sections() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mixed.pcapng");
+    let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+    let epoch = frame("eth", 1, 0, Direction::Inbound);
+    let mut raw = frame("raw", 101, 13, Direction::Unknown);
+    let mut simple = raw.clone();
+    simple.timestamp_missing = true;
+    // The first SPB needs to move raw from ID 1 to ID 0 with snaplen 3.
+    // The next EPB for eth must get a new index. A larger raw EPB then
+    // requires a section where ID 0 no longer limits captures to 3 bytes.
+    raw.data = Arc::from([1, 2, 3, 4, 5]);
+    let mut full = simple.clone();
+    full.original_len = 3;
+    let packets = [&epoch, &raw, &simple, &epoch, &simple, &raw, &full, &epoch];
+    for packet in packets {
+        out.write(packet).unwrap();
+    }
+    out.finish().unwrap();
+    assert_eq!(out.written_bytes(), fs::metadata(&path).unwrap().len());
+    let mut reader = CaptureReader::new(fs::File::open(path).unwrap()).unwrap();
+    for (i, expected) in packets.into_iter().enumerate() {
+        let (packet, _) = next(&mut reader);
+        assert_eq!(packet.id, i as u64 + 1);
+        assert_eq!(packet.timestamp(), expected.timestamp());
+        assert_eq!(packet.linktype, expected.linktype);
+        assert_eq!(packet.direction, expected.direction);
+        assert_eq!(packet.data, expected.data);
+        assert_eq!(packet.original_len, expected.original_len);
+        // Repeated names in different sections receive a disambiguating suffix.
+        assert_eq!(packet.iface.split('#').next().unwrap(), &*expected.iface);
+    }
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn classic_rejects_missing_time_but_accepts_the_epoch() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("epoch.pcap");
+    let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+    let mut packet = frame("eth", 1, 0, Direction::Unknown);
+    packet.timestamp_missing = true;
+    let error = out.write(&packet).unwrap_err();
+    assert!(error.to_string().contains("timestamp"));
+    assert!(error.to_string().contains(".pcapng"));
+    assert_eq!((out.count(), out.bytes()), (0, 0));
+    packet.timestamp_missing = false;
+    out.write(&packet).unwrap();
+    out.finish().unwrap();
+    let mut reader = CaptureReader::new(fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(next(&mut reader).0.timestamp(), Some(0));
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn untimed_rotation_uses_size_but_only_timed_packets_drive_the_clock() {
+    let dir = tempdir().unwrap();
+    let mut simple = frame("raw", 101, 0, Direction::Unknown);
+    simple.timestamp_missing = true;
+    let path = dir.path().join("bytes.pcapng");
+    // SHB + IDB + two SPBs exactly.
+    let mut out = Recording::create(&path, &[], 28 + 40 + 2 * 20, 0).unwrap();
+    out.write(&simple).unwrap();
+    out.write(&simple).unwrap();
+    assert_eq!(out.files(), 1);
+    out.write(&simple).unwrap();
+    assert_eq!((out.files(), out.written(), out.synced()), (2, 2, 2));
+    assert_eq!(out.written_bytes(), 108);
+    out.finish().unwrap();
+    let second = dir.path().join("bytes.0002.pcapng");
+    let mut reader = CaptureReader::new(fs::File::open(second).unwrap()).unwrap();
+    let (packet, _) = next(&mut reader);
+    assert_eq!(packet.timestamp(), None);
+    assert_eq!(packet.data, simple.data);
+    assert_eq!(packet.original_len, 92);
+
+    let mut out = Recording::create(&dir.path().join("time.pcapng"), &[], 0, 1).unwrap();
+    out.write(&simple).unwrap();
+    out.write(&frame("raw", 101, 5 * SECOND, Direction::Unknown))
+        .unwrap();
+    simple.ts_ns = u64::MAX;
+    out.write(&simple).unwrap();
+    assert_eq!(out.files(), 1);
+    out.write(&frame("raw", 101, 6 * SECOND, Direction::Unknown))
+        .unwrap();
+    assert_eq!((out.files(), out.synced()), (2, 3));
+    out.finish().unwrap();
+}
+
+#[test]
+fn flush_checkpoint_and_finish_confirm_distinct_prefixes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("prefix.pcapng");
+    let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+    let packet = frame("eth", 1, 0, Direction::Unknown);
+    out.write(&packet).unwrap();
+    assert_eq!(
+        (
+            out.count(),
+            out.written(),
+            out.synced(),
+            out.written_bytes()
+        ),
+        (1, 0, 0, 0)
+    );
+    out.flush().unwrap();
+    let first = fs::metadata(&path).unwrap().len();
+    assert_eq!(
+        (out.written(), out.synced(), out.written_bytes()),
+        (1, 0, first)
+    );
+    out.write(&packet).unwrap();
+    assert_eq!(out.written_bytes(), first);
+    out.checkpoint().unwrap();
+    assert_eq!((out.written(), out.synced()), (2, 2));
+    assert_eq!(out.written_bytes(), fs::metadata(&path).unwrap().len());
+    out.write(&packet).unwrap();
+    assert_eq!((out.count(), out.written(), out.synced()), (3, 2, 2));
+    out.finish().unwrap();
+    assert_eq!((out.written(), out.synced()), (3, 3));
+    assert_eq!(out.written_bytes(), out.bytes());
+    assert_eq!(out.written_bytes(), fs::metadata(path).unwrap().len());
 }
 
 #[test]
@@ -201,6 +334,10 @@ fn classic_rotation_exact_size_no_mixed_names_or_overwrite() {
     out.write(&one).unwrap();
     out.finish().unwrap();
     assert_eq!((out.files(), out.count(), out.bytes()), (2, 3, 105));
+    assert_eq!(
+        (out.written(), out.synced(), out.written_bytes()),
+        (3, 3, 105)
+    );
     let mut reader =
         CaptureReader::new(fs::File::open(dir.path().join("capture.0002.pcap")).unwrap()).unwrap();
     let (f, offset) = next(&mut reader);
@@ -229,11 +366,19 @@ fn time_rotation_repeats_idbs_and_preserves_existing_segment_on_collision() {
             .unwrap();
     }
     assert_eq!((out.files(), out.count()), (2, 4));
+    assert_eq!((out.written(), out.synced()), (3, 3));
+    let bytes = out.bytes();
     let err = out
         .write(&frame("eth", 1, 2 * SECOND + 5, Direction::Unknown))
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(out
+        .write(&frame("raw", 101, 0, Direction::Unknown))
+        .is_err());
+    assert!(out.checkpoint().is_err());
     assert!(out.finish().is_err());
+    assert_eq!((out.count(), out.written(), out.synced()), (4, 4, 4));
+    assert_eq!((out.files(), out.written_bytes()), (2, bytes));
     assert_eq!(fs::read(blocked).unwrap(), b"keep");
     let data = fs::read(dir.path().join("trace.0002.pcapng")).unwrap();
     let mut reader = CaptureReader::new(Cursor::new(data)).unwrap();

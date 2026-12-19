@@ -30,6 +30,7 @@ struct Location {
     captured: u32,
     original: u32,
     ts_ns: u64,
+    timestamp_missing: bool,
     direction: Direction,
     analysis: Analysis,
 }
@@ -44,7 +45,8 @@ impl Location {
             | (u8::from(a.out_of_order) << 2)
             | (u8::from(a.zero_window) << 3)
             | (u8::from(a.rtt_ns.is_some()) << 4)
-            | (u8::from(a.dns_ns.is_some()) << 5);
+            | (u8::from(a.dns_ns.is_some()) << 5)
+            | (u8::from(self.timestamp_missing) << 6);
         let mut row = [0; INDEX_SIZE];
         for (chunk, value) in row.as_chunks_mut::<8>().0.iter_mut().zip([
             self.offset,
@@ -75,6 +77,7 @@ impl Location {
         Self {
             offset: long(0),
             ts_ns: long(8),
+            timestamp_missing: flags & 64 != 0,
             interface: word(40),
             captured: word(44),
             original: word(48),
@@ -99,23 +102,30 @@ impl Location {
 
 struct ReaderAt {
     input: BufReader<File>,
-    pos: u64,
+    pos: Option<u64>,
 }
 
 impl ReaderAt {
     fn new(file: File) -> Self {
         Self {
             input: BufReader::with_capacity(128 * 1024, file),
-            pos: 0,
+            pos: Some(0),
         }
     }
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if self.pos != offset {
-            // seek_relative reuses buffered data for consecutive packet records.
-            self.input.seek_relative(offset as i64 - self.pos as i64)?;
+        // A short read or failed seek can advance the underlying cursor. Only
+        // restore a cached position after the entire operation succeeds.
+        match self.pos.take() {
+            Some(pos) if pos == offset => (),
+            Some(pos) if pos.abs_diff(offset) <= i64::MAX as u64 => {
+                self.input.seek_relative(offset.wrapping_sub(pos) as i64)?;
+            }
+            _ => {
+                self.input.seek(SeekFrom::Start(offset))?;
+            }
         }
         self.input.read_exact(buf)?;
-        self.pos = offset + buf.len() as u64;
+        self.pos = Some(offset + buf.len() as u64);
         Ok(())
     }
 }
@@ -134,9 +144,12 @@ impl Index {
                 self.disk = Some(ReaderAt::new(tempfile::tempfile()?));
             }
             let disk = self.disk.as_mut().unwrap();
-            let start = disk.input.seek(SeekFrom::End(0))?;
+            disk.pos = None;
+            let start = disk
+                .input
+                .seek(SeekFrom::Start(self.saved * INDEX_SIZE as u64))?;
             disk.input.get_mut().write_all(self.tail.as_flattened())?;
-            disk.pos = start + self.tail.as_flattened().len() as u64;
+            disk.pos = Some(start + self.tail.as_flattened().len() as u64);
             self.saved += self.tail.len() as u64;
             self.tail.clear();
         }
@@ -173,6 +186,9 @@ struct Cache {
 impl Cache {
     fn insert(&mut self, p: Arc<Packet>) {
         let bytes = p.frame.data.len();
+        if bytes > CACHE_BYTES {
+            return;
+        }
         while self.entries.len() >= CACHE_PACKETS || self.bytes + bytes > CACHE_BYTES {
             let Some(first) = self.order.pop_front() else {
                 break;
@@ -279,6 +295,7 @@ impl Offline {
                 offset,
                 interface,
                 ts_ns: p.frame.ts_ns,
+                timestamp_missing: p.frame.timestamp_missing,
                 original: p.frame.original_len,
                 captured: p.frame.data.len() as u32,
                 direction: p.frame.direction,
@@ -302,6 +319,7 @@ impl Offline {
         let mut p = parse::decode(Frame {
             id,
             ts_ns: loc.ts_ns,
+            timestamp_missing: loc.timestamp_missing,
             iface: iface.clone(),
             linktype: *linktype,
             original_len: loc.original,
@@ -358,6 +376,7 @@ mod tests {
                         captured: 99,
                         original: 120,
                         ts_ns: i * 3,
+                        timestamp_missing: i % 3 == 0,
                         direction: Direction::Outbound,
                         analysis: Analysis {
                             session: i / 11,
@@ -386,7 +405,21 @@ mod tests {
                 (i / 11, Some(0), None)
             );
             assert!(loc.analysis.duplicate_ack);
+            assert_eq!(loc.timestamp_missing, i % 3 == 0);
         }
+    }
+
+    #[test]
+    fn short_read_does_not_offset_the_next_packet() {
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"abcdefgh").unwrap();
+        input.rewind().unwrap();
+        let mut reader = ReaderAt::new(input);
+        let mut buf = [0; 4];
+        reader.read(0, &mut buf).unwrap();
+        assert!(reader.read(6, &mut buf).is_err());
+        reader.read(4, &mut buf).unwrap();
+        assert_eq!(&buf, b"efgh");
     }
 
     #[test]

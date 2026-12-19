@@ -204,6 +204,7 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
                             let frame = Frame {
                                 id: 0,
                                 ts_ns,
+                                timestamp_missing: false,
                                 iface: source.clone(),
                                 linktype,
                                 original_len: pkt.header.len,
