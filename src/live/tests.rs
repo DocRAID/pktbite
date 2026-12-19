@@ -7,6 +7,7 @@ use std::{
 
 fn options(output: PathBuf) -> Options {
     Options {
+        analysis: AnalysisLevel::Standard,
         capture: CaptureConfig {
             devices: Vec::new(),
             filter: String::new(),

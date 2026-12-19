@@ -32,7 +32,7 @@ fn trace(dir: &Path, count: u64) -> App {
         .unwrap();
     }
     w.finish().unwrap();
-    let file = Offline::open(&path, vec![]).unwrap();
+    let file = Offline::open(&path, vec![], AnalysisLevel::Standard).unwrap();
     App::file(
         file,
         "fixture".into(),

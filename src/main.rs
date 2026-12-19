@@ -39,7 +39,7 @@ fn run(cli: Cli) -> io::Result<()> {
     }
     let (profile, filter) = cli.display()?;
     if let (Some(input), Some(output)) = (&cli.read, &cli.export) {
-        let count = export::convert(input, output, &filter, &cli.local_ip)?;
+        let count = export::convert(input, output, &filter, &cli.local_ip, cli.analysis)?;
         println!("Exported {count} packets to {}", output.display());
         return Ok(());
     }
@@ -49,7 +49,7 @@ fn run(cli: Cli) -> io::Result<()> {
         ));
     }
     let mut app = if let Some(path) = cli.read {
-        let file = Offline::open(&path, cli.local_ip)?;
+        let file = Offline::open(&path, cli.local_ip, cli.analysis)?;
         App::file(file, path.display().to_string(), profile, filter)
     } else {
         let Some(options) = cli.capture(function::list_devices()?)? else {

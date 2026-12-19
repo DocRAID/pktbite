@@ -219,6 +219,7 @@ impl App {
                 };
                 origin.push(Span::raw(format!("BPF: {bpf}    ")));
             }
+            origin.push(Span::raw(format!("[{}] ", self.level().name())));
             origin.push(Span::raw(&self.source));
             rows.push(Line::from(origin));
         }
@@ -397,6 +398,17 @@ impl App {
     }
     fn kernel_info(&mut self, f: &mut Frame, area: Rect) {
         let mut lines = vec![format!("Source: {}", self.source)];
+        lines.push(format!(
+            "Analysis: {} • {}",
+            self.level().name(),
+            match self.level() {
+                AnalysisLevel::Capture => "frame metadata only; open Detail to dissect one frame",
+                AnalysisLevel::Lightweight => "link through transport headers; no session tracking",
+                AnalysisLevel::Standard => "applications, sessions, timing and findings",
+                AnalysisLevel::Deep =>
+                    "applications, sessions and checksum verification; offload is possible",
+            }
+        ));
         if let Some(s) = &self.live_status {
             lines.push(format!(
                 "BPF: {}",

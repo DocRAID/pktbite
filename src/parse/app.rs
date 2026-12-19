@@ -4,6 +4,9 @@ mod tls;
 
 impl<const DETAIL: bool> Parser<'_, DETAIL> {
     pub(super) fn application(&mut self, tcp: bool, declared: usize) {
+        if self.level < AnalysisLevel::Standard {
+            return;
+        }
         let Range { start, end } = self.p.payload.clone();
         let b = &self.data[start..end];
         if b.is_empty() {

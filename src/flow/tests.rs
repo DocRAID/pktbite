@@ -51,7 +51,7 @@ fn segment(
 
 #[test]
 fn fills_holes_across_wrap_without_mistaking_them_for_retries() {
-    let mut a = Analyzer::new(4);
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     segment(&mut a, 1, false, u32::MAX - 9, 8, 0, 0);
     segment(&mut a, 2, false, 2, 4, 0, 0);
     let gap = segment(&mut a, 3, false, u32::MAX - 1, 4, 0, 0);
@@ -66,7 +66,7 @@ fn fills_holes_across_wrap_without_mistaking_them_for_retries() {
 
 #[test]
 fn rtt_uses_advancing_acks_and_excludes_ambiguous_flights() {
-    let mut a = Analyzer::new(2);
+    let mut a = Analyzer::new(2, AnalysisLevel::Standard);
     segment(&mut a, 1, false, u32::MAX, 0, 0, 2);
     let synack = segment(&mut a, 2, true, 20, 0, 0, 18);
     assert_eq!(synack.rtt_ns, Some(10));
@@ -87,7 +87,7 @@ fn rtt_uses_advancing_acks_and_excludes_ambiguous_flights() {
 
 #[test]
 fn first_midstream_ack_is_a_baseline_even_without_sender_data() {
-    let mut a = Analyzer::new(4);
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     segment(&mut a, 1, true, 42, 0, 110, 16);
     segment(&mut a, 2, false, 100, 10, 42, 16);
     let repeated = segment(&mut a, 3, true, 42, 0, 110, 16);
@@ -96,7 +96,7 @@ fn first_midstream_ack_is_a_baseline_even_without_sender_data() {
 
 #[test]
 fn untimed_segments_contribute_bytes_but_never_create_timing_samples() {
-    let mut a = Analyzer::new(4);
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     let mut p = packet(1, 0, false, Protocol::Tcp);
     p.frame.timestamp_missing = true;
     p.parsed.tcp = Some(TcpMeta {
@@ -142,7 +142,7 @@ fn untimed_segments_contribute_bytes_but_never_create_timing_samples() {
 
 #[test]
 fn stale_dns_entries_cannot_evict_a_refreshed_query() {
-    let mut a = Analyzer::new(1);
+    let mut a = Analyzer::new(1, AnalysisLevel::Standard);
     let mut exchange = |n, ts, id, response| {
         let mut p = packet(n, ts, response, Protocol::Udp);
         p.parsed.dns = Some(DnsMeta {
@@ -163,7 +163,7 @@ fn stale_dns_entries_cannot_evict_a_refreshed_query() {
 
 #[test]
 fn retried_syn_and_reused_tuple_have_different_histories() {
-    let mut a = Analyzer::new(4);
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     segment(&mut a, 1, false, 100, 0, 0, 2);
     let retry = segment(&mut a, 2, false, 100, 0, 0, 2);
     assert!(retry.retransmission && retry.session == 1);
@@ -179,7 +179,7 @@ fn retried_syn_and_reused_tuple_have_different_histories() {
 
 #[test]
 fn window_changes_are_not_duplicate_acks_and_findings_are_actionable() {
-    let mut a = Analyzer::new(8);
+    let mut a = Analyzer::new(8, AnalysisLevel::Standard);
     segment(&mut a, 1, false, 55, 0, 10, 16);
     let mut p = packet(2, 20, false, Protocol::Tcp);
     p.parsed.tcp = Some(TcpMeta {
@@ -198,7 +198,7 @@ fn window_changes_are_not_duplicate_acks_and_findings_are_actionable() {
 
 #[test]
 fn dns_pairs_by_direction_and_id_and_discards_ambiguous_times() {
-    let mut a = Analyzer::new(4);
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     let mut dns = |id, ts, reverse, tx, response| {
         let mut p = packet(id, ts, reverse, Protocol::Udp);
         p.parsed.dns = Some(DnsMeta {
@@ -229,7 +229,7 @@ fn dns_pairs_by_direction_and_id_and_discards_ambiguous_times() {
 
 #[test]
 fn rates_slide_across_second_boundaries_and_clear_after_gaps() {
-    let mut a = Analyzer::new(2);
+    let mut a = Analyzer::new(2, AnalysisLevel::Standard);
     a.observe(&mut packet(1, SECOND - 20_000_000, false, Protocol::Udp));
     a.observe(&mut packet(2, SECOND, true, Protocol::Udp));
     let s = a.snapshot(SECOND, 2);
@@ -248,7 +248,7 @@ fn rates_slide_across_second_boundaries_and_clear_after_gaps() {
 
 #[test]
 fn ranking_eviction_and_direction_totals_use_wire_lengths() {
-    let mut a = Analyzer::new(2);
+    let mut a = Analyzer::new(2, AnalysisLevel::Standard);
     for (i, tag) in [1, 2, 1, 3].into_iter().enumerate() {
         let id = i as u64 + 1;
         let mut p = packet(id, id, i == 2, Protocol::Udp);

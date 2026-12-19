@@ -6,8 +6,7 @@ use crate::{
     buffer::{PacketBuffer, Window},
     flow::{Analyzer, Snapshot},
     function::{self, CaptureConfig, KernelStats, OpenDevice},
-    model::{Frame, Packet},
-    parse,
+    model::{AnalysisLevel, Frame, Packet},
     pcap_io::Recording,
     spill::{SpillStats, SpillStore},
 };
@@ -29,6 +28,7 @@ pub const MAX_FLOWS: usize = 16_384;
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct Options {
+    pub analysis: AnalysisLevel,
     pub capture: CaptureConfig,
     pub capacity: usize,
     pub path: Option<PathBuf>,
@@ -108,10 +108,7 @@ impl Ingest {
         for mut frame in frames.drain(..) {
             self.sequence += 1;
             frame.id = self.sequence;
-            let mut packet = parse::decode(frame);
-            function::infer_direction(&mut packet, &self.local);
-            self.analyzer.observe(&mut packet);
-            packets.push(Arc::new(packet));
+            packets.push(Arc::new(self.analyzer.process(frame, &self.local)));
         }
         {
             let mut p = self.shared.published.lock().expect("capture publication");
@@ -172,7 +169,7 @@ impl Ingest {
     }
 
     fn clear(&mut self) {
-        self.analyzer = Analyzer::new(MAX_FLOWS);
+        self.analyzer = Analyzer::new(MAX_FLOWS, self.analyzer.level());
         let mut p = self.shared.published.lock().expect("capture publication");
         p.status.cleared += p.ring.window.len() as u64;
         p.ring.clear();
@@ -222,7 +219,11 @@ impl Ingest {
             let rx = if let Some(writer) = recorder.as_mut() {
                 let (output, analysis) = queue::channel(queue::BUDGET);
                 let state = &shared;
-                let local = self.local.clone();
+                let local = if self.analyzer.level() == AnalysisLevel::Capture {
+                    Vec::new()
+                } else {
+                    self.local.clone()
+                };
                 let sequence = self.sequence;
                 let result = thread::Builder::new()
                     .name("pktbite-record".into())
@@ -314,7 +315,7 @@ impl Session {
             spill_failed: false,
             discarded: 0,
             evicted: Vec::new(),
-            analyzer: Analyzer::new(MAX_FLOWS),
+            analyzer: Analyzer::new(MAX_FLOWS, options.analysis),
             local,
             shared: shared.clone(),
         }));
@@ -353,6 +354,10 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    pub fn level(&self) -> AnalysisLevel {
+        self.options.analysis
     }
 
     pub fn dashboard(&self, visible: bool) {

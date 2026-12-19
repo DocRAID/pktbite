@@ -42,6 +42,20 @@ impl DisplayFilter {
         })
     }
 
+    pub fn validate_level(&self, level: AnalysisLevel) -> Result<(), String> {
+        if let Some(expr) = &self.expression {
+            let required = expr.minimum();
+            if level < required {
+                return Err(format!(
+                    "Filter requires --analysis {} or higher (current: {})",
+                    required.name(),
+                    level.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn raw(&self) -> &str {
         &self.raw
     }
@@ -62,6 +76,44 @@ enum Expr {
 }
 
 impl Expr {
+    fn minimum(&self) -> AnalysisLevel {
+        use AnalysisLevel::*;
+        match self {
+            Self::All(terms) | Self::Any(terms) => {
+                terms.iter().map(Self::minimum).max().unwrap_or(Capture)
+            }
+            Self::Not(expr) => expr.minimum(),
+            Self::Term(_, Test::Flag(Flag::Checksum, _)) => Deep,
+            Self::Term(Scope::Application(_), _)
+            | Self::Term(_, Test::Text(Text::App, ..))
+            | Self::Term(
+                _,
+                Test::Number(
+                    Number::Stream | Number::Rtt | Number::DnsId | Number::DnsTime | Number::Rcode,
+                    _,
+                ),
+            )
+            | Self::Term(
+                _,
+                Test::Flag(
+                    Flag::Retransmission
+                    | Flag::OutOfOrder
+                    | Flag::ZeroWindow
+                    | Flag::DuplicateAck
+                    | Flag::DnsResponse
+                    | Flag::DnsQuery,
+                    _,
+                ),
+            ) => Standard,
+            Self::Term(
+                Scope::Any,
+                Test::Number(Number::Id | Number::WireLen | Number::CapLen, _),
+            )
+            | Self::Term(Scope::Any, Test::Text(Text::Interface | Text::Frame, ..)) => Capture,
+            Self::Term(..) => Lightweight,
+        }
+    }
+
     fn matches(&self, p: &Packet) -> bool {
         match self {
             Self::All(terms) => terms.iter().all(|t| t.matches(p)),
@@ -210,6 +262,7 @@ impl Number {
 
 #[derive(Clone, Copy, Debug)]
 enum Flag {
+    Checksum,
     Tcp(u16),
     Retransmission,
     DuplicateAck,
@@ -230,6 +283,16 @@ impl Flag {
             Self::ZeroWindow => p.analysis.zero_window,
             Self::DnsResponse => p.parsed.dns?.response,
             Self::DnsQuery => !p.parsed.dns?.response,
+            Self::Checksum => {
+                let parsed = &p.parsed;
+                if !parsed.suspect_checksum()
+                    && ![parsed.network_checksum, parsed.transport_checksum]
+                        .contains(&Some(Checksum::Correct))
+                {
+                    return None;
+                }
+                parsed.suspect_checksum()
+            }
             Self::Problem => p.parsed.problem.is_some(),
         })
     }
@@ -308,6 +371,13 @@ enum Query {
 }
 
 impl Search {
+    pub fn validate_level(&self, level: AnalysisLevel) -> Result<(), String> {
+        if let Query::Filter(expr) = &self.0 {
+            expr.validate_level(level)?;
+        }
+        Ok(())
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         if text.is_empty() {

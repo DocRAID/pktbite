@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn expert_selection_survives_new_findings_and_maps_to_frame_id() {
-        let mut analyzer = Analyzer::new(4);
+        let mut analyzer = Analyzer::new(4, crate::model::AnalysisLevel::Standard);
         let mut p = Packet::default();
         p.parsed.problem = Some("bad header".to_owned());
         p.frame.id = 123;

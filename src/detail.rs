@@ -679,13 +679,16 @@ mod tests {
     fn raw_ethernet_payload_copies_one_byte_and_metadata_has_no_wire_span() {
         use KeyCode::*;
         let bytes = b"abcdefghijkl\x88\xb5\xde\xad\xbe\xef";
-        let p = parse::decode(crate::model::Frame {
-            id: 42,
-            linktype: 1,
-            original_len: bytes.len() as u32,
-            data: bytes.as_slice().into(),
-            ..Default::default()
-        });
+        let p = parse::decode(
+            crate::model::Frame {
+                id: 42,
+                linktype: 1,
+                original_len: bytes.len() as u32,
+                data: bytes.as_slice().into(),
+                ..Default::default()
+            },
+            crate::model::AnalysisLevel::Standard,
+        );
         let mut d = Detail::default();
         d.key(Down, &p);
         assert!(d.highlight(bytes.len()).is_empty());
@@ -706,11 +709,14 @@ mod tests {
 
     #[test]
     fn unsupported_link_does_not_select_the_frame_in_byte_focus() {
-        let p = parse::decode(crate::model::Frame {
-            linktype: 147,
-            data: b"xyz".as_slice().into(),
-            ..Default::default()
-        });
+        let p = parse::decode(
+            crate::model::Frame {
+                linktype: 147,
+                data: b"xyz".as_slice().into(),
+                ..Default::default()
+            },
+            crate::model::AnalysisLevel::Standard,
+        );
         let mut d = Detail::default();
         d.key(KeyCode::Tab, &p);
         d.key(KeyCode::Right, &p);

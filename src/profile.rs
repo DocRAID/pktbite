@@ -1,6 +1,6 @@
 use crate::{
     filter::DisplayFilter,
-    model::{Packet, Protocol},
+    model::{AnalysisLevel, Packet, Protocol},
     staged::StagedFile,
 };
 use ratatui::style::Color;
@@ -203,7 +203,9 @@ impl Profile {
             rules: Vec::new(),
         };
         for rule in rules {
-            profile.add_rule(&rule).map_err(invalid)?;
+            profile
+                .add_rule(&rule, AnalysisLevel::Deep)
+                .map_err(invalid)?;
         }
         Ok(profile)
     }
@@ -309,7 +311,14 @@ impl Profile {
         Ok(())
     }
 
-    pub fn add_rule(&mut self, rule: &str) -> Result<(), String> {
+    pub fn validate_level(&self, level: AnalysisLevel) -> Result<(), String> {
+        for (_, filter) in &self.rules {
+            filter.validate_level(level)?;
+        }
+        Ok(())
+    }
+
+    pub fn add_rule(&mut self, rule: &str, level: AnalysisLevel) -> Result<(), String> {
         if rule.trim() == "-" {
             self.settings.colors.clear();
             self.rules.clear();
@@ -320,6 +329,7 @@ impl Profile {
             .ok_or("Use color:filter, e.g. lightred:retrans")?;
         let color = Color::from_str(color.trim()).map_err(|_| format!("Unknown color: {color}"))?;
         let filter = DisplayFilter::parse(text)?;
+        filter.validate_level(level)?;
         if filter.is_empty() {
             return Err("Color rule needs a filter".into());
         }
@@ -373,14 +383,20 @@ mod tests {
         profile.set_columns("no, proto, rtt, dns_time").unwrap();
         assert!(profile.set_columns("no,no").is_err());
         assert!(profile.set_columns("oops").is_err());
-        profile.add_rule("red:tcp dport 443").unwrap();
-        profile.add_rule("blue:tcp").unwrap();
-        assert!(profile.add_rule("green:port 90000").is_err());
+        profile
+            .add_rule("red:tcp dport 443", AnalysisLevel::Standard)
+            .unwrap();
+        profile
+            .add_rule("blue:tcp", AnalysisLevel::Standard)
+            .unwrap();
+        assert!(profile
+            .add_rule("green:port 90000", AnalysisLevel::Standard)
+            .is_err());
         let filter = DisplayFilter::parse("tcp").unwrap();
         profile.remember(&filter);
         profile.remember(&filter);
         profile.save(&path, &filter).unwrap();
-        profile.add_rule("-").unwrap();
+        profile.add_rule("-", AnalysisLevel::Standard).unwrap();
         assert!(profile.save(&path, &filter).is_err());
         let p = Profile::load(&path).unwrap();
         assert_eq!(

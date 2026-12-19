@@ -2,7 +2,7 @@
 use crate::{
     buffer::Window,
     filter::{DisplayFilter, Search},
-    model::{FlowKey, Packet},
+    model::{AnalysisLevel, FlowKey, Packet},
     offline::Offline,
 };
 use std::{
@@ -219,8 +219,9 @@ impl View {
         self.restore = self.selection.take().map(|s| s.id).or(self.restore);
         self.top = 0;
     }
-    pub fn set_filter(&mut self, text: &str) -> Result<(), String> {
+    pub fn set_filter(&mut self, text: &str, level: AnalysisLevel) -> Result<(), String> {
         let parsed = DisplayFilter::parse(text)?;
+        parsed.validate_level(level)?;
         self.filter = parsed;
         self.rebuild();
         Ok(())
@@ -451,12 +452,17 @@ mod tests {
         };
         sync(&mut view, &mut store, &ring);
         assert!(view.select_id(3).unwrap());
-        assert!(view.set_filter("port 90000").is_err());
+        assert!(view
+            .set_filter("port 90000", AnalysisLevel::Standard)
+            .is_err());
+        assert!(view
+            .set_filter("not (udp or dns)", AnalysisLevel::Lightweight)
+            .is_err());
         assert_eq!(view.filter().raw(), "tcp");
         append(&mut ring, 5);
         assert_eq!(sync(&mut view, &mut store, &ring), None);
         assert_eq!((view.selected(), view.current()), (Some(3), Some(0)));
-        view.set_filter("").unwrap();
+        view.set_filter("", AnalysisLevel::Standard).unwrap();
         sync(&mut view, &mut store, &ring);
         assert_eq!((view.selected(), view.current()), (Some(3), Some(1)));
         append(&mut ring, 6);
@@ -491,7 +497,7 @@ mod tests {
         }
         assert!(!view.follow);
         view.toggle_marked_only();
-        view.set_filter("tcp").unwrap();
+        view.set_filter("tcp", AnalysisLevel::Standard).unwrap();
         assert_eq!(view.scanned(), 0);
         finish(&mut view, &mut store);
         assert_eq!(
@@ -517,7 +523,7 @@ mod tests {
             (view.len(), view.current(), view.id(0).unwrap()),
             (2, Some(1), Some(11))
         );
-        view.set_filter("udp").unwrap();
+        view.set_filter("udp", AnalysisLevel::Standard).unwrap();
         finish(&mut view, &mut store);
         assert_eq!(
             (view.scanned(), view.len(), view.selected()),

@@ -2,7 +2,7 @@
 use crate::{
     export,
     filter::DisplayFilter,
-    model::{Direction, Frame},
+    model::{AnalysisLevel, Direction, Frame},
     offline::Offline,
     parse,
     pcap_io::Recording,
@@ -42,7 +42,11 @@ pub fn run() -> io::Result<()> {
         let mut recorder = Recording::create(&path, &[], 0, 0)?;
         recorder.write(&frame)?;
         recorder.finish()?;
-        let mut file = Offline::open(&path, vec!["192.0.2.1".parse().unwrap()])?;
+        let mut file = Offline::open(
+            &path,
+            vec!["192.0.2.1".parse().unwrap()],
+            AnalysisLevel::Standard,
+        )?;
         while file.loading() {
             file.step(|_| {})?;
         }
@@ -63,7 +67,7 @@ pub fn run() -> io::Result<()> {
             )));
         }
         let json = path.with_extension(format!("{ext}.json"));
-        export::convert(&path, &json, &filter, &[])?;
+        export::convert(&path, &json, &filter, &[], AnalysisLevel::Standard)?;
         let rows: serde_json::Value = serde_json::from_reader(std::fs::File::open(json)?)?;
         if rows[0]["application"] != "DNS" || rows[0]["timestamp_ns"].as_u64() != Some(frame.ts_ns)
         {

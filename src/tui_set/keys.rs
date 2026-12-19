@@ -141,7 +141,10 @@ impl App {
                 self.detail = Detail::default();
             }
             Char('/') => self.prompt(Input::Filter),
-            Char('x') => self.view.set_filter("").map_err(io::Error::other)?,
+            Char('x') => self
+                .view
+                .set_filter("", self.level())
+                .map_err(io::Error::other)?,
             Esc if self.view.focus().is_some() => self.view.focus_on(None),
             Esc if self.view.marked_only() => self.view.toggle_marked_only(),
             Char('t') => {
@@ -252,6 +255,11 @@ impl App {
         self.store.check_source()
     }
     fn start_stream(&mut self) -> io::Result<()> {
+        if self.level() < AnalysisLevel::Standard {
+            return Err(io::Error::other(
+                "Streams require --analysis standard or deep",
+            ));
+        }
         self.require_complete()?;
         let p = self.current()?;
         let builder = StreamBuilder::new(&p).map_err(io::Error::other)?;
@@ -266,11 +274,15 @@ impl App {
         let path = Path::new(text.trim());
         match kind {
             Input::Filter => {
-                self.view.set_filter(text).map_err(io::Error::other)?;
+                self.view
+                    .set_filter(text, self.level())
+                    .map_err(io::Error::other)?;
                 self.profile.remember(self.view.filter());
             }
             Input::Find => {
                 let expr = Search::parse(text).map_err(io::Error::other)?;
+                expr.validate_level(self.level())
+                    .map_err(io::Error::other)?;
                 self.job = Some(Job::Search(Find::new(expr, &self.view, false)));
             }
             Input::Goto => self.goto(
@@ -290,7 +302,9 @@ impl App {
                 self.first_column = 0;
             }
             Input::Color => {
-                self.profile.add_rule(text).map_err(io::Error::other)?;
+                self.profile
+                    .add_rule(text, self.level())
+                    .map_err(io::Error::other)?;
                 self.note(format!("{} custom color rules", self.profile.rule_count()));
             }
             Input::Profile => {

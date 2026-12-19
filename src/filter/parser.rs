@@ -209,7 +209,9 @@ impl<'a> Parser<'a> {
                     self.number(name, field)?
                 } else if let Some(field) = flag_field(name) {
                     let scope = match field {
-                        Flag::Problem | Flag::DnsResponse | Flag::DnsQuery => Scope::Any,
+                        Flag::Problem | Flag::Checksum | Flag::DnsResponse | Flag::DnsQuery => {
+                            Scope::Any
+                        }
                         _ => Scope::Transport(Protocol::Tcp),
                     };
                     return Ok(Expr::Term(scope, self.flag(name, field)?));
@@ -386,6 +388,7 @@ fn flag_field(name: &str) -> Option<Flag> {
         "tcp.analysis.zero_window" | "zero_window" => Flag::ZeroWindow,
         "dns.flags.response" | "dns.response" => Flag::DnsResponse,
         "dns.query" => Flag::DnsQuery,
+        "checksum.suspect" => Flag::Checksum,
         "malformed" | "problem" => Flag::Problem,
         _ => return None,
     })

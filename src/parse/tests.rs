@@ -1,13 +1,16 @@
 use super::*;
 
 fn frame(linktype: u32, data: &[u8]) -> Packet {
-    decode(Frame {
-        id: 1,
-        linktype,
-        original_len: data.len() as u32,
-        data: data.into(),
-        ..Frame::default()
-    })
+    decode(
+        Frame {
+            id: 1,
+            linktype,
+            original_len: data.len() as u32,
+            data: data.into(),
+            ..Frame::default()
+        },
+        AnalysisLevel::Standard,
+    )
 }
 
 fn ipv4(proto: u8, payload: &[u8]) -> Vec<u8> {
@@ -78,6 +81,43 @@ fn ipv4_and_odd_udp_checksum_include_pseudo_header_not_padding() {
     assert_eq!(statuses(&frame(101, &b)), ["Correct", "Correct"]);
     b[30] ^= 1;
     assert!(statuses(&frame(228, &b))[1].contains("offload"));
+}
+
+#[test]
+fn analysis_levels_leave_frame_bytes_untouched_and_gate_work() {
+    use crate::flow::Analyzer;
+    let bytes = udp(53, &[0x11, 0x22, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let input = frame(101, &bytes).frame;
+    for level in [
+        AnalysisLevel::Capture,
+        AnalysisLevel::Lightweight,
+        AnalysisLevel::Standard,
+        AnalysisLevel::Deep,
+    ] {
+        let mut analyzer = Analyzer::new(4, level);
+        let p = analyzer.process(input.clone(), &[]);
+        assert_eq!(&*p.frame.data, &bytes);
+        assert_eq!(
+            p.parsed.dst_port.is_some(),
+            level >= AnalysisLevel::Lightweight
+        );
+        assert_eq!(p.parsed.dns.is_some(), level >= AnalysisLevel::Standard);
+        assert_eq!(
+            p.analysis.session,
+            u64::from(level >= AnalysisLevel::Standard)
+        );
+        assert_eq!(
+            analyzer.snapshot(0, 1).flow_count,
+            usize::from(level >= AnalysisLevel::Standard)
+        );
+        assert_eq!(p.parsed.suspect_checksum(), level == AnalysisLevel::Deep);
+        assert_eq!(
+            p.parsed.transport_checksum,
+            (level == AnalysisLevel::Deep).then_some(Checksum::NotSupplied)
+        );
+        assert!(p.parsed.problem.is_none());
+        assert_eq!(field(&p, "Destination port").value, "53");
+    }
 }
 
 #[test]

@@ -23,7 +23,7 @@ use pktbite::{
     flow::Snapshot,
     function::KernelStats,
     live::{Session, Status, TOP_ROWS},
-    model::Packet,
+    model::{AnalysisLevel, Packet},
     offline::Offline,
     profile::Profile,
     stream::{self, StreamBuilder, StreamView},
@@ -141,6 +141,12 @@ impl App {
     fn error(&mut self, msg: impl ToString) {
         self.message = Some((msg.to_string(), true));
     }
+    fn level(&self) -> AnalysisLevel {
+        match &self.store {
+            Store::Offline(file) => file.level(),
+            Store::Live(_) => self.session.as_ref().unwrap().level(),
+        }
+    }
     fn held(&self) -> bool {
         self.frozen
             || self.job.is_some()
@@ -171,9 +177,7 @@ impl App {
             self.stats = status.stats.clone();
         }
         self.live_status = Some(status);
-        if self.mode == Mode::Kernel {
-            self.kernel = session.kernel();
-        }
+        self.kernel = session.kernel();
         Ok(())
     }
     fn snapshot(&mut self) -> io::Result<()> {

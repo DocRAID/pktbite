@@ -2,9 +2,8 @@
 //! into the process: concurrent truncation returns an I/O error, not a fault.
 use crate::{
     flow::{Analyzer, Snapshot},
-    function::infer_direction,
     live::MAX_FLOWS,
-    model::{Analysis, Direction, Frame, Packet},
+    model::{Analysis, AnalysisLevel, Direction, Frame, Packet},
     parse,
     pcap_io::CaptureReader,
 };
@@ -216,7 +215,7 @@ pub struct Offline {
 }
 
 impl Offline {
-    pub fn open(path: &Path, local: Vec<IpAddr>) -> io::Result<Self> {
+    pub fn open(path: &Path, local: Vec<IpAddr>, level: AnalysisLevel) -> io::Result<Self> {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -238,7 +237,7 @@ impl Offline {
             interfaces: Vec::new(),
             local,
             cache: Cache::default(),
-            analyzer: Analyzer::new(MAX_FLOWS),
+            analyzer: Analyzer::new(MAX_FLOWS, level),
             progress: 0,
         })
     }
@@ -257,6 +256,9 @@ impl Offline {
         } else {
             100
         }
+    }
+    pub fn level(&self) -> AnalysisLevel {
+        self.analyzer.level()
     }
     pub fn snapshot(&self, limit: usize) -> Snapshot {
         self.analyzer.snapshot(0, limit)
@@ -288,9 +290,7 @@ impl Offline {
                 self.interfaces.push((frame.iface.clone(), frame.linktype));
                 ix
             });
-            let mut p = parse::decode(frame);
-            infer_direction(&mut p, &self.local);
-            self.analyzer.observe(&mut p);
+            let p = self.analyzer.process(frame, &self.local);
             let row = Location {
                 offset,
                 interface,
@@ -316,16 +316,19 @@ impl Offline {
         let mut data: Arc<[u8]> = std::iter::repeat_n(0, loc.captured as usize).collect();
         self.data
             .read(loc.offset, Arc::get_mut(&mut data).unwrap())?;
-        let mut p = parse::decode(Frame {
-            id,
-            ts_ns: loc.ts_ns,
-            timestamp_missing: loc.timestamp_missing,
-            iface: iface.clone(),
-            linktype: *linktype,
-            original_len: loc.original,
-            direction: loc.direction,
-            data,
-        });
+        let mut p = parse::decode(
+            Frame {
+                id,
+                ts_ns: loc.ts_ns,
+                timestamp_missing: loc.timestamp_missing,
+                iface: iface.clone(),
+                linktype: *linktype,
+                original_len: loc.original,
+                direction: loc.direction,
+                data,
+            },
+            self.level(),
+        );
         p.analysis = loc.analysis;
         Ok(p)
     }
@@ -441,7 +444,7 @@ mod tests {
         }
         writer.finish().unwrap();
         drop(writer);
-        let mut file = Offline::open(&path, Vec::new()).unwrap();
+        let mut file = Offline::open(&path, Vec::new(), AnalysisLevel::Standard).unwrap();
         while file.loading() {
             file.step(|_| {}).unwrap();
         }

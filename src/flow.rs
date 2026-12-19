@@ -100,6 +100,7 @@ pub struct Counters {
     pub dns_latency: Latency,
     pub problems: u64,
     pub truncated: u64,
+    pub suspect_checksums: u64,
     pub findings: u64,
 }
 
@@ -123,6 +124,7 @@ impl Counters {
         }
         self.problems += u64::from(finding.problem);
         self.truncated += u64::from(finding.truncated);
+        self.suspect_checksums += u64::from(finding.checksum);
         self.findings += u64::from(warning);
     }
 }
@@ -133,6 +135,7 @@ pub struct Finding {
     pub id: u64,
     problem: bool,
     truncated: bool,
+    checksum: bool,
     reset: bool,
     retransmission: bool,
     out_of_order: bool,
@@ -147,6 +150,7 @@ impl Finding {
             id: p.frame.id,
             problem: p.parsed.problem.is_some(),
             truncated: p.frame.data.len() < p.frame.original_len as usize,
+            checksum: p.parsed.suspect_checksum(),
             reset: p.parsed.tcp.is_some_and(TcpMeta::rst),
             retransmission: p.analysis.retransmission,
             out_of_order: p.analysis.out_of_order,
@@ -159,6 +163,7 @@ impl Finding {
     fn any(self) -> bool {
         self.problem
             || self.truncated
+            || self.checksum
             || self.reset
             || self.retransmission
             || self.out_of_order
@@ -176,6 +181,7 @@ impl Finding {
         for (show, reason) in [
             (self.problem, detail.unwrap_or("Dissection warning")),
             (self.truncated, "Capture truncated"),
+            (self.checksum, "Suspect checksum (possible offload)"),
             (self.reset, "TCP reset"),
             (self.retransmission, "Suspected TCP retransmission"),
             (self.out_of_order, "TCP out-of-order segment"),
@@ -390,6 +396,7 @@ impl Flow {
 }
 
 pub struct Analyzer {
+    level: AnalysisLevel,
     first_timestamp: Option<u64>,
     latest: u64,
     total: Traffic,
@@ -405,8 +412,9 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, level: AnalysisLevel) -> Self {
         Self {
+            level,
             first_timestamp: None,
             latest: 0,
             total: Traffic::default(),
@@ -420,6 +428,18 @@ impl Analyzer {
             seconds: [Bin::default(); HISTORY],
             slices: [Bin::default(); RATE_SLICES],
         }
+    }
+
+    pub fn level(&self) -> AnalysisLevel {
+        self.level
+    }
+
+    /// Live, indexed and one-pass export ingestion share the same pipeline.
+    pub fn process(&mut self, frame: Frame, local: &[IpAddr]) -> Packet {
+        let mut p = crate::parse::decode(frame, self.level);
+        crate::function::infer_direction(&mut p, local);
+        self.observe(&mut p);
+        p
     }
 
     pub fn observe(&mut self, p: &mut Packet) {
@@ -440,6 +460,14 @@ impl Analyzer {
             iface.last_id = p.frame.id;
         }
 
+        if self.level < AnalysisLevel::Standard {
+            self.counters.untimed += u64::from(p.frame.timestamp_missing);
+            self.counters.tcp_packets += u64::from(p.parsed.protocol == Protocol::Tcp);
+            self.counters.problems += u64::from(p.parsed.problem.is_some());
+            self.counters.truncated +=
+                u64::from(p.frame.data.len() < p.frame.original_len as usize);
+            return;
+        }
         let current = p.flow_key().and_then(|key| {
             let side = usize::from(p.parsed.source() != Some(key.a));
             let flow = self.flows.touch(&key)?;

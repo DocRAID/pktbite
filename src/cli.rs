@@ -5,6 +5,7 @@ use pktbite::{
     filter::{DisplayFilter, CAPTURE_PRESETS},
     function::{CaptureConfig, Device},
     live::Options,
+    model::AnalysisLevel,
     profile::{Profile, TimeMode},
 };
 use std::{io, net::IpAddr, path::PathBuf};
@@ -15,6 +16,9 @@ use std::{io, net::IpAddr, path::PathBuf};
     about = "Lightweight packet capture and inspection in your terminal"
 )]
 pub struct Cli {
+    /// Background analysis level; opening a packet's details still decodes its wire fields.
+    #[arg(long, value_enum, default_value = "standard")]
+    pub analysis: AnalysisLevel,
     /// Open an offline pcap or pcapng file, independent of the filename suffix.
     #[arg(short='r',long,value_name="FILE",conflicts_with_all=["iface","multi","filter","no_filter_prompt","write","promisc","spill_dir","no_spill","kernel_buffer","snaplen","buffer_size"])]
     pub read: Option<PathBuf>,
@@ -106,7 +110,9 @@ impl Cli {
             profile.set_columns(cols).map_err(io::Error::other)?;
         }
         for rule in &self.color_rule {
-            profile.add_rule(rule).map_err(io::Error::other)?;
+            profile
+                .add_rule(rule, self.analysis)
+                .map_err(io::Error::other)?;
         }
         let filter = DisplayFilter::parse(
             self.display_filter
@@ -114,6 +120,12 @@ impl Cli {
                 .unwrap_or(profile.initial_filter()),
         )
         .map_err(io::Error::other)?;
+        profile
+            .validate_level(self.analysis)
+            .map_err(io::Error::other)?;
+        filter
+            .validate_level(self.analysis)
+            .map_err(io::Error::other)?;
         profile.remember(&filter);
         Ok((profile, filter))
     }
@@ -202,6 +214,7 @@ impl Cli {
             }
         }
         Ok(Some(Options {
+            analysis: self.analysis,
             capture: CaptureConfig {
                 devices,
                 filter,
@@ -222,6 +235,22 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filters_never_silently_match_uncomputed_fields() {
+        for (level, filter, allowed) in [
+            ("capture", "frame.len > 64", true),
+            ("capture", "tcp", false),
+            ("lightweight", "tcp.syn and ip", true),
+            ("lightweight", "not (tcp or dns)", false),
+            ("standard", "dns or tcp.rtt", true),
+            ("standard", "checksum.suspect", false),
+            ("deep", "checksum.suspect", true),
+        ] {
+            let args = Cli::try_parse_from(["pktbite", "--analysis", level, "-Y", filter]).unwrap();
+            assert_eq!(args.display().is_ok(), allowed, "{filter} at {level}");
+        }
+    }
+
     #[test]
     fn split_settings_never_silently_change_modes() {
         for flags in [

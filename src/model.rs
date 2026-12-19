@@ -4,6 +4,62 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, clap::ValueEnum)]
+pub enum AnalysisLevel {
+    /// Record frames and count traffic without dissecting network headers.
+    Capture,
+    /// Decode link, network and transport headers without tracking sessions.
+    Lightweight,
+    /// Decode applications, sessions, timing and expert findings.
+    #[default]
+    Standard,
+    /// Also verify checksums and track cross-packet application messages.
+    Deep,
+}
+
+impl AnalysisLevel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Lightweight => "lightweight",
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checksum {
+    Correct,
+    Suspect,
+    NotSupplied,
+    Fragment,
+    Truncated,
+    AddressOptions,
+    ZeroIpv6,
+}
+
+impl Checksum {
+    pub fn suspect(self) -> bool {
+        matches!(self, Self::Suspect | Self::ZeroIpv6)
+    }
+}
+
+impl fmt::Display for Checksum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Correct => "Correct",
+            Self::Suspect => "Incorrect (possible checksum offload)",
+            Self::NotSupplied => "Not supplied (IPv4 UDP)",
+            Self::Fragment => "Unverified (fragment)",
+            Self::Truncated => "Unverified (truncated)",
+            Self::AddressOptions => "Unverified (address options)",
+            Self::ZeroIpv6 => "Zero UDP checksum (IPv6; possible offload or tunnel)",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Direction {
     Inbound,
@@ -47,6 +103,7 @@ impl Frame {
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Protocol {
+    Raw,
     Tcp,
     Udp,
     Icmp,
@@ -61,6 +118,7 @@ pub enum Protocol {
 impl Protocol {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Raw => "Frame",
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
             Self::Icmp => "ICMP",
@@ -121,6 +179,8 @@ pub struct Parsed {
     pub dst_port: Option<u16>,
     pub vlan: Option<u16>,
     pub tcp: Option<TcpMeta>,
+    pub network_checksum: Option<Checksum>,
+    pub transport_checksum: Option<Checksum>,
     pub dns: Option<DnsMeta>,
     pub info: String,
     /// Absolute, captured payload bytes only, excluding link padding and transport headers.
@@ -129,6 +189,11 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    pub fn suspect_checksum(&self) -> bool {
+        self.network_checksum.is_some_and(Checksum::suspect)
+            || self.transport_checksum.is_some_and(Checksum::suspect)
+    }
+
     pub fn label(&self) -> &'static str {
         self.application.unwrap_or(self.protocol.name())
     }

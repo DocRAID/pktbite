@@ -40,7 +40,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         self.p.src = Some(ip4(b, 12));
         self.p.dst = Some(ip4(b, 16));
-        if self.addresses_only {
+        if self.level == AnalysisLevel::Capture {
             return;
         }
         let total = usize::from(u16be(b, 2));
@@ -51,8 +51,10 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         if b.len() < size {
             return;
         }
-        if DETAIL {
-            self.field("Checksum status", 10..12, checksum_status(sum_words(b)));
+        if self.level == AnalysisLevel::Deep {
+            let status = checksum_status(sum_words(b));
+            self.p.network_checksum = Some(status);
+            self.field("Checksum status", 10..12, status);
         }
         let mut pseudo_known = true;
         let mut i = 20;
@@ -127,7 +129,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         self.p.src = Some(ip6(b, 8));
         self.p.dst = Some(ip6(b, 24));
-        if self.addresses_only {
+        if self.level == AnalysisLevel::Capture {
             return;
         }
         let off = start + 40;
@@ -303,21 +305,21 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
     }
 
     pub(super) fn transport_checksum(&mut self, seg: Segment, proto: u8, pos: usize) {
-        if !DETAIL {
+        if self.level != AnalysisLevel::Deep {
             return;
         }
         let data = &self.data[seg.start..seg.end];
         let status =
             if proto == 17 && u16be(data, pos) == 0 && matches!(self.p.src, Some(IpAddr::V4(_))) {
-                "Not supplied (IPv4 UDP)"
+                Checksum::NotSupplied
             } else if seg.more {
-                "Unverified (fragment)"
+                Checksum::Fragment
             } else if data.len() < seg.declared {
-                "Unverified (truncated)"
+                Checksum::Truncated
             } else if !seg.pseudo_known && proto != 1 {
-                "Unverified (address options)"
+                Checksum::AddressOptions
             } else if proto == 17 && u16be(data, pos) == 0 {
-                "Zero UDP checksum (IPv6; possible offload or tunnel)"
+                Checksum::ZeroIpv6
             } else {
                 let mut sum = sum_words(data);
                 if proto != 1 {
@@ -332,6 +334,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 }
                 checksum_status(sum)
             };
+        self.p.transport_checksum = Some(status);
         self.field("Checksum status", pos..pos + 2, status);
     }
 }
@@ -363,13 +366,13 @@ fn sum_words(b: &[u8]) -> u64 {
         .sum::<u64>()
 }
 
-fn checksum_status(mut sum: u64) -> &'static str {
+fn checksum_status(mut sum: u64) -> Checksum {
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     if sum == 0xffff {
-        "Correct"
+        Checksum::Correct
     } else {
-        "Incorrect (possible checksum offload)"
+        Checksum::Suspect
     }
 }

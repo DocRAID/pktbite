@@ -3,10 +3,9 @@
 //! misleading partial file under the requested name.
 use crate::{
     filter::DisplayFilter,
-    flow, function,
+    flow,
     live::MAX_FLOWS,
-    model::Packet,
-    parse,
+    model::{AnalysisLevel, Checksum, Packet},
     pcap_io::{CaptureReader, Recording},
     staged::StagedFile,
 };
@@ -42,6 +41,8 @@ struct Summary<'a> {
     dst: Option<IpAddr>,
     dst_port: Option<u16>,
     vlan: Option<u16>,
+    network_checksum: Option<Checksum>,
+    transport_checksum: Option<Checksum>,
     session: Option<u64>,
     tcp_seq: Option<u32>,
     tcp_ack: Option<u32>,
@@ -77,6 +78,8 @@ impl<'a> From<&'a Packet> for Summary<'a> {
             dst: d.dst,
             dst_port: d.dst_port,
             vlan: d.vlan,
+            network_checksum: d.network_checksum,
+            transport_checksum: d.transport_checksum,
             session: (a.session != 0).then_some(a.session),
             tcp_seq: d.tcp.map(|t| t.seq),
             tcp_ack: d.tcp.map(|t| t.ack),
@@ -196,14 +199,14 @@ pub fn convert(
     output: &Path,
     filter: &DisplayFilter,
     local: &[IpAddr],
+    level: AnalysisLevel,
 ) -> io::Result<u64> {
+    filter.validate_level(level).map_err(io::Error::other)?;
     let mut reader = CaptureReader::new(BufReader::with_capacity(256 * 1024, File::open(input)?))?;
     let mut writer = Exporter::create(output)?;
-    let mut analyzer = flow::Analyzer::new(MAX_FLOWS);
+    let mut analyzer = flow::Analyzer::new(MAX_FLOWS, level);
     while let Some((frame, _)) = reader.next_frame()? {
-        let mut p = parse::decode(frame);
-        function::infer_direction(&mut p, local);
-        analyzer.observe(&mut p);
+        let p = analyzer.process(frame, local);
         if filter.matches(&p) {
             writer.write(&p)?;
         }

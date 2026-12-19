@@ -30,14 +30,21 @@ pub(crate) fn endpoints(frame: &Frame) -> (Option<IpAddr>, Option<IpAddr>) {
         data: &frame.data,
         p: Parsed::default(),
         layers: Vec::new(),
-        addresses_only: true,
+        level: AnalysisLevel::Capture,
     };
     parser.link(frame.linktype);
     (parser.p.src, parser.p.dst)
 }
 
-pub fn decode(frame: Frame) -> Packet {
-    let parsed = Parser::<false>::walk(&frame).p;
+pub fn decode(frame: Frame, level: AnalysisLevel) -> Packet {
+    let parsed = if level == AnalysisLevel::Capture {
+        Parsed {
+            protocol: Protocol::Raw,
+            ..Parsed::default()
+        }
+    } else {
+        Parser::<false>::walk(&frame, level).p
+    };
     Packet {
         frame,
         parsed,
@@ -46,23 +53,23 @@ pub fn decode(frame: Frame) -> Packet {
 }
 
 pub fn layers(packet: &Packet) -> Vec<Layer> {
-    Parser::<true>::walk(&packet.frame).layers
+    Parser::<true>::walk(&packet.frame, AnalysisLevel::Deep).layers
 }
 
 struct Parser<'a, const DETAIL: bool> {
     data: &'a [u8],
     p: Parsed,
     layers: Vec<Layer>,
-    addresses_only: bool,
+    level: AnalysisLevel,
 }
 
 impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
-    fn walk(f: &'a Frame) -> Self {
+    fn walk(f: &'a Frame, level: AnalysisLevel) -> Self {
         let mut s = Self {
             data: &f.data,
             p: Parsed::default(),
             layers: Vec::new(),
-            addresses_only: false,
+            level,
         };
         let len = s.data.len();
         if DETAIL {
@@ -314,7 +321,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                 self.field(net, j..k, Octets(&b[j..k]));
             }
         }
-        if self.addresses_only {
+        if self.level == AnalysisLevel::Capture {
             return;
         }
         self.p.info = match (op, self.p.src, self.p.dst) {
