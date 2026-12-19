@@ -214,7 +214,7 @@ impl App {
                 }
             }
             Job::Export(writer) => {
-                while let Some(id) = self.view.id(writer.count() as usize) {
+                while let Some(id) = self.view.id(writer.count() as usize)? {
                     self.store.visit(id, None, |p| writer.write(p))?;
                     if started.elapsed() >= QUANTUM {
                         return Ok(Some(job));

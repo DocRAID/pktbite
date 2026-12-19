@@ -59,8 +59,8 @@ impl App {
                 let p = self.current()?;
                 match self.detail.key(code, &p) {
                     detail::Action::Back => self.mode = Mode::List,
-                    detail::Action::Next => self.view.move_by(1),
-                    detail::Action::Previous => self.view.move_by(-1),
+                    detail::Action::Next => self.view.move_by(1)?,
+                    detail::Action::Previous => self.view.move_by(-1)?,
                     detail::Action::Stream => self.start_stream()?,
                     detail::Action::Copy(value) => self.copy(&value)?,
                     detail::Action::None => {}
@@ -124,15 +124,18 @@ impl App {
                 self.require_complete()?;
                 self.prompt(Input::Find);
             }
-            Char('f') => self.view.end(!self.view.follow),
-            Char('j') | Down => self.view.move_by(1),
-            Char('k') | Up => self.view.move_by(-1),
-            Home => self.view.move_by(isize::MIN),
-            End => self.view.end(self.session.is_some()),
-            PageDown => self.view.move_by(self.view.rows as isize),
-            PageUp => self.view.move_by(-(self.view.rows as isize)),
+            Char('f') => self.view.end(!self.view.follow)?,
+            Char('j') | Down => self.view.move_by(1)?,
+            Char('k') | Up => self.view.move_by(-1)?,
+            Home => self.view.move_by(isize::MIN)?,
+            End => self.view.end(self.session.is_some())?,
+            PageDown => self.view.move_by(self.view.rows as isize)?,
+            PageUp => self.view.move_by(-(self.view.rows as isize))?,
             Enter => {
-                self.current()?;
+                let id = self.current()?.frame.id;
+                // Commit the current provisional row. A pending filter must not
+                // restore a different packet or advance the tail under Detail.
+                self.goto(id)?;
                 self.mode = Mode::Detail;
                 self.detail = Detail::default();
             }
@@ -223,7 +226,7 @@ impl App {
     }
 
     fn goto(&mut self, id: u64) -> io::Result<()> {
-        if self.view.select_id(id) {
+        if self.view.select_id(id)? {
             return Ok(());
         }
         let reason = if self.store.ids().contains(&id) {

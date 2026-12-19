@@ -6,12 +6,16 @@ use crate::{
     offline::Offline,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
     io,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+mod marks;
+mod matches;
+use marks::Marks;
+use matches::Matches;
 
 pub enum Store {
     Live(Window),
@@ -64,15 +68,23 @@ impl Store {
     }
 }
 
+// A selection changes only on navigation, rebuild or eviction. Repainting the
+// viewport and checking progress never need to page in its rank.
+#[derive(Clone, Copy)]
+struct Selection {
+    id: u64,
+    index: usize,
+}
+
 pub struct View {
     first: u64,
     next: u64,
     filter: DisplayFilter,
     focus: Option<FlowKey>,
     marked_only: bool,
-    marks: BTreeSet<u64>,
-    matches: VecDeque<u64>,
-    selected: Option<u64>,
+    marks: Marks,
+    matches: Matches,
+    selection: Option<Selection>,
     restore: Option<u64>,
     pub follow: bool,
     pub top: usize,
@@ -87,9 +99,9 @@ impl View {
             filter,
             focus: None,
             marked_only: false,
-            marks: BTreeSet::new(),
-            matches: VecDeque::new(),
-            selected: None,
+            marks: Marks::default(),
+            matches: Matches::default(),
+            selection: None,
             restore: None,
             follow,
             top: 0,
@@ -106,13 +118,16 @@ impl View {
         self.marked_only
     }
     pub fn marked(&self, id: u64) -> bool {
-        self.marks.contains(&id)
+        self.marks.contains(id)
     }
     pub fn mark_count(&self) -> usize {
         self.marks.len()
     }
     pub fn selected(&self) -> Option<u64> {
-        self.selected
+        self.selection.map(|s| s.id)
+    }
+    pub fn scanned(&self) -> u64 {
+        self.next - self.first
     }
     pub fn pending(&self, store: &Store) -> bool {
         self.next < store.ids().end
@@ -121,57 +136,71 @@ impl View {
         !self.filter.is_empty() || self.focus.is_some() || self.marked_only
     }
     pub fn len(&self) -> usize {
-        if self.narrowed() {
+        if self.marked_only {
+            self.marks.visible()
+        } else if self.narrowed() {
             self.matches.len()
         } else {
-            (self.next - self.first) as usize
+            self.scanned() as usize
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn id(&self, index: usize) -> Option<u64> {
-        if self.narrowed() {
-            self.matches.get(index).copied()
+    pub fn id(&mut self, index: usize) -> io::Result<Option<u64>> {
+        if self.marked_only {
+            Ok(self.marks.id(index, self.next))
+        } else if self.narrowed() {
+            self.matches.id(index)
         } else {
-            (index < self.len()).then(|| self.first + index as u64)
+            Ok((index < self.len()).then(|| self.first + index as u64))
         }
     }
-    fn position(&self, id: u64) -> Option<usize> {
-        if self.narrowed() {
-            self.matches.binary_search(&id).ok()
+    fn position(&mut self, id: u64) -> io::Result<Option<usize>> {
+        if !(self.first..self.next).contains(&id) {
+            return Ok(None);
+        }
+        if self.marked_only {
+            Ok(self.marks.position(id))
+        } else if self.narrowed() {
+            self.matches.position(id)
         } else {
-            (self.first..self.next)
-                .contains(&id)
-                .then(|| (id - self.first) as usize)
+            Ok(Some((id - self.first) as usize))
         }
     }
     pub fn current(&self) -> Option<usize> {
-        self.selected.and_then(|id| self.position(id))
+        self.selection.map(|s| s.index)
     }
-    pub fn select_id(&mut self, id: u64) -> bool {
-        if self.position(id).is_none() {
-            return false;
-        }
-        self.select(Some(id));
-        true
+    pub fn select_id(&mut self, id: u64) -> io::Result<bool> {
+        let Some(index) = self.position(id)? else {
+            return Ok(false);
+        };
+        self.select(Some(Selection { id, index }));
+        Ok(true)
     }
-    fn select(&mut self, id: Option<u64>) {
+    fn select(&mut self, selection: Option<Selection>) {
         self.follow = false;
         self.restore = None;
-        self.selected = id;
+        self.selection = selection;
     }
-    pub fn move_by(&mut self, delta: isize) {
+    fn row(&mut self, index: usize) -> io::Result<Option<Selection>> {
+        Ok(self.id(index)?.map(|id| Selection { id, index }))
+    }
+    pub fn move_by(&mut self, delta: isize) -> io::Result<()> {
         let index = self
             .current()
             .unwrap_or(0)
             .saturating_add_signed(delta)
             .min(self.len().saturating_sub(1));
-        self.select(self.id(index));
+        let row = self.row(index)?;
+        self.select(row);
+        Ok(())
     }
-    pub fn end(&mut self, follow: bool) {
-        self.select(self.id(self.len().saturating_sub(1)));
+    pub fn end(&mut self, follow: bool) -> io::Result<()> {
+        let row = self.row(self.len().saturating_sub(1))?;
+        self.select(row);
         self.follow = follow;
+        Ok(())
     }
     pub fn viewport(&mut self, rows: usize) -> Range<usize> {
         self.rows = rows.max(1);
@@ -185,8 +214,9 @@ impl View {
     }
     fn rebuild(&mut self) {
         self.next = self.first;
-        self.matches.clear();
-        self.restore = self.selected.take();
+        self.matches = Matches::default();
+        self.marks.reset();
+        self.restore = self.selection.take().map(|s| s.id).or(self.restore);
         self.top = 0;
     }
     pub fn set_filter(&mut self, text: &str) -> Result<(), String> {
@@ -206,36 +236,70 @@ impl View {
         self.rebuild();
     }
     pub fn toggle_mark(&mut self) -> Option<bool> {
-        let id = self.selected?;
-        if self.marks.insert(id) {
-            return Some(true);
-        }
-        self.marks.remove(&id);
+        let selection = self.selection?;
+        let marked = self.marks.toggle(selection.id, self.marked_only, self.next);
         if self.marked_only {
-            let i = self.position(id)?;
-            self.matches.remove(i);
-            self.select(self.id(i.min(self.len().saturating_sub(1))));
+            let index = selection.index.min(self.len().saturating_sub(1));
+            self.select(
+                self.marks
+                    .id(index, self.next)
+                    .map(|id| Selection { id, index }),
+            );
         }
-        Some(false)
+        Some(marked)
     }
     pub fn clear(&mut self) {
         self.focus = None;
-        self.marks.clear();
+        self.marks = Marks::default();
         self.marked_only = false;
-        self.selected = None;
+        self.selection = None;
+        self.restore = None;
         self.rebuild();
     }
 
-    fn observe(&mut self, p: &Packet) {
-        let id = p.frame.id;
-        if self.narrowed()
-            && (!self.marked_only || self.marks.contains(&id))
-            && self.focus.as_ref().is_none_or(|key| p.in_flow(key))
-            && self.filter.matches(p)
+    fn accepts(filter: &DisplayFilter, focus: Option<&FlowKey>, p: &Packet) -> bool {
+        focus.is_none_or(|key| p.in_flow(key)) && filter.matches(p)
+    }
+
+    fn observe(&mut self, p: &Packet) -> io::Result<()> {
+        // Newly indexed packets can't have been marked yet.
+        if !self.marked_only
+            && self.narrowed()
+            && Self::accepts(&self.filter, self.focus.as_ref(), p)
         {
-            self.matches.push_back(id);
+            self.matches.push(p.frame.id)?;
         }
-        self.next = id + 1;
+        self.next = p.frame.id + 1;
+        Ok(())
+    }
+
+    fn scan(&mut self, store: &mut Store, end: u64) -> io::Result<()> {
+        if !self.narrowed() {
+            self.next = end;
+        } else if self.marked_only {
+            let filter = &self.filter;
+            let focus = self.focus.as_ref();
+            self.marks.scan(&mut self.next, end, |id| {
+                if filter.is_empty() && focus.is_none() {
+                    return Ok(true);
+                }
+                let mut matched = false;
+                store.visit(id, None, |p| {
+                    matched = Self::accepts(filter, focus, p);
+                    Ok(())
+                })?;
+                Ok(matched)
+            })?;
+        } else {
+            let start = Instant::now();
+            while self.next < end {
+                store.visit(self.next, None, |p| self.observe(p))?;
+                if start.elapsed() >= Duration::from_millis(8) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One bounded quantum of filtering or indexing. A second pass over newly
@@ -243,56 +307,58 @@ impl View {
     /// A frozen window may still be re-filtered without reading another frame.
     pub fn sync(&mut self, store: &mut Store, advance_source: bool) -> io::Result<Option<u64>> {
         let range = store.ids();
-        let expired = self.selected.filter(|id| !range.contains(id));
+        let expired = self.selected().filter(|id| !range.contains(id));
         if range.is_empty() {
             self.first = range.start;
             self.next = range.start;
-            self.matches.clear();
-            self.marks.clear();
-        } else {
+            self.matches = Matches::default();
+            self.marks = Marks::default();
+            self.selection = None;
+        } else if self.first != range.start {
+            self.marks
+                .evict_before(range.start, self.marked_only, self.next);
+            self.matches.evict_before(range.start);
             self.first = range.start;
             self.next = self.next.max(range.start);
-            while self.matches.front().is_some_and(|&id| id < range.start) {
-                self.matches.pop_front();
-            }
-            while self.marks.first().is_some_and(|&id| id < range.start) {
-                self.marks.pop_first();
+            if let Some(id) = self.selected() {
+                self.selection = self.position(id)?.map(|index| Selection { id, index });
             }
         }
-        if !self.narrowed() {
-            self.next = range.end;
-        }
-        let start = Instant::now();
-        while self.next < range.end {
-            store.visit(self.next, None, |p| {
-                self.observe(p);
-                Ok(())
-            })?;
-            if start.elapsed() >= Duration::from_millis(8) {
-                break;
-            }
+        if self.next < range.end {
+            self.scan(store, range.end)?;
         }
         if advance_source && self.next == range.end {
             if let Store::Offline(file) = store {
                 if file.loading() {
-                    file.step(|p| self.observe(p))?;
+                    // Offline::step has an infallible observer. Leave `next` at
+                    // the first failed packet, even if indexing moves past it.
+                    let mut observed = Ok(());
+                    let indexed = file.step(|p| {
+                        if observed.is_ok() {
+                            observed = self.observe(p);
+                        }
+                    });
+                    observed?;
+                    indexed?;
                 }
             }
         }
         if self.follow {
-            self.selected = self.id(self.len().saturating_sub(1));
+            if self.current() != self.len().checked_sub(1) {
+                self.selection = self.row(self.len().saturating_sub(1))?;
+            }
             self.restore = None;
         } else {
             if let Some(wanted) = self.restore {
                 if wanted < self.next || self.next >= range.end {
-                    if self.position(wanted).is_some() {
-                        self.selected = Some(wanted);
+                    if let Some(index) = self.position(wanted)? {
+                        self.selection = Some(Selection { id: wanted, index });
                     }
                     self.restore = None;
                 }
             }
-            if self.current().is_none() {
-                self.selected = self.id(0);
+            if self.selection.is_none() {
+                self.selection = self.row(0)?;
             }
         }
         Ok(expired)
@@ -315,24 +381,27 @@ impl Find {
             backwards,
         }
     }
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
     /// A search wraps once. The source and membership are held fixed until done.
     pub fn step(&mut self, view: &mut View, store: &mut Store) -> io::Result<Option<bool>> {
         let started = Instant::now();
         while self.remaining > 0 {
             self.next = if self.backwards {
-                (self.next + view.len() - 1) % view.len()
+                self.next.checked_sub(1).unwrap_or(view.len() - 1)
             } else {
                 (self.next + 1) % view.len()
             };
             self.remaining -= 1;
-            let id = view.id(self.next).unwrap();
+            let row = view.row(self.next)?.unwrap();
             let mut matched = false;
-            store.visit(id, None, |p| {
+            store.visit(row.id, None, |p| {
                 matched = self.query.matches(p);
                 Ok(())
             })?;
             if matched {
-                view.select_id(id);
+                view.select(Some(row));
                 return Ok(Some(true));
             }
             if started.elapsed() >= Duration::from_millis(8) {
@@ -381,7 +450,7 @@ mod tests {
             v.sync(s, true).unwrap()
         };
         sync(&mut view, &mut store, &ring);
-        assert!(view.select_id(3));
+        assert!(view.select_id(3).unwrap());
         assert!(view.set_filter("port 90000").is_err());
         assert_eq!(view.filter().raw(), "tcp");
         append(&mut ring, 5);
@@ -395,6 +464,88 @@ mod tests {
         assert_eq!(sync(&mut view, &mut store, &ring), Some(3));
         assert_eq!(view.selected(), Some(4));
     }
+    fn finish(view: &mut View, store: &mut Store) {
+        while view.pending(store) {
+            view.sync(store, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn wrapped_window_rebuild_and_mark_removal_track_real_packet_ids() {
+        let mut ring = PacketBuffer::new(10);
+        for i in 1..=14 {
+            append(&mut ring, i);
+        }
+        let mut store = Store::Live(Window::default());
+        let refresh = |store: &mut Store, ring: &PacketBuffer| {
+            if let Store::Live(window) = store {
+                window.sync_from(&ring.window);
+            }
+        };
+        refresh(&mut store, &ring);
+        let mut view = View::new(DisplayFilter::default(), true);
+        finish(&mut view, &mut store);
+        for id in [11, 6, 8, 7, 13, 14, 9] {
+            assert!(view.select_id(id).unwrap());
+            assert_eq!(view.toggle_mark(), Some(true));
+        }
+        assert!(!view.follow);
+        view.toggle_marked_only();
+        view.set_filter("tcp").unwrap();
+        assert_eq!(view.scanned(), 0);
+        finish(&mut view, &mut store);
+        assert_eq!(
+            (view.scanned(), view.len(), view.selected()),
+            (10, 4, Some(9))
+        );
+        assert!(!view.select_id(8).unwrap());
+        assert_eq!(view.toggle_mark(), Some(false));
+        assert_eq!((view.current(), view.selected()), (Some(1), Some(11)));
+        view.move_by(isize::MIN).unwrap();
+        assert_eq!(view.selected(), Some(7));
+        let mut find = Find::new(Search::parse("hex:0d").unwrap(), &view, true);
+        assert_eq!(find.remaining(), 3);
+        assert_eq!(find.step(&mut view, &mut store).unwrap(), Some(true));
+        assert_eq!((find.remaining(), view.selected()), (2, Some(13)));
+
+        for i in 15..=17 {
+            append(&mut ring, i);
+        }
+        refresh(&mut store, &ring);
+        finish(&mut view, &mut store);
+        assert_eq!(
+            (view.len(), view.current(), view.id(0).unwrap()),
+            (2, Some(1), Some(11))
+        );
+        view.set_filter("udp").unwrap();
+        finish(&mut view, &mut store);
+        assert_eq!(
+            (view.scanned(), view.len(), view.selected()),
+            (10, 2, Some(8))
+        );
+        view.move_by(isize::MAX).unwrap();
+        assert_eq!(view.selected(), Some(14));
+        for i in 18..=27 {
+            append(&mut ring, i);
+        }
+        refresh(&mut store, &ring);
+        assert_eq!(view.sync(&mut store, false).unwrap(), Some(14));
+        assert_eq!(
+            (view.len(), view.mark_count(), view.selected()),
+            (0, 0, None)
+        );
+        view.toggle_marked_only();
+        finish(&mut view, &mut store);
+        assert_eq!(
+            (view.scanned(), view.len(), view.selected()),
+            (10, 5, Some(18))
+        );
+        view.end(true).unwrap();
+        assert_eq!(view.selected(), Some(26));
+        view.move_by(-2).unwrap();
+        assert_eq!((view.selected(), view.current()), (Some(22), Some(2)));
+    }
+
     #[test]
     fn marked_only_and_wrapping_byte_search_use_frame_identity() {
         let mut ring = PacketBuffer::new(8);
@@ -411,7 +562,10 @@ mod tests {
         view.toggle_mark();
         view.toggle_marked_only();
         view.sync(&mut store, true).unwrap();
-        assert_eq!((view.len(), view.id(0), view.id(1)), (2, Some(2), Some(8)));
+        assert_eq!(
+            (view.len(), view.id(0).unwrap(), view.id(1).unwrap()),
+            (2, Some(2), Some(8))
+        );
         view.toggle_mark();
         assert_eq!((view.len(), view.selected()), (1, Some(8)));
         view.toggle_mark();

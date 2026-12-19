@@ -193,7 +193,11 @@ impl App {
                 ));
             }
             if self.view.pending(&self.store) {
-                tags.push(Span::raw("    Filtering…"));
+                tags.push(Span::raw(format!(
+                    "    Filtering {}/{}",
+                    self.view.scanned(),
+                    total.end - total.start
+                )));
             }
             match self.mode {
                 Mode::Stats=>rows.push(Line::styled(" All captured packets • not limited by the display filter",Style::default().fg(Color::Cyan))),
@@ -327,7 +331,7 @@ impl App {
             .viewport(table_area.height.saturating_sub(1) as usize);
         let mut rows = Vec::with_capacity(range.len());
         for index in range {
-            let id = self.view.id(index).unwrap();
+            let id = self.view.id(index)?.unwrap();
             let p = self.store.packet(id)?;
             let selected = self.view.selected() == Some(id);
             let mark = match (selected, self.view.marked(id)) {
