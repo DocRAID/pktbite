@@ -243,8 +243,20 @@ impl App {
             (Cow::Borrowed(msg), Color::LightRed)
         } else if let Some(job) = &self.job {
             let name = match job {
-                Job::Search(_) => "Searching".to_string(),
-                Job::Stream { next, .. } => format!("Reassembling session • packet #{next}"),
+                Job::Search(search) => format!(
+                    "Searching {} / {}",
+                    self.view.len() - search.remaining(),
+                    self.view.len()
+                ),
+                Job::StreamWork(work) => work.progress(),
+                Job::Stream { next, .. } => {
+                    let range = self.store.ids();
+                    format!(
+                        "Reassembling {} / {}",
+                        next.saturating_sub(range.start),
+                        range.end - range.start
+                    )
+                }
                 Job::Export(w) => format!("Exporting {} / {}", w.count(), self.view.len()),
             };
             (format!("{name}  •  Esc cancel").into(), Color::Yellow)

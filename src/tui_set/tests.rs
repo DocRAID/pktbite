@@ -150,6 +150,7 @@ fn follow_stream_reads_whole_session_not_just_marked_rows() {
     idle(&mut app);
     let path = dir.path().join("whole.bin");
     submit_path(&mut app, 'w', &path);
+    idle(&mut app);
     assert_eq!(std::fs::read(path).unwrap(), [0, 1, 0, 2, 0, 3, 0, 4]);
     send(&mut app, Esc);
     assert!(app.mode == Mode::Detail);

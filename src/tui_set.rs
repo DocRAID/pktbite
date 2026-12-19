@@ -53,6 +53,7 @@ enum Mode {
 enum Job {
     Search(Find),
     Export(Box<Exporter>),
+    StreamWork(Box<stream::StreamJob>),
     Stream {
         builder: Box<StreamBuilder>,
         session: u64,
@@ -227,6 +228,12 @@ impl App {
                 let count = writer.finish()?;
                 self.note(format!("Exported {count} packets"));
                 return Ok(None);
+            }
+            Job::StreamWork(work) => {
+                if let Some(message) = work.step(self.stream.as_mut().unwrap())? {
+                    self.note(message);
+                    return Ok(None);
+                }
             }
             Job::Stream {
                 builder,

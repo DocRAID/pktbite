@@ -77,7 +77,7 @@ impl App {
                 }
                 stream::Action::Find => self.prompt(Input::StreamFind),
                 stream::Action::Save => self.prompt(Input::StreamSave),
-                stream::Action::Message(msg) => self.note(msg),
+                stream::Action::Job(job) => self.job = Some(Job::StreamWork(job)),
                 stream::Action::None => {}
             },
         }
@@ -287,15 +287,18 @@ impl App {
                 self.profile.save(path, self.view.filter())?;
                 self.note(format!("Saved profile to {}", path.display()));
             }
-            Input::StreamFind => self
-                .stream
-                .as_mut()
-                .unwrap()
-                .search(text)
-                .map_err(io::Error::other)?,
+            Input::StreamFind => {
+                let search = self
+                    .stream
+                    .as_mut()
+                    .unwrap()
+                    .start_search(text)
+                    .map_err(io::Error::other)?;
+                self.job = Some(Job::StreamWork(Box::new(search)));
+            }
             Input::StreamSave => {
-                let count = self.stream.as_ref().unwrap().save(path)?;
-                self.note(format!("Saved {count} stream bytes"));
+                let save = self.stream.as_ref().unwrap().start_save(path)?;
+                self.job = Some(Job::StreamWork(Box::new(save)));
             }
             Input::Clear => {
                 if !text.trim().eq_ignore_ascii_case("yes") {

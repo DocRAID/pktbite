@@ -1,7 +1,7 @@
-use super::{Action, StreamBuilder, StreamView};
+use super::{Action, StreamBuilder, StreamJob, StreamView, STEP_BYTES, STEP_RUNS};
 use crate::model::*;
 use crossterm::event::KeyCode;
-use std::{fs, io::ErrorKind, net::Ipv4Addr, sync::Arc};
+use std::{fs, io, net::Ipv4Addr, sync::Arc};
 
 fn tcp(id: u64, seq: u32, flags: u16, payload: &[u8]) -> Packet {
     Packet {
@@ -59,13 +59,34 @@ fn follow(packets: &[Packet]) -> StreamView {
     builder.finish().unwrap()
 }
 
-fn exported(view: &StreamView) -> Vec<u8> {
+fn complete(view: &mut StreamView, mut job: StreamJob) -> io::Result<String> {
+    loop {
+        if let Some(message) = job.step(view)? {
+            return Ok(message);
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn search(view: &mut StreamView, query: &str) -> bool {
+    let job = view.start_search(query).unwrap();
+    complete(view, job).unwrap();
+    view.hit.is_some()
+}
+
+fn repeat(view: &mut StreamView, key: char) -> StreamJob {
+    let Action::Job(job) = view.key(KeyCode::Char(key)) else {
+        panic!("expected a repeat search");
+    };
+    *job
+}
+
+fn exported(view: &mut StreamView) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bytes");
-    let written = view.save(&path).unwrap();
-    let bytes = fs::read(&path).unwrap();
-    assert_eq!(written, bytes.len() as u64);
-    bytes
+    let job = view.start_save(&path).unwrap();
+    complete(view, job).unwrap();
+    fs::read(path).unwrap()
 }
 
 #[test]
@@ -86,13 +107,13 @@ fn tcp_first_seen_wins_across_wrap_and_reused_tuple() {
         other,
     ]);
     assert_eq!(view.data.missing, [0, 0]);
-    assert_eq!(exported(&view), b"abcdefg\0\xff");
-    assert!(view.search("hex:67 00").is_err()); // never cross directions
+    assert_eq!(exported(&mut view), b"abcdefg\0\xff");
+    assert!(!search(&mut view, "hex:67 00")); // never cross directions
     view.key(KeyCode::Tab);
-    assert_eq!(exported(&view), b"abcdefg");
+    assert_eq!(exported(&mut view), b"abcdefg");
     view.key(KeyCode::Tab);
-    assert_eq!(exported(&view), b"\0\xff");
-    assert!(view.search("abc").is_err());
+    assert_eq!(exported(&mut view), b"\0\xff");
+    assert!(!search(&mut view, "abc"));
 }
 
 #[test]
@@ -109,9 +130,9 @@ fn snaplen_holes_are_fillable_but_not_searchable_or_padded() {
     assert_eq!(view.data.missing[0], 4);
     assert_eq!(view.data.runs[0].gap, 2);
     assert_eq!(view.data.runs[1].gap, 2);
-    assert_eq!(exported(&view), b"abc\xff");
-    view.search("bc").unwrap();
-    assert!(view.search("hex:63 ff").is_err());
+    assert_eq!(exported(&mut view), b"abc\xff");
+    assert!(search(&mut view, "bc"));
+    assert!(!search(&mut view, "hex:63 ff"));
 }
 
 #[test]
@@ -123,20 +144,23 @@ fn partial_start_before_zero_and_overlapping_cross_chunk_search() {
         tcp(4, 4, 0, b"baba"),
     ]);
     assert!(view.data.partial[0]);
-    assert_eq!(exported(&view), b"b\0a\xffbababa");
-    view.search("hex:00 61FF").unwrap();
+    assert_eq!(exported(&mut view), b"b\0a\xffbababa");
+    assert!(search(&mut view, "hex:00 61FF"));
     assert_eq!(view.hit.unwrap().byte, 1);
-    view.search("aba").unwrap();
+    assert!(search(&mut view, "aba"));
     assert_eq!(view.hit.unwrap().byte, 5);
-    view.key(KeyCode::Char('n'));
+    let next = repeat(&mut view, 'n');
+    complete(&mut view, next).unwrap();
     assert_eq!(view.hit.unwrap().byte, 7);
-    view.key(KeyCode::Char('N'));
+    let previous = repeat(&mut view, 'N');
+    complete(&mut view, previous).unwrap();
     assert_eq!(view.hit.unwrap().byte, 5);
-    assert!(matches!(view.key(KeyCode::Char('N')), Action::Message(_)));
+    let wrap = repeat(&mut view, 'N');
+    assert!(complete(&mut view, wrap).unwrap().contains("wrapped"));
     assert_eq!(view.hit.unwrap().byte, 7);
-    assert!(view.search("hex:7").is_err());
-    assert!(view.search("hex: ").is_err());
-    assert!(view.search("hex:zz").is_err());
+    assert!(view.start_search("hex:7").is_err());
+    assert!(view.start_search("hex: ").is_err());
+    assert!(view.start_search("hex:zz").is_err());
 }
 
 #[test]
@@ -150,17 +174,162 @@ fn udp_preserves_datagrams_capture_order_and_exclusive_output() {
     ]);
     assert_eq!(view.data.missing[0], 3);
     assert_eq!(view.data.runs[4].label, 5);
-    assert!(view.search("BC").is_err());
-    assert_eq!(exported(&view), b"ABC\0AB");
+    assert!(!search(&mut view, "BC"));
+    assert_eq!(exported(&mut view), b"ABC\0AB");
     view.key(KeyCode::Char('1'));
-    assert!(view.search("BA").is_err());
-    assert_eq!(exported(&view), b"ABAB");
+    assert!(!search(&mut view, "BA"));
+    assert_eq!(exported(&mut view), b"ABAB");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raw");
     fs::write(&path, b"existing").unwrap();
-    assert_eq!(
-        view.save(&path).unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
+    let Err(error) = view.start_save(&path) else {
+        panic!("opened an existing destination");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(path).unwrap(), b"existing");
+}
+
+#[test]
+fn pure_acks_track_a_full_sequence_epoch_without_extending_the_tail() {
+    let mut view = follow(&[
+        tcp(1, 1, 0, b"A"),
+        tcp(2, 0x4000_0001, 16, b""),
+        tcp(3, 0x8000_0001, 16, b""),
+        tcp(4, 0xc000_0001, 16, b""),
+        tcp(5, 1, 0, b"B"),
+        tcp(6, 500, 16, b""),
+    ]);
+    assert_eq!(view.data.missing[0], u64::from(u32::MAX));
+    assert_eq!(exported(&mut view), b"AB");
+    assert!(!search(&mut view, "AB"));
+}
+
+#[test]
+fn reset_diagnostics_are_not_stream_data_or_missing_bytes() {
+    let mut view = follow(&[tcp(1, 10, 0, b"ok"), tcp(2, 12, 4 | 16, b"diagnostic")]);
+    assert_eq!(view.data.missing[0], 0);
+    assert_eq!(exported(&mut view), b"ok");
+    assert!(!search(&mut view, "diagnostic"));
+}
+
+#[test]
+fn unsequenced_packets_are_selectable_but_do_not_imply_continuity() {
+    let mut short = tcp(1, 0, 0, &[0; 12]);
+    short.parsed.tcp = None;
+    short.parsed.payload = 0..0;
+    let mut another = short.clone();
+    another.frame.id = 3;
+    let mut view = follow(&[short, tcp(2, 10, 0, b"ab"), another, tcp(4, 12, 0, b"cd")]);
+    assert_eq!(view.data.skipped, [2, 0]);
+    assert!(view.save_description().contains("skipped"));
+    assert_eq!(view.data.missing, [0, 0]); // no guessed gap size
+    assert_eq!(exported(&mut view), b"abcd");
+    assert!(search(&mut view, "cd"));
+    assert!(!search(&mut view, "bc"));
+}
+
+#[test]
+fn truncated_udp_header_does_not_create_an_empty_datagram() {
+    let mut short = udp(1, b"", 0);
+    short.frame.data = Arc::from(&short.frame.data[..6]);
+    short.parsed.payload = 0..0;
+    let mut view = follow(&[short, udp(2, b"", 0), reverse(udp(3, b"ok", 2))]);
+    assert_eq!(view.data.skipped, [1, 0]);
+    assert_eq!(view.data.runs[0].label, 2);
+    assert_eq!(exported(&mut view), b"ok");
+    view.key(KeyCode::Char('2'));
+    assert!(!view.save_description().contains("skipped"));
+}
+
+#[test]
+fn search_and_repeats_resume_mid_match_in_both_directions() {
+    let first = STEP_BYTES - 2;
+    let last = 2 * STEP_BYTES - 3;
+    let mut bytes = vec![b'.'; last + 4];
+    bytes[first..first + 4].copy_from_slice(b"abcd");
+    bytes[last..].copy_from_slice(b"abcd");
+    let mut view = follow(&[
+        tcp(1, 0, 0, &bytes[..STEP_BYTES]),
+        tcp(2, STEP_BYTES as u32, 0, &bytes[STEP_BYTES..]),
+    ]);
+    let mut job = view.start_search("abcd").unwrap();
+    assert!(job.step(&mut view).unwrap().is_none());
+    assert!(view.hit.is_none());
+    complete(&mut view, job).unwrap();
+    assert_eq!(view.hit.unwrap().byte, first);
+
+    let mut cancelled = view.start_search("not here").unwrap();
+    assert!(cancelled.step(&mut view).unwrap().is_none());
+    drop(cancelled);
+    assert_eq!(view.hit.unwrap().byte, first);
+    for (key, position) in [('n', last), ('N', first)] {
+        let mut job = repeat(&mut view, key);
+        assert!(job.step(&mut view).unwrap().is_none());
+        complete(&mut view, job).unwrap();
+        assert_eq!(view.hit.unwrap().byte, position);
+    }
+    let wrap = repeat(&mut view, 'N');
+    assert!(complete(&mut view, wrap).unwrap().contains("wrapped"));
+    assert_eq!(view.hit.unwrap().byte, last);
+}
+
+#[test]
+fn a_gap_exactly_on_a_step_boundary_resets_a_partial_match() {
+    let mut data = vec![b'.'; STEP_BYTES];
+    data[STEP_BYTES - 2..].copy_from_slice(b"ab");
+    let mut view = follow(&[
+        tcp(1, 0, 0, &data),
+        tcp(2, STEP_BYTES as u32 + 1, 0, b"cd.."),
+    ]);
+    assert!(!search(&mut view, "abcd"));
+}
+
+#[test]
+fn empty_datagrams_also_yield_between_steps() {
+    let mut empty = udp(1, b"", 0);
+    let mut builder = StreamBuilder::new(&empty).unwrap();
+    for id in 1..=STEP_RUNS as u64 {
+        empty.frame.id = id;
+        builder.push(&empty).unwrap();
+    }
+    builder
+        .push(&udp(STEP_RUNS as u64 + 1, b"found", 5))
+        .unwrap();
+    let mut view = builder.finish().unwrap();
+    let mut job = view.start_search("found").unwrap();
+    assert!(job.step(&mut view).unwrap().is_none());
+    complete(&mut view, job).unwrap();
+    assert_eq!(view.hit.unwrap().run, STEP_RUNS);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("payload");
+    let mut save = view.start_save(&path).unwrap();
+    assert!(save.step(&mut view).unwrap().is_none());
+    assert!(!path.exists());
+    complete(&mut view, save).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"found");
+}
+
+#[test]
+fn save_cancellation_and_destination_races_never_publish_partial_data() {
+    let mut bytes = vec![0xab; STEP_BYTES + 3];
+    bytes[STEP_BYTES..].copy_from_slice(b"end");
+    let mut view = follow(&[tcp(1, 0, 0, &bytes)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raw");
+
+    let mut cancelled = view.start_save(&path).unwrap();
+    assert!(cancelled.step(&mut view).unwrap().is_none());
+    assert!(!path.exists());
+    drop(cancelled);
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    let mut save = view.start_save(&path).unwrap();
+    assert!(save.step(&mut view).unwrap().is_none());
+    assert!(save.step(&mut view).unwrap().is_none()); // syncing, not published
+    assert!(!path.exists());
+    fs::write(&path, b"other writer").unwrap();
+    assert!(complete(&mut view, save).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"other writer");
+    assert_eq!(exported(&mut view), bytes);
 }

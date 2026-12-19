@@ -1,11 +1,14 @@
-use super::{Action, Position, StreamView};
+use super::{Action, Position, StreamJob, StreamView, STEP_BYTES, STEP_RUNS};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
-// KMP walks borrowed chunks in either direction without joining a run or
-// storing every hit. Only rebuild the prefix table when direction changes.
+// Repeats share the original query. Build each KMP table at most once,
+// without reversing or replacing the active query during a pending search.
 pub(super) struct Pattern {
     bytes: Vec<u8>,
-    prefix: Vec<usize>,
-    reverse: bool,
+    prefix: [OnceLock<Vec<usize>>; 2],
 }
 
 impl Pattern {
@@ -34,137 +37,191 @@ impl Pattern {
         if bytes.is_empty() {
             return Err("Enter text or a hex: query".into());
         }
-        let mut pattern = Self {
-            prefix: vec![0; bytes.len()],
+        Ok(Self {
             bytes,
-            reverse: false,
-        };
-        pattern.prepare();
-        Ok(pattern)
+            prefix: Default::default(),
+        })
     }
 
     pub(super) fn len(&self) -> usize {
         self.bytes.len()
     }
 
-    fn advance(&self, mut count: usize, b: u8) -> usize {
-        while count > 0 && self.bytes[count] != b {
-            count = self.prefix[count - 1];
-        }
-        count + usize::from(self.bytes[count] == b)
-    }
-
-    fn prepare(&mut self) {
-        for i in 1..self.len() {
-            self.prefix[i] = self.advance(self.prefix[i - 1], self.bytes[i]);
-        }
-    }
-
-    fn locate(&self, bytes: impl Iterator<Item = u8>) -> Option<usize> {
-        let mut count = 0;
-        for (i, b) in bytes.enumerate() {
-            count = self.advance(count, b);
-            if count == self.len() {
-                return Some(i + 1 - count);
+    // Return the index of the completing byte in this slice, not the
+    // starting byte: a prefix may already have matched in an earlier step.
+    fn locate(
+        &self,
+        mut bytes: impl Iterator<Item = u8>,
+        reverse: bool,
+        matched: &mut usize,
+    ) -> Option<usize> {
+        let at = |i: usize| self.bytes[if reverse { self.len() - 1 - i } else { i }];
+        let advance = |mut count: usize, b: u8, prefix: &[usize]| {
+            while count > 0 && at(count) != b {
+                count = prefix[count - 1];
             }
-        }
-        None
+            count + usize::from(at(count) == b)
+        };
+        let prefix = self.prefix[usize::from(reverse)].get_or_init(|| {
+            let mut table = vec![0; self.len()];
+            for i in 1..self.len() {
+                table[i] = advance(table[i - 1], at(i), &table);
+            }
+            table
+        });
+        bytes.position(|b| {
+            *matched = advance(*matched, b, prefix);
+            *matched == self.len()
+        })
     }
 }
 
 impl StreamView {
-    pub fn search(&mut self, query: &str) -> Result<(), String> {
-        let pattern = Pattern::parse(query)?;
-        let Some((position, _)) = self.find(&pattern, None) else {
-            self.search = None;
-            self.hit = None;
-            return Err("No match in the selected direction(s)".into());
-        };
-        self.search = Some(pattern);
-        self.highlight(position);
-        Ok(())
+    pub fn start_search(&mut self, text: &str) -> Result<StreamJob, String> {
+        let pattern = Arc::new(Pattern::parse(text)?);
+        Ok(StreamJob::search(Search::new(self, pattern, None, false)))
     }
 
-    pub(super) fn repeat(&mut self, reverse: bool) -> Action {
-        let Some(mut pattern) = self.search.take() else {
+    pub(super) fn repeat(&self, reverse: bool) -> Action {
+        let Some(pattern) = &self.search else {
             return Action::Find;
         };
-        if pattern.reverse != reverse {
-            pattern.reverse = reverse;
-            pattern.bytes.reverse();
-            pattern.prepare();
-        }
-        let found = self.find(&pattern, self.hit);
-        self.search = Some(pattern);
-        match found {
-            Some((position, wrapped)) => {
-                self.highlight(position);
-                if wrapped {
-                    Action::Message("Search wrapped".into())
-                } else {
-                    Action::None
-                }
-            }
-            None => Action::Message("No match in the selected direction(s)".into()),
+        let search = Search::new(self, Arc::clone(pattern), self.hit, reverse);
+        Action::Job(Box::new(StreamJob::search(search)))
+    }
+}
+
+pub(super) struct Search {
+    pattern: Arc<Pattern>,
+    origin: Option<Position>,
+    reverse: bool,
+    wrapped: bool,
+    run: usize,
+    left: usize,
+    consumed: usize,
+    matched: usize,
+    checked: u64,
+    total: u64,
+}
+
+impl Search {
+    fn new(
+        view: &StreamView,
+        pattern: Arc<Pattern>,
+        origin: Option<Position>,
+        reverse: bool,
+    ) -> Self {
+        let overlap = origin.map_or(0, |_| pattern.len() - 1);
+        Self {
+            pattern,
+            origin,
+            reverse,
+            wrapped: false,
+            run: origin.map_or(0, |p| p.run),
+            left: view.data.runs.len() + usize::from(origin.is_some()),
+            consumed: 0,
+            matched: 0,
+            checked: 0,
+            total: view.selected(view.data.captured) + overlap as u64,
         }
     }
 
-    fn find(&self, pattern: &Pattern, from: Option<Position>) -> Option<(Position, bool)> {
-        let count = self.data.runs.len();
-        if count == 0 {
-            return None;
+    pub(super) fn progress(&self) -> String {
+        let direction = if self.reverse { " backward" } else { "" };
+        format!(
+            "Searching{direction}: {}/{} B, {} ranges left",
+            self.checked, self.total, self.left
+        )
+    }
+
+    fn interval(&self, len: usize) -> Range<usize> {
+        // Move one byte past the previous match, so overlaps are searchable.
+        // The final interval on wrap includes the original match.
+        let Some(hit) = self.origin.filter(|p| p.run == self.run) else {
+            return 0..len;
+        };
+        match (self.reverse, self.wrapped) {
+            (false, false) => hit.byte + 1..len,
+            (true, false) => 0..hit.byte + self.pattern.len() - 1,
+            (false, true) => 0..hit.byte + self.pattern.len(),
+            (true, true) => hit.byte..len,
         }
-        let mut index = from.map_or(if pattern.reverse { count - 1 } else { 0 }, |p| p.run);
-        let mut wrapped = false;
-        for step in 0..count + usize::from(from.is_some()) {
-            let run = &self.data.runs[index];
-            if self.includes(run) && run.len >= pattern.len() {
-                let mut range = 0..run.len;
-                // Advance one byte, not one match, so overlaps are searchable.
-                // On wrap, the last interval includes the original hit.
-                if let Some(prev) = from {
-                    if step == 0 {
-                        if pattern.reverse {
-                            range.end = prev.byte + pattern.len() - 1;
-                        } else {
-                            range.start = prev.byte + 1;
-                        }
-                    } else if step == count {
-                        if pattern.reverse {
-                            range.start = prev.byte;
-                        } else {
-                            range.end = prev.byte + pattern.len();
-                        }
-                    }
-                }
-                if range.len() >= pattern.len() {
-                    let bytes = self.data.bytes(run, range.clone());
-                    let hit = if pattern.reverse {
-                        pattern
-                            .locate(bytes.rev())
-                            .map(|i| range.end - i - pattern.len())
+    }
+
+    pub(super) fn step(&mut self, view: &mut StreamView) -> Option<String> {
+        let mut budget = STEP_BYTES;
+        for _ in 0..self.left.min(STEP_RUNS) {
+            let run = &view.data.runs[self.run];
+            if view.includes(run) {
+                let range = self.interval(run.len);
+                if range.len() >= self.pattern.len() {
+                    let count = budget.min(range.len() - self.consumed);
+                    let hit = if self.reverse {
+                        let end = range.end - self.consumed;
+                        let bytes = view.data.bytes(run, end - count..end);
+                        self.pattern
+                            .locate(bytes.rev(), true, &mut self.matched)
+                            .map(|i| end - 1 - i)
                     } else {
-                        pattern.locate(bytes).map(|i| range.start + i)
+                        let start = range.start + self.consumed;
+                        let bytes = view.data.bytes(run, start..start + count);
+                        self.pattern
+                            .locate(bytes, false, &mut self.matched)
+                            .map(|i| start + i + 1 - self.pattern.len())
                     };
                     if let Some(byte) = hit {
-                        return Some((Position { run: index, byte }, wrapped));
+                        view.search = Some(Arc::clone(&self.pattern));
+                        view.highlight(Position {
+                            run: self.run,
+                            byte,
+                        });
+                        return Some(
+                            if self.wrapped {
+                                "Search wrapped"
+                            } else {
+                                "Match found"
+                            }
+                            .into(),
+                        );
                     }
+                    self.consumed += count;
+                    self.checked += count as u64;
+                    budget -= count;
+                    if self.consumed < range.len() {
+                        return None;
+                    }
+                } else {
+                    self.checked += range.len() as u64;
                 }
             }
-            if pattern.reverse {
-                if index == 0 {
-                    wrapped = true;
-                    index = count;
+
+            // Only a step boundary may carry a partial match. Never join
+            // directions, datagrams or bytes on opposite sides of a hole.
+            self.matched = 0;
+            self.consumed = 0;
+            self.left -= 1;
+            if self.reverse {
+                if self.run == 0 {
+                    self.wrapped = true;
+                    self.run = view.data.runs.len();
                 }
-                index -= 1;
+                self.run -= 1;
             } else {
-                index += 1;
-                if index == count {
-                    wrapped = true;
-                    index = 0;
+                self.run += 1;
+                if self.run == view.data.runs.len() {
+                    self.wrapped = true;
+                    self.run = 0;
                 }
+            }
+            if budget == 0 {
+                break;
             }
         }
-        None
+        if self.left != 0 {
+            return None;
+        }
+        view.search = None;
+        view.hit = None;
+        Some("No match in the selected direction(s)".into())
     }
 }

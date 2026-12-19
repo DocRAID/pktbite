@@ -1,5 +1,4 @@
 use super::{Action, Data, FlowKey, Position, Protocol, Run, StreamView};
-use crate::pcap_io::create_new;
 use crossterm::event::KeyCode;
 use ratatui::{
     layout::Rect,
@@ -7,11 +6,7 @@ use ratatui::{
     widgets::Clear,
     Frame,
 };
-use std::{
-    fmt::Write as _,
-    io::{self, BufWriter, Write},
-    path::Path,
-};
+use std::fmt::Write as _;
 
 const SIDES: [&str; 2] = ["A>B", "B>A"];
 const COLORS: [Color; 2] = [Color::LightCyan, Color::LightMagenta];
@@ -44,19 +39,6 @@ impl StreamView {
         view
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<u64> {
-        let mut out = BufWriter::new(create_new(path)?);
-        let mut written = 0;
-        for run in self.data.runs.iter().filter(|r| self.includes(r)) {
-            for chunk in &self.data.chunks[run.chunks.clone()] {
-                out.write_all(chunk.bytes())?;
-            }
-            written += run.len as u64;
-        }
-        out.flush()?;
-        Ok(written)
-    }
-
     pub fn save_description(&self) -> String {
         let udp = self.key.protocol == Protocol::Udp;
         let order = match self.side {
@@ -64,12 +46,18 @@ impl StreamView {
             None if udp => "capture order",
             None => "A>B then B>A",
         };
-        let missing = self.side.map_or_else(
-            || self.data.missing[0] + self.data.missing[1],
-            |side| self.data.missing[side],
-        );
+        let missing = self.selected(self.data.missing);
+        let skipped = self.selected(self.data.skipped);
         let suffix = if udp { "; no separators" } else { "" };
-        format!("Raw: {order}; skip {missing} missing B{suffix}")
+        let mut description = String::new();
+        if skipped > 0 {
+            let _ = write!(description, "{skipped} incomplete headers skipped; ");
+        }
+        let _ = write!(
+            description,
+            "Raw: {order}; skip {missing} missing B{suffix}"
+        );
+        description
     }
 
     // The index has one entry per contiguous range/datagram, not per line.
@@ -210,10 +198,13 @@ impl StreamView {
             } else {
                 ""
             };
+            let _ = write!(text, "{} ", SIDES[side]);
+            if self.data.skipped[side] > 0 {
+                let _ = write!(text, "{} skipped, ", self.data.skipped[side]);
+            }
             let _ = write!(
                 text,
-                "{} {} B, {} missing{partial} | {} {endpoint}",
-                SIDES[side],
+                "{} B, {} missing{partial} | {} {endpoint}",
                 self.data.captured[side],
                 self.data.missing[side],
                 if side == 0 { 'A' } else { 'B' }
