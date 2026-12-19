@@ -7,50 +7,69 @@ pub const LIVE_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
 
 /// The producer alone assigns dense IDs. Eviction never changes an ID, even on clear.
 /// Readers keep immutable packet references, so a frozen view needs no byte copies.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Window {
-    entries: VecDeque<Arc<Packet>>,
+    pages: VecDeque<Arc<Page>>,
+    len: usize,
 }
+
+// Only the front and back pages can be partial. Snapshots pin pages rather
+// than touching one reference counter per packet under the publication lock.
+type Page = VecDeque<Arc<Packet>>;
+const PAGE: usize = 128;
 
 impl Window {
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
     pub fn first_id(&self) -> Option<u64> {
-        self.entries.front().map(|p| p.frame.id)
+        self.pages.front()?.front().map(|p| p.frame.id)
     }
     pub fn last_id(&self) -> Option<u64> {
-        self.entries.back().map(|p| p.frame.id)
+        self.pages.back()?.back().map(|p| p.frame.id)
     }
 
     pub fn get(&self, id: u64) -> Option<&Arc<Packet>> {
         let pos = usize::try_from(id.checked_sub(self.first_id()?)?).ok()?;
-        self.entries.get(pos)
+        let first = self.pages.front()?;
+        if pos < first.len() {
+            return first.get(pos);
+        }
+        let pos = pos - first.len();
+        self.pages.get(1 + pos / PAGE)?.get(pos % PAGE)
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Arc<Packet>> {
-        self.entries.iter()
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Packet>> {
+        self.pages.iter().flat_map(|page| page.iter())
     }
 
-    /// Incrementally bring a reader up to date. Even after a long freeze the cost
-    /// is bounded by the retained windows, not the number of packets captured.
     pub fn sync_from(&mut self, current: &Self) -> bool {
         if self.last_id() == current.last_id() && self.first_id() == current.first_id() {
             return false;
         }
-        let Some(first) = current.first_id() else {
-            self.entries.clear();
-            return true;
-        };
-        let expired = first.saturating_sub(self.first_id().unwrap_or(first));
-        self.entries
-            .drain(..expired.min(self.len() as u64) as usize);
-        self.entries
-            .extend(current.entries.range(self.len()..).cloned());
+        self.clone_from(current);
         true
+    }
+
+    fn push(&mut self, packet: Arc<Packet>) {
+        if self.pages.back().is_none_or(|page| page.len() == PAGE) {
+            self.pages.push_back(Arc::new(Page::with_capacity(PAGE)));
+        }
+        Arc::make_mut(self.pages.back_mut().unwrap()).push_back(packet);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Arc<Packet> {
+        let page = Arc::make_mut(self.pages.front_mut().unwrap());
+        let packet = page.pop_front().unwrap();
+        if page.is_empty() {
+            self.pages.pop_front();
+        }
+        self.len -= 1;
+        packet
     }
 }
 
@@ -79,16 +98,16 @@ impl PacketBuffer {
             .last_id()
             .is_none_or(|id| packet.frame.id == id + 1));
         self.bytes += packet.frame.data.len();
-        self.window.entries.push_back(packet);
+        self.window.push(packet);
         while self.window.len() > self.capacity || self.bytes > self.byte_limit {
-            let old = self.window.entries.pop_front().expect("nonempty overflow");
+            let old = self.window.pop();
             self.bytes -= old.frame.data.len();
             evicted.push(old);
         }
     }
 
     pub fn clear(&mut self) {
-        self.window.entries.clear();
+        self.window = Window::default();
         self.bytes = 0;
     }
 }
@@ -138,6 +157,29 @@ mod tests {
         ring.push(packet(10), &mut old);
         screen.sync_from(&ring.window);
         assert_eq!(screen.get(10).unwrap().frame.id, 10);
+    }
+
+    #[test]
+    fn head_and_tail_mutation_never_changes_a_published_page() {
+        let mut ring = PacketBuffer::new(PAGE * 2 + 9);
+        let mut old = Vec::new();
+        for id in 1..=400 {
+            ring.push(packet(id), &mut old);
+        }
+        let saved = ring.window.clone();
+        for id in 401..=688 {
+            ring.push(packet(id), &mut old);
+        }
+        for (window, last) in [(&saved, 400), (&ring.window, 688)] {
+            let first = last - (PAGE * 2 + 8) as u64;
+            assert_eq!(window.first_id(), Some(first));
+            assert_eq!(window.last_id(), Some(last));
+            assert!(window.get(first - 1).is_none() && window.get(last + 1).is_none());
+            for (packet, id) in window.iter().zip(first..=last) {
+                assert_eq!(packet.frame.id, id);
+                assert!(Arc::ptr_eq(packet, window.get(id).unwrap()));
+            }
+        }
     }
 
     #[test]
