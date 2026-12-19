@@ -1,17 +1,64 @@
 use crate::{
     filter::DisplayFilter,
     model::{Packet, Protocol},
+    staged::StagedFile,
 };
 use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Write},
     path::Path,
     str::FromStr,
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeMode {
+    #[default]
+    Utc,
+    Epoch,
+    Relative,
+}
+
+impl TimeMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Utc => "UTC",
+            Self::Epoch => "Epoch",
+            Self::Relative => "Relative",
+        }
+    }
+
+    pub fn format(self, timestamp: Option<u64>, origin: Option<u64>) -> String {
+        let Some(ns) = timestamp else {
+            return "unavailable".into();
+        };
+        const SECOND: u64 = 1_000_000_000;
+        let seconds = ns / SECOND;
+        match self {
+            Self::Utc => format!(
+                "{:02}:{:02}:{:02}.{:06}",
+                seconds / 3600 % 24,
+                seconds / 60 % 60,
+                seconds % 60,
+                ns / 1000 % 1_000_000
+            ),
+            Self::Epoch => format!("{}.{:09}", seconds, ns % SECOND),
+            Self::Relative => {
+                let Some(base) = origin else {
+                    return "-".into();
+                };
+                let diff = ns.abs_diff(base);
+                let sign = if ns < base { "-" } else { "" };
+                format!("{sign}{}.{:09}", diff / SECOND, diff % SECOND)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum Column {
     No,
@@ -81,6 +128,8 @@ impl Column {
 #[serde(deny_unknown_fields, default)]
 struct Settings {
     columns: Vec<Column>,
+    widths: BTreeMap<Column, u16>,
+    time_mode: TimeMode,
     colors: Vec<String>,
     history: Vec<String>,
     preview: bool,
@@ -91,6 +140,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             columns: Column::DEFAULT.to_vec(),
+            widths: BTreeMap::new(),
+            time_mode: TimeMode::Utc,
             colors: Vec::new(),
             history: Vec::new(),
             preview: true,
@@ -135,6 +186,13 @@ impl Profile {
         }
         let mut settings: Settings = serde_json::from_str(&data).map_err(invalid)?;
         validate_columns(&settings.columns).map_err(invalid)?;
+        if settings
+            .widths
+            .iter()
+            .any(|(col, width)| !settings.columns.contains(col) || !(3..=256).contains(width))
+        {
+            return Err(invalid("invalid profile column width or unknown column"));
+        }
         DisplayFilter::parse(&settings.display_filter).map_err(invalid)?;
         if settings.history.len() > MAX_HISTORY {
             return Err(invalid("too many history entries"));
@@ -157,15 +215,12 @@ impl Profile {
         if contents.len() as u64 > MAX_PROFILE {
             return Err(invalid("profile exceeds 1 MiB"));
         }
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut output = tempfile::NamedTempFile::new_in(dir)?;
+        let staged = StagedFile::new(path)?;
+        let mut output = staged.create()?;
         output.write_all(&contents)?;
-        output.as_file().sync_all()?;
-        output.persist_noclobber(path).map_err(|e| e.error)?;
-        Ok(())
+        output.sync_all()?;
+        drop(output);
+        staged.publish()
     }
 
     pub fn initial_filter(&self) -> &str {
@@ -176,6 +231,32 @@ impl Profile {
     }
     pub fn columns(&self) -> &[Column] {
         &self.settings.columns
+    }
+    pub fn width(&self, col: Column) -> Option<u16> {
+        self.settings.widths.get(&col).copied()
+    }
+    pub fn column_spec(&self) -> String {
+        self.columns()
+            .iter()
+            .map(|&c| match self.width(c) {
+                Some(width) => format!("{}:{width}", c.name()),
+                None => c.name().to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    pub fn time_mode(&self) -> TimeMode {
+        self.settings.time_mode
+    }
+    pub fn set_time_mode(&mut self, mode: TimeMode) {
+        self.settings.time_mode = mode;
+    }
+    pub fn cycle_time(&mut self) {
+        self.settings.time_mode = match self.time_mode() {
+            TimeMode::Utc => TimeMode::Epoch,
+            TimeMode::Epoch => TimeMode::Relative,
+            TimeMode::Relative => TimeMode::Utc,
+        };
     }
     pub fn preview(&self) -> bool {
         self.settings.preview
@@ -199,16 +280,32 @@ impl Profile {
 
     pub fn set_columns(&mut self, input: &str) -> Result<(), String> {
         let mut columns = Vec::new();
+        let mut widths = BTreeMap::new();
         for word in input.split(',') {
-            let name = word.trim();
+            let (name, width) = match word.trim().split_once(':') {
+                Some((name, value)) => {
+                    let width = value
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| (3..=256).contains(n))
+                        .ok_or("Column widths must be between 3 and 256")?;
+                    (name.trim(), Some(width))
+                }
+                None => (word.trim(), None),
+            };
             let col = Column::deserialize(serde::de::value::StrDeserializer::<
                 serde::de::value::Error,
             >::new(name))
             .map_err(|_| format!("Unknown column: {name}"))?;
+            if let Some(width) = width {
+                widths.insert(col, width);
+            }
             columns.push(col);
         }
         validate_columns(&columns)?;
         self.settings.columns = columns;
+        self.settings.widths = widths;
         Ok(())
     }
 
@@ -250,6 +347,24 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn widths_and_capture_relative_time_survive_profiles_and_clock_reversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("time.json");
+        let mut profile = Profile::default();
+        profile.set_columns("time:21,src:48,dst:48,info").unwrap();
+        profile.set_time_mode(TimeMode::Relative);
+        for bad in ["time:1", "time:257", "time:x", "time:12,time"] {
+            assert!(profile.set_columns(bad).is_err());
+        }
+        profile.save(&path, &DisplayFilter::default()).unwrap();
+        let profile = Profile::load(&path).unwrap();
+        assert_eq!(profile.column_spec(), "time:21,src:48,dst:48,info");
+        assert_eq!(profile.time_mode().format(Some(0), Some(1)), "-0.000000001");
+        assert_eq!(TimeMode::Utc.format(Some(0), None), "00:00:00.000000");
+        assert_eq!(TimeMode::Epoch.format(None, Some(0)), "unavailable");
+    }
+
     #[test]
     fn saved_profile_retains_order_history_and_first_matching_rule() {
         let dir = tempfile::tempdir().unwrap();

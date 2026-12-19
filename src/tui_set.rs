@@ -83,6 +83,7 @@ pub struct App {
     frozen: bool,
     message: Option<(String, bool)>,
     scroll: usize,
+    first_column: usize,
     exit: bool,
 }
 
@@ -111,6 +112,7 @@ impl App {
             frozen: false,
             message: None,
             scroll: 0,
+            first_column: 0,
             exit: false,
         }
     }

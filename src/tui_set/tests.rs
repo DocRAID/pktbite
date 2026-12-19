@@ -120,6 +120,59 @@ fn invalid_filter_keeps_view_history_and_error_editor_then_marks_export_exact_id
 }
 
 #[test]
+fn horizontal_navigation_and_time_modes_do_not_change_the_selected_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 3);
+    idle(&mut app);
+    app.profile
+        .set_columns("no:10,time:21,src:48,dst:48,info")
+        .unwrap();
+    send(&mut app, Down);
+    send(&mut app, Char('T'));
+    assert!(text(&mut app, 94, 15).contains("0.000002000"));
+    send(&mut app, Char('T'));
+    assert!(text(&mut app, 94, 15).contains("0.000001000"));
+    send(&mut app, Right);
+    send(&mut app, Right);
+    send(&mut app, Right);
+    assert!(text(&mut app, 44, 15).contains("10.0.0.2:2050"));
+    assert_eq!(app.view.selected(), Some(2));
+}
+
+#[test]
+fn system_warning_never_masks_user_results_or_rejected_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 2);
+    idle(&mut app);
+    app.live_status = Some(Status {
+        warning: Some("spill disabled".into()),
+        ..Status::default()
+    });
+    app.error("Save failed");
+    let screen = text(&mut app, 100, 20);
+    assert!(screen.contains("Save failed") && screen.contains("spill disabled"));
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste("port 4\n43");
+    send(&mut app, Enter);
+    assert!(!app.editor.as_ref().unwrap().can_submit());
+    assert!(app.view.filter().is_empty());
+    assert!(text(&mut app, 100, 20).contains("spill disabled"));
+}
+
+#[test]
+fn opening_detail_anchors_selection_and_stops_tail_following() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 4);
+    idle(&mut app);
+    app.view.follow = true;
+    send(&mut app, Enter);
+    app.view.sync(&mut app.store, false).unwrap();
+    assert_eq!(app.current().unwrap().frame.id, 1);
+    send(&mut app, Char('n'));
+    assert_eq!(app.current().unwrap().frame.id, 2);
+}
+
+#[test]
 fn copy_uses_captured_bytes_and_never_includes_adjacent_field_data() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 2);

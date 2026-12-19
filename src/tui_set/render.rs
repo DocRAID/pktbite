@@ -34,6 +34,8 @@ const HELP: &[&str] = &[
     "c               Clear live window after confirmation, never the capture file",
     "e               Export displayed packets: .pcapng .pcap .csv .json",
     "C / R / P       Edit columns / add color rule / save new JSON profile",
+    "Left / Right    Scroll columns; C sets widths, e.g. no:10,time,src:48,info",
+    "T               Toggle UTC, epoch seconds and capture-relative time",
     "Esc             Cancel editing or a running operation / navigate back",
     "q / Ctrl+C      Quit from list / quit anywhere and drain capture",
 ];
@@ -50,12 +52,12 @@ impl App {
         }
         let lines = if area.height >= 12 { 3 } else { 1 };
         let own_hint = matches!(self.mode, Mode::Stream | Mode::Detail);
-        let notice = self.job.is_some()
-            || self.message.is_some()
-            || self
-                .live_status
-                .as_ref()
-                .is_some_and(|s| s.fatal.is_some() || s.warning.is_some());
+        let notice = self.job.is_some() || self.message.is_some();
+        let alert = self
+            .live_status
+            .as_ref()
+            .and_then(|s| s.fatal.as_deref().or(s.warning.as_deref()));
+        let alarm_lines = u16::from(alert.is_some());
         let footer = if self.editor.is_some() {
             2
         } else if own_hint {
@@ -70,9 +72,13 @@ impl App {
             area.x,
             area.y + lines,
             area.width,
-            area.height - lines - footer,
+            area.height - lines - footer - alarm_lines,
         );
-        let bottom = Rect::new(area.x, content.bottom(), area.width, footer);
+        if let Some(warning) = alert {
+            let alarm = Rect::new(area.x, content.bottom(), area.width, 1);
+            f.render_widget(Paragraph::new(warning).fg(Color::LightRed), alarm);
+        }
+        let bottom = Rect::new(area.x, content.bottom() + alarm_lines, area.width, footer);
         self.header(f, header);
         match self.mode {
             Mode::List => self.list(f, content)?,
@@ -152,7 +158,7 @@ impl App {
             ));
             if self.recording.is_some() {
                 spans.push(Span::styled(
-                    format!("REC {}  ", status.written),
+                    format!("REC {} flushed  ", status.written),
                     Style::default().fg(Color::Yellow),
                 ));
             }
@@ -238,10 +244,7 @@ impl App {
             Mode::Detail|Mode::Stream=>"",
         };
         let status = self.live_status.as_ref();
-        let alert = status.and_then(|s| s.fatal.as_deref().or(s.warning.as_deref()));
-        let (status, color): (Cow<'_, str>, Color) = if let Some(msg) = alert {
-            (Cow::Borrowed(msg), Color::LightRed)
-        } else if let Some(job) = &self.job {
+        let (status, color): (Cow<'_, str>, Color) = if let Some(job) = &self.job {
             let name = match job {
                 Job::Search(search) => format!(
                     "Searching {} / {}",
@@ -275,7 +278,7 @@ impl App {
             (Cow::Borrowed("m mark   M marked only   t conversations   v preview   C columns   R colors   P profile"),Color::Gray)
         };
         let mut lines = vec![];
-        if area.height > 1 || alert.is_some() || self.job.is_some() || self.message.is_some() {
+        if area.height > 1 || self.job.is_some() || self.message.is_some() {
             lines.push(Line::styled(
                 format!(" {status}"),
                 Style::default().fg(color),
@@ -329,14 +332,22 @@ impl App {
             f.render_widget(Paragraph::new(empty).fg(Color::Yellow), area);
             return Ok(());
         }
-        let layout = columns(self.profile.columns(), table_area.width);
-        let header = Row::new(
-            std::iter::once(Cell::from(" ")).chain(
-                layout
-                    .iter()
-                    .map(|(c, _)| Cell::from(c.name().to_ascii_uppercase())),
-            ),
-        )
+        let max_id = self.store.ids().end.saturating_sub(1);
+        let layout = columns(&self.profile, self.first_column, table_area.width, max_id);
+        let time_mode = self.profile.time_mode();
+        let origin = self.stats.first_timestamp;
+        let header = Row::new(std::iter::once(Cell::from(" ")).chain(layout.iter().map(
+            |(c, _)| {
+                Cell::from(
+                    if *c == Column::Time {
+                        time_mode.name()
+                    } else {
+                        c.name()
+                    }
+                    .to_ascii_uppercase(),
+                )
+            },
+        )))
         .style(Style::default().fg(Color::Black).bg(Color::Cyan).bold());
         let range = self
             .view
@@ -352,8 +363,11 @@ impl App {
                 (false, true) => " *",
                 _ => "  ",
             };
-            let cells = std::iter::once(Cell::from(mark))
-                .chain(layout.iter().map(|(c, _)| Cell::from(cell(*c, &p))));
+            let cells = std::iter::once(Cell::from(mark)).chain(
+                layout
+                    .iter()
+                    .map(|(c, _)| Cell::from(cell(*c, &p, time_mode, origin))),
+            );
             let color = self.profile.color(&p);
             let style = if selected {
                 Style::default()
@@ -393,15 +407,25 @@ impl App {
                 }
             ));
             lines.push(format!(
-                "Ingested {}    written {}    {} files    {} bytes",
-                s.received, s.written, s.files, s.bytes
+                "Ingested {}    recorder accepted {}    flushed {}    synced {}",
+                s.received, s.accepted, s.written, s.synced
             ));
             if let Some(recording) = &self.recording {
-                lines.push(format!("Recording: {}", recording.display()));
+                lines.push(format!(
+                    "Recording: {} ({} files, {} flushed bytes)",
+                    recording.display(),
+                    s.files,
+                    s.bytes
+                ));
+                lines.push(format!(
+                    "Awaiting flush: {}   awaiting sync: {}",
+                    s.accepted - s.written,
+                    s.written - s.synced
+                ));
             }
             lines.push(format!(
-                "Spill: {} packets, {} bytes retained; {} pruned",
-                s.spill.retained, s.spill.bytes, s.spill.pruned
+                "Spill: {} flushed, {} synced, {} pending; {} pruned",
+                s.spill.retained, s.spill.synced, s.spill.pending, s.spill.pruned
             ));
             lines.push(format!(
                 "Discarded {}    cleared {}",
@@ -454,7 +478,12 @@ impl App {
     }
 }
 
-fn cell(c: Column, p: &Packet) -> String {
+fn cell(
+    c: Column,
+    p: &Packet,
+    time_mode: pktbite::profile::TimeMode,
+    origin: Option<u64>,
+) -> String {
     use Column::*;
     let d = &p.parsed;
     let f = &p.frame;
@@ -463,13 +492,7 @@ fn cell(c: Column, p: &Packet) -> String {
     };
     match c {
         No => f.id.to_string(),
-        Time => format!(
-            "{:02}:{:02}:{:02}.{:06}",
-            f.ts_ns / 3_600_000_000_000 % 24,
-            f.ts_ns / 60_000_000_000 % 60,
-            f.ts_ns / 1_000_000_000 % 60,
-            f.ts_ns / 1000 % 1_000_000
-        ),
+        Time => time_mode.format(f.timestamp(), origin),
         Iface => f.iface.to_string(),
         Proto => d.label().to_string(),
         Len => f.original_len.to_string(),
@@ -501,9 +524,11 @@ fn cell(c: Column, p: &Packet) -> String {
     }
 }
 
-fn columns(requested: &[Column], width: u16) -> Vec<(Column, u16)> {
+fn columns(profile: &Profile, offset: usize, width: u16, max_id: u64) -> Vec<(Column, u16)> {
     use Column::*;
-    let defaults = requested == Column::DEFAULT;
+    let requested = &profile.columns()[offset..];
+    let defaults =
+        requested == Column::DEFAULT && requested.iter().all(|&c| profile.width(c).is_none());
     let mut available = width.saturating_sub(2);
     let mut columns = Vec::with_capacity(requested.len());
     for &col in requested {
@@ -515,14 +540,22 @@ fn columns(requested: &[Column], width: u16) -> Vec<(Column, u16)> {
         {
             continue;
         }
-        let target = match col {
-            No => 7,
-            Time => 15,
+        let target = profile.width(col).unwrap_or_else(|| match col {
+            No => (max_id.max(1).ilog10() as u16 + 1).max(7),
+            Time => {
+                if profile.time_mode() == pktbite::profile::TimeMode::Utc {
+                    15
+                } else {
+                    21
+                }
+            }
             Iface => 12,
             Proto => 8,
             Len | Caplen | Sport | Dport | Vlan | Flags => 6,
             Src | Dst => {
-                if width >= 118 {
+                if width >= 174 {
+                    47
+                } else if width >= 118 {
                     21
                 } else {
                     15
@@ -532,7 +565,7 @@ fn columns(requested: &[Column], width: u16) -> Vec<(Column, u16)> {
             Rtt | DnsTime => 12,
             Stream | Direction | Linktype => 9,
             Seq | Ack => 10,
-        };
+        });
         let keep = if defaults && col != Info { 9 } else { 0 };
         let n = available.saturating_sub(1 + keep).min(target);
         if n < 3 {
@@ -541,12 +574,11 @@ fn columns(requested: &[Column], width: u16) -> Vec<(Column, u16)> {
         available -= n + 1;
         columns.push((col, n));
     }
-    if !columns.is_empty() {
-        let ix = columns
-            .iter()
-            .position(|(c, _)| matches!(c, Info | Expert))
-            .unwrap_or(columns.len() - 1);
-        columns[ix].1 += available;
+    if let Some((_, n)) = columns
+        .iter_mut()
+        .find(|(c, _)| matches!(c, Info | Expert) && profile.width(*c).is_none())
+    {
+        *n += available;
     }
     columns
 }

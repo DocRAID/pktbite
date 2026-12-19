@@ -5,7 +5,7 @@ use pktbite::{
     filter::{DisplayFilter, CAPTURE_PRESETS},
     function::{CaptureConfig, Device},
     live::Options,
-    profile::Profile,
+    profile::{Profile, TimeMode},
 };
 use std::{io, net::IpAddr, path::PathBuf};
 
@@ -75,7 +75,10 @@ pub struct Cli {
     /// Load a saved JSON profile (filter, history, columns, preview and colors).
     #[arg(long, value_name = "FILE")]
     profile: Option<PathBuf>,
-    /// Override profile column order with a comma-separated list.
+    /// Display clock; relative uses the first timestamped frame in capture order.
+    #[arg(long, value_enum)]
+    time: Option<TimeMode>,
+    /// Override profile columns with names and optional widths: no:10,time,src:48,info.
     #[arg(long, value_name = "LIST")]
     columns: Option<String>,
     /// Append a packet color rule, e.g. red:tcp.analysis.retransmission. Repeatable.
@@ -96,6 +99,9 @@ impl Cli {
             Some(path) => Profile::load(path)?,
             None => Profile::default(),
         };
+        if let Some(mode) = self.time {
+            profile.set_time_mode(mode);
+        }
         if let Some(cols) = &self.columns {
             profile.set_columns(cols).map_err(io::Error::other)?;
         }

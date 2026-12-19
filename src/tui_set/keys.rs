@@ -182,6 +182,14 @@ impl App {
                 self.prompt(Input::Export);
             }
             Char('v') => self.profile.toggle_preview(),
+            Char('T') => {
+                self.profile.cycle_time();
+                self.note(format!("Time: {}", self.profile.time_mode().name()));
+            }
+            Left => self.first_column = self.first_column.saturating_sub(1),
+            Right => {
+                self.first_column = (self.first_column + 1).min(self.profile.columns().len() - 1)
+            }
             Char('C') => self.prompt(Input::Columns),
             Char('P') => self.prompt(Input::Profile),
             Char('R') => self.prompt(Input::Color),
@@ -208,13 +216,7 @@ impl App {
     fn prompt(&mut self, kind: Input) {
         let initial = match kind {
             Input::Filter => self.view.filter().raw().into(),
-            Input::Columns => self
-                .profile
-                .columns()
-                .iter()
-                .map(|c| c.name())
-                .collect::<Vec<_>>()
-                .join(","),
+            Input::Columns => self.profile.column_spec(),
             _ => String::new(),
         };
         let mut edit = Editor::new(kind, initial);
@@ -283,7 +285,10 @@ impl App {
                 }
                 self.job = Some(Job::Export(Box::new(Exporter::create(path)?)));
             }
-            Input::Columns => self.profile.set_columns(text).map_err(io::Error::other)?,
+            Input::Columns => {
+                self.profile.set_columns(text).map_err(io::Error::other)?;
+                self.first_column = 0;
+            }
             Input::Color => {
                 self.profile.add_rule(text).map_err(io::Error::other)?;
                 self.note(format!("{} custom color rules", self.profile.rule_count()));
