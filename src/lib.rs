@@ -13,6 +13,7 @@ pub mod parse;
 pub mod pcap_io;
 pub mod profile;
 pub mod spill;
+pub(crate) mod staged;
 pub mod stream;
 pub mod testall;
 pub mod view;

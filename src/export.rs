@@ -7,14 +7,15 @@ use crate::{
     live::MAX_FLOWS,
     model::Packet,
     parse,
-    pcap_io::{self, CaptureReader, Recording},
+    pcap_io::{CaptureReader, Recording},
+    staged::StagedFile,
 };
 use serde::Serialize;
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Write},
     net::IpAddr,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 fn direction<S: serde::Serializer>(
@@ -27,7 +28,7 @@ fn direction<S: serde::Serializer>(
 #[derive(Serialize)]
 struct Summary<'a> {
     number: u64,
-    timestamp_ns: u64,
+    timestamp_ns: Option<u64>,
     interface: &'a str,
     linktype: u32,
     #[serde(serialize_with = "direction")]
@@ -63,7 +64,7 @@ impl<'a> From<&'a Packet> for Summary<'a> {
         let a = p.analysis;
         Self {
             number: p.frame.id,
-            timestamp_ns: p.frame.ts_ns,
+            timestamp_ns: p.frame.timestamp(),
             interface: &p.frame.iface,
             linktype: p.frame.linktype,
             direction: p.frame.direction,
@@ -117,40 +118,23 @@ enum Output {
 
 pub struct Exporter {
     output: Output,
-    target: PathBuf,
-    staging: tempfile::TempDir,
+    staging: StagedFile,
     count: u64,
 }
 
 impl Exporter {
     pub fn create(path: &Path) -> io::Result<Self> {
-        if path.try_exists()? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} already exists", path.display()),
-            ));
-        }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let stage = tempfile::Builder::new()
-            .prefix(".pktbite-export-")
-            .tempdir_in(parent)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("choose an output filename"))?;
-        let file = stage.path().join(name);
+        let staging = StagedFile::new(path)?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
         let output = match ext.as_str() {
-            "pcap" | "pcapng" => Output::Capture(Recording::create(&file, &[], 0, 0)?),
-            "csv" => Output::Csv(csv::Writer::from_writer(pcap_io::create_new(&file)?)),
+            "pcap" | "pcapng" => Output::Capture(Recording::create(staging.path(), &[], 0, 0)?),
+            "csv" => Output::Csv(csv::Writer::from_writer(staging.create()?)),
             "json" => {
-                let mut out = BufWriter::new(pcap_io::create_new(&file)?);
+                let mut out = BufWriter::new(staging.create()?);
                 out.write_all(b"[")?;
                 Output::Json(out)
             }
@@ -163,8 +147,7 @@ impl Exporter {
         };
         Ok(Self {
             output,
-            target: path.into(),
-            staging: stage,
+            staging,
             count: 0,
         })
     }
@@ -201,10 +184,7 @@ impl Exporter {
                 w.get_ref().sync_all()?;
             }
         }
-        let staged = self.staging.path().join(self.target.file_name().unwrap());
-        tempfile::TempPath::try_from_path(staged)?
-            .persist_noclobber(&self.target)
-            .map_err(|e| e.error)?;
+        self.staging.publish()?;
         Ok(self.count)
     }
 }
@@ -266,6 +246,21 @@ mod tests {
         assert_eq!(row["rtt_ns"], "0");
         assert_eq!(row["src"], "2001:db8::1");
     }
+    #[test]
+    fn untimed_packet_is_not_epoch_zero_in_structured_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut packet = Packet::default();
+        let path = tmp.path().join("time.json");
+        let mut output = Exporter::create(&path).unwrap();
+        output.write(&packet).unwrap();
+        packet.frame.timestamp_missing = true;
+        output.write(&packet).unwrap();
+        output.finish().unwrap();
+        let values: serde_json::Value = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+        assert_eq!(values[0]["timestamp_ns"], 0);
+        assert!(values[1]["timestamp_ns"].is_null());
+    }
+
     #[test]
     fn partial_or_racing_export_never_clobbers_another_file() {
         let dir = tempfile::tempdir().unwrap();
