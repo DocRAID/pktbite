@@ -3,7 +3,8 @@
 use crate::{
     buffer::Window,
     model::Frame,
-    pcap_io::{create_new, CaptureReader, Recording},
+    pcap_io::{CaptureReader, Recording},
+    staged::StagedFile,
 };
 use std::{
     collections::VecDeque,
@@ -16,7 +17,10 @@ const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpillStats {
+    /// Complete packets reported by successful flushes (includes synced).
     pub retained: u64,
+    pub synced: u64,
+    pub pending: u64,
     pub pruned: u64,
     pub bytes: u64,
 }
@@ -62,6 +66,13 @@ impl SpillStore {
         if reserve > budget {
             return Err(io::Error::other("spill segment exceeds disk budget"));
         }
+        // Do not destroy the only available history when even removing every
+        // closed segment could not make room for this reservation.
+        if available.saturating_add(self.stats.bytes) < budget + reserve {
+            return Err(io::Error::other(
+                "insufficient space even after reclaiming all spill segments",
+            ));
+        }
         while self.stats.bytes + reserve > budget || available < budget + reserve {
             let Some(oldest) = self.segments.front() else {
                 return Err(io::Error::other(
@@ -71,6 +82,7 @@ impl SpillStore {
             fs::remove_file(&oldest.path)?;
             self.stats.bytes -= oldest.bytes;
             self.stats.retained -= oldest.count;
+            self.stats.synced -= oldest.count;
             self.stats.pruned += oldest.count;
             available = available.saturating_add(oldest.bytes);
             self.segments.pop_front();
@@ -78,11 +90,7 @@ impl SpillStore {
         Ok(())
     }
 
-    fn rotate(&mut self, reserve: u64) -> io::Result<()> {
-        self.finish_segment()?;
-        let total = fs2::total_space(&self.base)?;
-        let available = fs2::available_space(&self.base)?;
-        self.prune(reserve, total, available)?;
+    fn ensure_directory(&mut self) -> io::Result<&Path> {
         if self.directory.is_none() {
             let mut builder = tempfile::Builder::new();
             builder.prefix(".pktbite-spill-");
@@ -93,11 +101,16 @@ impl SpillStore {
             }
             self.directory = Some(builder.tempdir_in(&self.base)?.keep());
         }
-        let path = self
-            .directory
-            .as_ref()
-            .unwrap()
-            .join(format!("spill-{:06}.pcapng", self.next));
+        Ok(self.directory.as_deref().unwrap())
+    }
+
+    fn rotate(&mut self, reserve: u64) -> io::Result<()> {
+        self.finish_segment()?;
+        let total = fs2::total_space(&self.base)?;
+        let available = fs2::available_space(&self.base)?;
+        self.prune(reserve, total, available)?;
+        let name = format!("spill-{:06}.pcapng", self.next);
+        let path = self.ensure_directory()?.join(name);
         self.next += 1;
         let writer = Recording::create(&path, &[], 0, 0)?;
         self.stats.bytes += writer.bytes();
@@ -125,7 +138,7 @@ impl SpillStore {
         writer.write(frame)?;
         let segment = self.segments.back_mut().unwrap();
         self.stats.bytes += writer.bytes() - segment.bytes;
-        self.stats.retained += 1;
+        self.stats.pending += 1;
         segment.bytes = writer.bytes();
         segment.count += 1;
         Ok(())
@@ -134,15 +147,46 @@ impl SpillStore {
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(writer) = self.writer.as_mut() {
             writer.flush()?;
+            self.stats.retained += self.stats.pending;
+            self.stats.pending = 0;
         }
         Ok(())
     }
 
     pub fn finish_segment(&mut self) -> io::Result<()> {
         if let Some(mut writer) = self.writer.take() {
-            writer.finish()?;
+            let result = writer.finish();
+            let unconfirmed = writer.count() - writer.written();
+            self.stats.retained += self.stats.pending - unconfirmed;
+            self.stats.pending = unconfirmed;
+            self.stats.synced += writer.synced();
+            result?;
         }
         Ok(())
+    }
+
+    /// Recovery must not depend on opening, validating or even flushing older
+    /// segments. A damaged segment is a reason to offer this path, not skip it.
+    pub fn save_tail(path: &Path, tail: &Window) -> io::Result<u64> {
+        if tail.is_empty() {
+            return Err(io::Error::other("no live packets to save"));
+        }
+        let output = StagedFile::new(path)?;
+        let mut writer = Recording::create(output.path(), &[], 0, 0)?;
+        for packet in tail.iter() {
+            writer.write(&packet.frame)?;
+        }
+        writer.finish()?;
+        let count = writer.synced();
+        drop(writer);
+        output.publish()?;
+        Ok(count)
+    }
+
+    pub fn preserve_tail(&mut self, tail: &Window) -> io::Result<PathBuf> {
+        let path = self.ensure_directory()?.join("tail.pcapng");
+        Self::save_tail(&path, tail)?;
+        Ok(path)
     }
 
     /// Merge retained segments first, then the newest live window. Output is a
@@ -156,13 +200,15 @@ impl SpillStore {
         }
         #[cfg(not(unix))]
         fs::create_dir(target)?;
-        let mut merged = Recording::create(&target.join("merged.pcapng"), &[], 0, 0)?;
+        let output = StagedFile::new(&target.join("merged.pcapng"))?;
+        let mut merged = Recording::create(output.path(), &[], 0, 0)?;
         for segment in &self.segments {
-            let dest = target.join(segment.path.file_name().unwrap());
-            let mut copy = create_new(&dest)?;
+            let dest = StagedFile::new(&target.join(segment.path.file_name().unwrap()))?;
+            let mut copy = dest.create()?;
             io::copy(&mut File::open(&segment.path)?, &mut copy)?;
             copy.sync_all()?;
-            let mut reader = CaptureReader::new(BufReader::new(File::open(dest)?))?;
+            drop(copy);
+            let mut reader = CaptureReader::new(BufReader::new(File::open(dest.path())?))?;
             let before = merged.count();
             while let Some((frame, _)) = reader.next_frame()? {
                 merged.write(&frame)?;
@@ -173,12 +219,17 @@ impl SpillStore {
                     "spill segment count mismatch",
                 ));
             }
+            drop(reader);
+            dest.publish()?;
         }
         for packet in tail.iter() {
             merged.write(&packet.frame)?;
         }
         merged.finish()?;
-        Ok(merged.count())
+        let count = merged.synced();
+        drop(merged);
+        output.publish()?;
+        Ok(count)
     }
 
     pub fn delete(mut self) -> io::Result<()> {
@@ -246,6 +297,67 @@ mod tests {
             );
         }
         assert!(r.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn impossible_reclamation_keeps_files_and_broken_merge_allows_tail_rescue() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = SpillStore::new(temp.path().into());
+        store.push(&frame(1)).unwrap();
+        assert_eq!((store.stats().retained, store.stats().pending), (0, 1));
+        store.flush().unwrap();
+        assert_eq!((store.stats().retained, store.stats().synced), (1, 0));
+        store.finish_segment().unwrap();
+        assert!(store.prune(20, 1_000_000, 1).is_err());
+        assert_eq!((store.stats().synced, store.stats().pruned), (1, 0));
+        let path = store.segments[0].path.clone();
+        let mut ring = PacketBuffer::new(1);
+        ring.push(
+            Arc::new(Packet {
+                frame: frame(2),
+                ..Packet::default()
+            }),
+            &mut Vec::new(),
+        );
+        let dest = temp.path().join("incomplete");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(30)
+            .unwrap();
+        assert!(store.backup(&dest, &ring.window).is_err());
+        assert!(path.exists() && !dest.join("merged.pcapng").exists());
+        let recovered = store.preserve_tail(&ring.window).unwrap();
+        let mut reader = CaptureReader::new(File::open(recovered).unwrap()).unwrap();
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().0.data.as_ref(),
+            &[2; 4]
+        );
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn occupied_destination_does_not_consume_unspilled_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SpillStore::new(tmp.path().into());
+        let mut ring = PacketBuffer::new(1);
+        ring.push(
+            Arc::new(Packet {
+                frame: frame(9),
+                ..Packet::default()
+            }),
+            &mut Vec::new(),
+        );
+        assert!(store.backup(tmp.path(), &ring.window).is_err());
+        let dest = tmp.path().join("retry");
+        assert_eq!(store.backup(&dest, &ring.window).unwrap(), 1);
+        let mut reader =
+            CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().0.timestamp(),
+            Some(9 * 123)
+        );
     }
 
     #[test]

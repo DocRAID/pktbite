@@ -40,7 +40,9 @@ pub struct Options {
 pub struct Status {
     pub running: bool,
     pub received: u64,
+    pub accepted: u64,
     pub written: u64,
+    pub synced: u64,
     pub bytes: u64,
     pub files: u64,
     pub spill: SpillStats,
@@ -132,9 +134,12 @@ impl Ingest {
         }
     }
 
-    fn flush(&mut self) {
-        if let Some(w) = self.recorder.as_mut().filter(|_| !self.record_failed) {
-            if let Err(e) = w.flush() {
+    fn flush(&mut self, sync: bool) {
+        if let Some(w) = self.recorder.as_mut().filter(|w| {
+            !self.record_failed && w.count() > if sync { w.synced() } else { w.written() }
+        }) {
+            let result = if sync { w.checkpoint() } else { w.flush() };
+            if let Err(e) = result {
                 self.record_error(e);
             }
         }
@@ -157,9 +162,11 @@ impl Ingest {
         status.stats = snapshot;
         status.discarded = self.discarded;
         if let Some(w) = &self.recorder {
-            status.written = w.count();
+            status.accepted = w.count();
+            status.written = w.written();
+            status.synced = w.synced();
             status.files = w.files();
-            status.bytes = w.bytes();
+            status.bytes = w.written_bytes();
         }
         if let Some(s) = &self.spill {
             status.spill = s.stats();
@@ -176,7 +183,8 @@ impl Ingest {
 
     fn drain(&mut self, rx: Receiver<Frame>) {
         let mut last_flush = Instant::now();
-        let mut last_publish = Instant::now();
+        let mut last_sync = last_flush;
+        let mut last_publish = last_flush;
         loop {
             if self.shared.clear.swap(false, Ordering::AcqRel) {
                 self.clear();
@@ -189,15 +197,19 @@ impl Ingest {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             if last_flush.elapsed() >= Duration::from_secs(1) {
-                self.flush();
+                let sync = last_sync.elapsed() >= Duration::from_secs(5);
+                self.flush(sync);
                 last_flush = Instant::now();
+                if sync {
+                    last_sync = last_flush;
+                }
             }
             if last_publish.elapsed() >= PUBLISH_INTERVAL {
                 self.publish(true);
                 last_publish = Instant::now();
             }
         }
-        self.flush();
+        self.flush(true);
     }
 
     fn run(&mut self, inputs: Vec<OpenDevice>, queue_len: usize) {
@@ -408,6 +420,7 @@ impl Session {
                 owner.spill_error(err);
             }
         }
+        owner.publish(false);
         Ok(owner.spill.take())
     }
 }

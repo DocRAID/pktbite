@@ -78,9 +78,10 @@ fn run(cli: Cli) -> io::Result<()> {
     if let (Some(session), Store::Live(window)) = (&mut app.session, &mut app.store) {
         let spill = session.finish()?;
         let final_status = session.refresh(Some(window));
-        eprintln!("Received {} | recorded {} in {} file(s) | in memory {} | spilled {} | pruned {} | discarded {} | cleared {}",
-            final_status.received,final_status.written,final_status.files,window.len(),final_status.spill.retained,final_status.spill.pruned,
-            final_status.discarded,final_status.cleared);
+        eprintln!("Received {} | recorder accepted {} / flushed {} / synced {} in {} file(s) | in memory {} | spill flushed {} / synced {} / unconfirmed {} | pruned {} | discarded {} | cleared {}",
+            final_status.received, final_status.accepted, final_status.written, final_status.synced, final_status.files,
+            window.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
+            final_status.spill.pruned, final_status.discarded, final_status.cleared);
         for (name, stats) in session.kernel() {
             if stats.available {
                 eprintln!(
@@ -95,13 +96,16 @@ fn run(cli: Cli) -> io::Result<()> {
         if let Some(message) = final_status.warning {
             eprintln!("Warning: {message}");
         }
-        if let Some(store) = spill {
-            handle_spill(
-                store,
-                window,
-                result.is_ok() && final_status.fatal.is_none(),
-            )?;
+        if let Some(error) = &final_status.fatal {
+            eprintln!("Capture stopped: {error}");
         }
+        let unsaved = !window.is_empty() && final_status.synced < final_status.received;
+        handle_spill(
+            spill,
+            window,
+            unsaved,
+            result.is_ok() && io::stderr().is_terminal(),
+        )?;
         if let Some(error) = final_status.fatal {
             return Err(io::Error::other(error.to_string()));
         }
@@ -109,46 +113,167 @@ fn run(cli: Cli) -> io::Result<()> {
     result
 }
 
-fn handle_spill(mut store: SpillStore, tail: &Window, interactive: bool) -> io::Result<()> {
-    let Some(path) = store.directory() else {
-        return Ok(());
-    };
-    eprintln!(
-        "Overflow segments: {} (not the in-memory tail)",
-        path.display()
-    );
-    if !interactive || !io::stderr().is_terminal() {
+fn handle_spill(
+    store: Option<SpillStore>,
+    tail: &Window,
+    unsaved: bool,
+    interactive: bool,
+) -> io::Result<()> {
+    let auto_save = store.is_some();
+    let mut store = store.unwrap_or_else(|| SpillStore::new(std::env::temp_dir()));
+    if let Some(path) = store.directory() {
+        eprintln!("Overflow segments: {}", path.display());
+    } else if !unsaved {
         return Ok(());
     }
-    let choice = Select::new()
-        .with_prompt("Overflow data")
-        .items([
-            "Keep segments in place",
-            "Back up segments and live tail to a NEW directory",
-            "Delete overflow segments",
-        ])
-        .default(0)
-        .interact_opt()
-        .map_err(io::Error::other)?;
-    match choice {
-        Some(1) => {
-            let input = Input::<String>::new()
-                .with_prompt("New backup directory (blank to keep original)")
-                .allow_empty(true)
-                .interact_text()
-                .map_err(io::Error::other)?;
-            if input.trim().is_empty() {
-                return Ok(());
-            }
-            let target = PathBuf::from(input.trim());
-            let count = store.backup(&target, tail)?;
-            eprintln!(
-                "Saved {count} packets to {}",
-                target.join("merged.pcapng").display()
-            );
-            store.delete()
+    if unsaved {
+        eprintln!(
+            "{} packets in the live window; recording of this window is not confirmed.",
+            tail.len()
+        );
+    }
+    if interactive {
+        match choose_recovery(&mut store, tail, auto_save, unsaved) {
+            Ok(true) => return store.delete(),
+            Ok(false) => return Ok(()),
+            Err(err) => eprintln!("Recovery prompt unavailable: {err}"),
         }
-        Some(2) => store.delete(),
-        _ => Ok(()),
+    }
+    if unsaved {
+        if !auto_save {
+            return Err(io::Error::other("live tail not saved: --no-spill forbids automatic recovery and interactive output is unavailable"));
+        }
+        let path = store.preserve_tail(tail)?;
+        eprintln!("Recovered live tail: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Only a successful full backup or explicit deletion authorizes removing
+/// retained segments. A failed merge never consumes the window or store.
+fn choose_recovery(
+    store: &mut SpillStore,
+    tail: &Window,
+    auto_save: bool,
+    unsaved: bool,
+) -> io::Result<bool> {
+    loop {
+        let mut choices = vec!["Back up all retained packets to a NEW directory"];
+        if !tail.is_empty() {
+            choices.push("Save only live window to a NEW .pcapng file; keep segments");
+        }
+        if auto_save && unsaved {
+            choices.insert(0, "Save live window beside retained segments");
+        }
+        let keep = choices.len();
+        choices.push(if unsaved {
+            "Discard live window; keep existing segments"
+        } else {
+            "Keep segments in place"
+        });
+        if store.directory().is_some() {
+            choices.push(if unsaved {
+                "Discard live window and DELETE overflow segments"
+            } else {
+                "Delete overflow segments"
+            });
+        }
+        let choice = Select::new()
+            .with_prompt("Capture recovery")
+            .items(&choices)
+            .default(if unsaved { 0 } else { keep })
+            .interact()
+            .map_err(io::Error::other)?;
+        if choice >= keep {
+            return Ok(choice != keep);
+        }
+        if auto_save && unsaved && choice == 0 {
+            match store.preserve_tail(tail) {
+                Ok(path) => {
+                    eprintln!("Saved live window: {}", path.display());
+                    return Ok(false);
+                }
+                Err(err) => {
+                    eprintln!("Cannot save live window: {err}; choose a different location")
+                }
+            }
+            continue;
+        }
+        let full = choice == usize::from(auto_save && unsaved);
+        let input = Input::<String>::new()
+            .with_prompt(if full {
+                "New backup directory (blank to go back)"
+            } else {
+                "New .pcapng file (blank to go back)"
+            })
+            .allow_empty(true)
+            .interact_text()
+            .map_err(io::Error::other)?;
+        if input.trim().is_empty() {
+            continue;
+        }
+        let target = PathBuf::from(input.trim());
+        let result = if full {
+            store.backup(&target, tail)
+        } else if target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pcapng"))
+        {
+            SpillStore::save_tail(&target, tail)
+        } else {
+            eprintln!("Choose a .pcapng filename");
+            continue;
+        };
+        match result {
+            Ok(count) => {
+                let path = if full { target.join("merged.pcapng") } else { target };
+                eprintln!("Saved {count} packets to {}", path.display());
+                return Ok(full);
+            }
+            Err(err) => eprintln!("Save failed: {err}. Original packets retained; retry or save the live window separately."),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pktbite::{
+        buffer::PacketBuffer,
+        model::{Frame, Packet},
+        pcap_io::CaptureReader,
+    };
+    use std::{fs, sync::Arc};
+
+    #[test]
+    fn terminal_loss_recovers_only_unsynced_tail_and_respects_no_spill() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut ring = PacketBuffer::new(1);
+        ring.push(
+            Arc::new(Packet {
+                frame: Frame {
+                    id: 1,
+                    original_len: 1,
+                    data: Arc::from([42]),
+                    ..Frame::default()
+                },
+                ..Packet::default()
+            }),
+            &mut vec![],
+        );
+        let store = || Some(SpillStore::new(parent.path().into()));
+        handle_spill(store(), &ring.window, false, false).unwrap();
+        assert!(handle_spill(None, &ring.window, true, false).is_err());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+        handle_spill(store(), &ring.window, true, false).unwrap();
+        let dir = fs::read_dir(parent.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let file = fs::File::open(dir.join("tail.pcapng")).unwrap();
+        let mut input = CaptureReader::new(file).unwrap();
+        assert_eq!(input.next_frame().unwrap().unwrap().0.data.as_ref(), &[42]);
     }
 }
