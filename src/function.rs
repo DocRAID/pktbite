@@ -1,9 +1,12 @@
 //! Only this module owns libpcap handles. All devices and filters are opened
 //! synchronously, before creating any output or starting the recording thread.
-use crate::model::{Direction, Frame, Packet};
+use crate::{
+    live::FrameSender,
+    model::{Direction, Frame, Packet},
+};
 use std::io;
 use std::net::IpAddr;
-use std::sync::{atomic::AtomicBool, mpsc::SyncSender, Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -59,8 +62,7 @@ impl KernelStats {
     }
 }
 
-type Pump =
-    Box<dyn FnOnce(&AtomicBool, SyncSender<Frame>, &Mutex<KernelStats>) -> io::Result<()> + Send>;
+type Pump = Box<dyn FnOnce(&AtomicBool, FrameSender, &Mutex<KernelStats>) -> io::Result<()> + Send>;
 
 pub struct OpenDevice {
     pub iface: Arc<str>,
@@ -71,18 +73,38 @@ pub struct OpenDevice {
 /// Preserve explicit pcapng metadata; use Linux cooked headers or known local
 /// addresses otherwise. Never guess RX/TX from the first packet of a connection.
 pub fn infer_direction(packet: &mut Packet, local: &[IpAddr]) {
-    if packet.frame.direction != Direction::Unknown {
-        return;
+    if packet.frame.direction == Direction::Unknown {
+        set_direction(
+            &mut packet.frame,
+            local,
+            packet.parsed.src,
+            packet.parsed.dst,
+        );
     }
-    let frame = &packet.frame;
+}
+
+/// A recorder needs only link direction or the network endpoints, not
+/// transport dissection, application parsing or connection state.
+pub(crate) fn annotate_record(frame: &mut Frame, local: &[IpAddr]) {
+    if frame.direction == Direction::Unknown {
+        let (src, dst) = if local.is_empty() {
+            (None, None)
+        } else {
+            crate::parse::endpoints(frame)
+        };
+        set_direction(frame, local, src, dst);
+    }
+}
+
+fn set_direction(frame: &mut Frame, local: &[IpAddr], src: Option<IpAddr>, dst: Option<IpAddr>) {
     let cooked = match frame.linktype {
         113 if frame.data.len() >= 16 => Some(u16::from_be_bytes([frame.data[0], frame.data[1]])),
         276 if frame.data.len() >= 20 => Some(u16::from(frame.data[10])),
         _ => None,
     };
-    let src = packet.parsed.src.is_some_and(|ip| local.contains(&ip));
-    let dst = packet.parsed.dst.is_some_and(|ip| local.contains(&ip));
-    packet.frame.direction = match (src, dst, cooked) {
+    let src = src.is_some_and(|ip| local.contains(&ip));
+    let dst = dst.is_some_and(|ip| local.contains(&ip));
+    frame.direction = match (src, dst, cooked) {
         (true, true, _) => Direction::Local,
         (_, _, Some(4)) => Direction::Outbound,
         (_, _, Some(0..=2)) => Direction::Inbound,
@@ -188,6 +210,8 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
                         }
                     }
                 };
+                let mut batch = Vec::with_capacity(64);
+                let mut bytes = 0;
                 let result = loop {
                     if stop.load(Ordering::Acquire) {
                         break Ok(());
@@ -200,7 +224,10 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
                         Ok(pkt) => {
                             let ts = pkt.header.ts;
                             #[allow(clippy::unnecessary_cast)]
-                            let ts_ns = timestamp(ts.tv_sec as i64, ts.tv_usec as i64)?;
+                            let ts_ns = match timestamp(ts.tv_sec as i64, ts.tv_usec as i64) {
+                                Ok(ts) => ts,
+                                Err(err) => break Err(err),
+                            };
                             let frame = Frame {
                                 id: 0,
                                 ts_ns,
@@ -211,19 +238,27 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
                                 data: Arc::from(pkt.data),
                                 direction: Direction::Unknown,
                             };
-                            // The ingest owner drains until all senders close, including
-                            // during shutdown. Backpressure is never tied to UI latency.
-                            if tx.send(frame).is_err() {
-                                break Ok(());
+                            bytes += frame.data.len();
+                            batch.push(frame);
+                            if batch.len() >= 64 || bytes >= 256 * 1024 {
+                                tx.forward(&mut batch)?;
+                                bytes = 0;
                             }
                         }
                         Err(pcap::Error::TimeoutExpired) => {
+                            if !batch.is_empty() {
+                                tx.forward(&mut batch)?;
+                                bytes = 0;
+                            }
                             std::thread::sleep(Duration::from_millis(3))
                         }
                         Err(e) => break Err(io::Error::other(e)),
                     }
                 };
                 sample(&mut handle);
+                if !batch.is_empty() {
+                    tx.forward(&mut batch)?;
+                }
                 result
             });
             Ok(OpenDevice {

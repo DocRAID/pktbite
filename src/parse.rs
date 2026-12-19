@@ -25,6 +25,17 @@ mod network;
 mod tests;
 mod transport;
 
+pub(crate) fn endpoints(frame: &Frame) -> (Option<IpAddr>, Option<IpAddr>) {
+    let mut parser = Parser::<false> {
+        data: &frame.data,
+        p: Parsed::default(),
+        layers: Vec::new(),
+        addresses_only: true,
+    };
+    parser.link(frame.linktype);
+    (parser.p.src, parser.p.dst)
+}
+
 pub fn decode(frame: Frame) -> Packet {
     let parsed = Parser::<false>::walk(&frame).p;
     Packet {
@@ -42,6 +53,7 @@ struct Parser<'a, const DETAIL: bool> {
     data: &'a [u8],
     p: Parsed,
     layers: Vec<Layer>,
+    addresses_only: bool,
 }
 
 impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
@@ -50,6 +62,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             data: &f.data,
             p: Parsed::default(),
             layers: Vec::new(),
+            addresses_only: false,
         };
         let len = s.data.len();
         if DETAIL {
@@ -300,6 +313,9 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             } else {
                 self.field(net, j..k, Octets(&b[j..k]));
             }
+        }
+        if self.addresses_only {
+            return;
         }
         self.p.info = match (op, self.p.src, self.p.dst) {
             (1, Some(src), Some(dst)) => format!("Who has {dst}? Tell {src}"),

@@ -40,6 +40,9 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         self.p.src = Some(ip4(b, 12));
         self.p.dst = Some(ip4(b, 16));
+        if self.addresses_only {
+            return;
+        }
         let total = usize::from(u16be(b, 2));
         if total < size {
             self.bad("IPv4 length smaller than header", 2..4);
@@ -124,6 +127,9 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         self.p.src = Some(ip6(b, 8));
         self.p.dst = Some(ip6(b, 24));
+        if self.addresses_only {
+            return;
+        }
         let off = start + 40;
         let mut declared = usize::from(u16be(b, 4));
         if declared == 0 && b[6] == 0 {

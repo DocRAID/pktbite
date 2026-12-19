@@ -65,6 +65,12 @@ fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
     let mut screen = Window::default();
     let status = session.refresh(Some(&mut screen));
     assert!(!status.running && status.fatal.is_none());
+    assert_eq!((status.analyzed, status.synced), (127, 127));
+    assert_eq!(
+        (status.capture_queue.bytes, status.analysis_queue.bytes),
+        (0, 0)
+    );
+    assert!(status.capture_queue.high_water > 0 && status.analysis_queue.high_water > 0);
     assert_eq!(
         (status.received, status.written, status.discarded),
         (127, 127, 124)
@@ -81,6 +87,23 @@ fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
         assert_eq!(frame.data.as_ref(), &i.to_be_bytes());
     }
     assert!(r.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn capture_without_recording_skips_second_queue_and_drains_every_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path().join("unused"));
+    opts.path = None;
+    let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 513)]).unwrap();
+    session.finish().unwrap();
+    let mut screen = Window::default();
+    let status = session.refresh(Some(&mut screen));
+    assert_eq!(status.analysis_queue.high_water, 0);
+    assert_eq!(status.received, 513);
+    assert_eq!(status.stats.total.packets, 513);
+    assert_eq!(status.discarded, 510);
+    assert_eq!(screen.first_id(), Some(511));
+    assert_eq!(screen.last_id(), Some(513));
 }
 
 #[test]

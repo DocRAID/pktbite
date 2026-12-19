@@ -1,5 +1,7 @@
-//! A single ingest owner orders, records and analyzes frames. Capture workers
-//! own libpcap; the terminal only borrows short-lived immutable snapshots.
+//! Capture pumps → optional ordered recorder → analysis → published pages.
+//! Only closed, drained queues end normal shutdown, not the stop request.
+mod queue;
+mod recorder;
 use crate::{
     buffer::{PacketBuffer, Window},
     flow::{Analyzer, Snapshot},
@@ -9,13 +11,13 @@ use crate::{
     pcap_io::Recording,
     spill::{SpillStats, SpillStore},
 };
+pub use queue::{FrameSender, Pressure};
 use std::{
     io,
     net::IpAddr,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -40,6 +42,9 @@ pub struct Options {
 pub struct Status {
     pub running: bool,
     pub received: u64,
+    pub analyzed: u64,
+    pub capture_queue: Pressure,
+    pub analysis_queue: Pressure,
     pub accepted: u64,
     pub written: u64,
     pub synced: u64,
@@ -62,6 +67,7 @@ struct Shared {
     published: Mutex<Publication>,
     stop: AtomicBool,
     clear: AtomicBool,
+    dashboard: AtomicBool,
     kernel: Vec<(String, Mutex<KernelStats>)>,
 }
 
@@ -76,7 +82,6 @@ impl Shared {
 struct Ingest {
     sequence: u64,
     recorder: Option<Recording>,
-    record_failed: bool,
     spill: Option<SpillStore>,
     spill_failed: bool,
     discarded: u64,
@@ -87,37 +92,39 @@ struct Ingest {
 }
 
 impl Ingest {
-    fn record_error(&mut self, err: io::Error) {
-        self.record_failed = true;
-        self.shared.fail(format!(
-            "recording failed; capture may be incomplete: {err}"
-        ));
-    }
-
     fn spill_error(&mut self, err: io::Error) {
         self.spill_failed = true;
         let mut p = self.shared.published.lock().expect("capture publication");
         p.status.warning = Some(format!("spill stopped; check retained files: {err}").into());
     }
 
-    fn accept(&mut self, mut frame: Frame) {
-        self.sequence += 1;
-        frame.id = self.sequence;
-        let mut packet = parse::decode(frame);
-        function::infer_direction(&mut packet, &self.local);
-        if !self.record_failed {
-            if let Some(w) = &mut self.recorder {
-                if let Err(e) = w.write(&packet.frame) {
-                    self.record_error(e);
-                }
-            }
+    fn accept(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        packets: &mut Vec<Arc<Packet>>,
+        pressure: Pressure,
+        recording: bool,
+    ) {
+        for mut frame in frames.drain(..) {
+            self.sequence += 1;
+            frame.id = self.sequence;
+            let mut packet = parse::decode(frame);
+            function::infer_direction(&mut packet, &self.local);
+            self.analyzer.observe(&mut packet);
+            packets.push(Arc::new(packet));
         }
-        self.analyzer.observe(&mut packet);
-        let packet = Arc::new(packet);
         {
             let mut p = self.shared.published.lock().expect("capture publication");
-            p.ring.push(packet, &mut self.evicted);
-            p.status.received = self.sequence;
+            for packet in packets.drain(..) {
+                p.ring.push(packet, &mut self.evicted);
+            }
+            p.status.analyzed = self.sequence;
+            if recording {
+                p.status.analysis_queue = pressure;
+            } else {
+                p.status.received = self.sequence;
+                p.status.capture_queue = pressure;
+            }
         }
         for old in self.evicted.drain(..) {
             if let Some(s) = self.spill.as_mut().filter(|_| !self.spill_failed) {
@@ -134,15 +141,7 @@ impl Ingest {
         }
     }
 
-    fn flush(&mut self, sync: bool) {
-        if let Some(w) = self.recorder.as_mut().filter(|w| {
-            !self.record_failed && w.count() > if sync { w.synced() } else { w.written() }
-        }) {
-            let result = if sync { w.checkpoint() } else { w.flush() };
-            if let Err(e) = result {
-                self.record_error(e);
-            }
-        }
+    fn flush(&mut self) {
         if let Some(s) = self.spill.as_mut().filter(|_| !self.spill_failed) {
             if let Err(e) = s.flush() {
                 self.spill_error(e);
@@ -155,22 +154,21 @@ impl Ingest {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let snapshot = Arc::new(self.analyzer.snapshot(now, TOP_ROWS));
+        let full = !running || self.shared.dashboard.load(Ordering::Relaxed);
+        let snapshot = Arc::new(self.analyzer.snapshot(now, if full { TOP_ROWS } else { 0 }));
         let mut p = self.shared.published.lock().expect("capture publication");
         let status = &mut p.status;
         status.running = running;
-        status.stats = snapshot;
+        let previous = std::mem::replace(&mut status.stats, snapshot);
         status.discarded = self.discarded;
         if let Some(w) = &self.recorder {
-            status.accepted = w.count();
-            status.written = w.written();
-            status.synced = w.synced();
-            status.files = w.files();
-            status.bytes = w.written_bytes();
+            recorder::counters(status, w);
         }
         if let Some(s) = &self.spill {
             status.spill = s.stats();
         }
+        drop(p);
+        drop(previous);
     }
 
     fn clear(&mut self) {
@@ -181,38 +179,34 @@ impl Ingest {
         p.status.stats = Arc::new(Snapshot::default());
     }
 
-    fn drain(&mut self, rx: Receiver<Frame>) {
+    fn drain(&mut self, rx: queue::Receiver, recording: bool) {
+        let mut frames = Vec::with_capacity(queue::BATCH);
+        let mut packets = Vec::with_capacity(queue::BATCH);
         let mut last_flush = Instant::now();
-        let mut last_sync = last_flush;
         let mut last_publish = last_flush;
-        loop {
+        let mut dashboard = false;
+        while let Some(pressure) = rx.receive(&mut frames) {
             if self.shared.clear.swap(false, Ordering::AcqRel) {
                 self.clear();
             }
-            // Do not break on the stop flag. Only disconnection proves that no
-            // worker can still be sending its final packet to this bounded queue.
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(frame) => self.accept(frame),
-                Err(RecvTimeoutError::Timeout) => (),
-                Err(RecvTimeoutError::Disconnected) => break,
+            if !frames.is_empty() {
+                self.accept(&mut frames, &mut packets, pressure, recording);
             }
             if last_flush.elapsed() >= Duration::from_secs(1) {
-                let sync = last_sync.elapsed() >= Duration::from_secs(5);
-                self.flush(sync);
+                self.flush();
                 last_flush = Instant::now();
-                if sync {
-                    last_sync = last_flush;
-                }
             }
-            if last_publish.elapsed() >= PUBLISH_INTERVAL {
+            let interested = self.shared.dashboard.load(Ordering::Relaxed);
+            if (interested && !dashboard) || last_publish.elapsed() >= PUBLISH_INTERVAL {
                 self.publish(true);
                 last_publish = Instant::now();
             }
+            dashboard = interested;
         }
-        self.flush(true);
+        self.flush();
     }
 
-    fn run(&mut self, inputs: Vec<OpenDevice>, queue_len: usize) {
+    fn run(&mut self, inputs: Vec<OpenDevice>) {
         struct StopOnDrop<'a>(&'a AtomicBool);
         impl Drop for StopOnDrop<'_> {
             fn drop(&mut self) {
@@ -220,9 +214,29 @@ impl Ingest {
             }
         }
         let shared = Arc::clone(&self.shared);
+        let mut recorder = self.recorder.take();
         thread::scope(|scope| {
             let _guard = StopOnDrop(&shared.stop);
-            let (tx, rx) = mpsc::sync_channel(queue_len);
+            let (tx, rx) = queue::channel(queue::BUDGET);
+            let recording = recorder.is_some();
+            let rx = if let Some(writer) = recorder.as_mut() {
+                let (output, analysis) = queue::channel(queue::BUDGET);
+                let state = &shared;
+                let local = self.local.clone();
+                let sequence = self.sequence;
+                let result = thread::Builder::new()
+                    .name("pktbite-record".into())
+                    .spawn_scoped(scope, move || {
+                        recorder::run(state, writer, rx, output, &local, sequence)
+                    });
+                if let Err(e) = result {
+                    shared.fail(format!("start recording worker: {e}"));
+                    return;
+                }
+                analysis
+            } else {
+                rx
+            };
             for (index, input) in inputs.into_iter().enumerate() {
                 let output = tx.clone();
                 let state = &shared;
@@ -241,8 +255,9 @@ impl Ingest {
                 }
             }
             drop(tx);
-            self.drain(rx);
+            self.drain(rx, recording);
         });
+        self.recorder = recorder;
         self.publish(false);
     }
 }
@@ -280,6 +295,7 @@ impl Session {
             }),
             stop: AtomicBool::new(false),
             clear: AtomicBool::new(false),
+            dashboard: AtomicBool::new(false),
             kernel: links
                 .iter()
                 .map(|(name, _)| (name.to_string(), Mutex::new(KernelStats::default())))
@@ -294,7 +310,6 @@ impl Session {
         let idle = Some(Box::new(Ingest {
             sequence: 0,
             recorder,
-            record_failed: false,
             spill: options.spill_dir.clone().map(SpillStore::new),
             spill_failed: false,
             discarded: 0,
@@ -315,8 +330,6 @@ impl Session {
     }
 
     fn launch(&mut self, inputs: Vec<OpenDevice>) -> io::Result<()> {
-        let capacity =
-            ((64 * 1024 * 1024) / self.options.capture.snaplen.max(1) as usize).clamp(1, 4096);
         let mut ingest = self
             .idle
             .take()
@@ -326,7 +339,7 @@ impl Session {
         let result = thread::Builder::new()
             .name("pktbite-ingest".into())
             .spawn(move || {
-                ingest.run(inputs, capacity);
+                ingest.run(inputs);
                 ingest
             });
         match result {
@@ -342,12 +355,22 @@ impl Session {
         }
     }
 
+    pub fn dashboard(&self, visible: bool) {
+        self.shared.dashboard.store(visible, Ordering::Relaxed);
+    }
+
     pub fn refresh(&self, window: Option<&mut Window>) -> Status {
         let p = self.shared.published.lock().expect("capture publication");
+        let status = p.status.clone();
         if let Some(window) = window {
-            window.sync_from(&p.ring.window);
+            let current = &p.ring.window;
+            if window.last_id() != current.last_id() || window.first_id() != current.first_id() {
+                let next = current.clone();
+                drop(p);
+                *window = next;
+            }
         }
-        p.status.clone()
+        status
     }
 
     pub fn kernel(&self) -> Vec<(String, KernelStats)> {
@@ -412,7 +435,9 @@ impl Session {
             .ok_or_else(|| io::Error::other("capture owner unavailable"))?;
         if let Some(w) = &mut owner.recorder {
             if let Err(err) = w.finish() {
-                owner.record_error(err);
+                self.shared.fail(format!(
+                    "recording failed; capture may be incomplete: {err}"
+                ));
             }
         }
         if let Some(spill) = &mut owner.spill {
