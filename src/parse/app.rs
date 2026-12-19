@@ -85,8 +85,8 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             self.p.info = format!("X.224 {tpdu}, {len} bytes");
         } else if (!tcp || !self.http(start, b)) && DETAIL {
             self.layer("Data", start..end);
-            self.field("Captured payload (bytes)", 0..b.len(), b.len());
-            self.field("Declared payload (bytes)", 0..b.len(), declared);
+            self.field("Captured payload (bytes)", 0..0, b.len());
+            self.field("Declared payload (bytes)", 0..0, declared);
         }
     }
 

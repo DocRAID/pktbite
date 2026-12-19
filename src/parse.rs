@@ -54,17 +54,21 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         let len = s.data.len();
         if DETAIL {
             s.layer("Frame", 0..len);
-            s.field("Number", 0..len, f.id);
-            s.field(
-                "Timestamp (epoch)",
-                0..len,
-                format_args!("{}.{:09}", f.ts_ns / 1_000_000_000, f.ts_ns % 1_000_000_000),
-            );
-            s.field("Interface", 0..len, &f.iface);
-            s.field("Direction", 0..len, f.direction);
-            s.field("Link type", 0..len, f.linktype);
-            s.field("Original length", 0..len, f.original_len);
-            s.field("Captured length", 0..len, len);
+            s.field("Number", 0..0, f.id);
+            if let Some(ts) = f.timestamp() {
+                s.field(
+                    "Timestamp (epoch)",
+                    0..0,
+                    format_args!("{}.{:09}", ts / 1_000_000_000, ts % 1_000_000_000),
+                );
+            } else {
+                s.field("Timestamp (epoch)", 0..0, "Unavailable");
+            }
+            s.field("Interface", 0..0, &f.iface);
+            s.field("Direction", 0..0, f.direction);
+            s.field("Link type", 0..0, f.linktype);
+            s.field("Original length", 0..0, f.original_len);
+            s.field("Captured length", 0..0, len);
         }
         s.link(f.linktype);
         if len < f.original_len as usize {
@@ -72,7 +76,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                 s.layers[0].fields.push(Field {
                     name: "Capture truncated",
                     value: format!("{} bytes missing", f.original_len as usize - len),
-                    range: 0..len,
+                    range: 0..0,
                 });
             }
             s.p.problem

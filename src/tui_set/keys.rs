@@ -22,7 +22,7 @@ impl App {
         if let Some(mut edit) = self.editor.take() {
             match code {
                 Esc => return Ok(()),
-                Enter => match self.apply(edit.kind, &edit.text) {
+                Enter if edit.can_submit() => match self.apply(edit.kind, &edit.text) {
                     Ok(()) => return Ok(()),
                     Err(err) => edit.error = Some(err.to_string()),
                 },
@@ -63,6 +63,7 @@ impl App {
                     detail::Action::Previous => self.view.move_by(-1)?,
                     detail::Action::Stream => self.start_stream()?,
                     detail::Action::Copy(value) => self.copy(&value)?,
+                    detail::Action::Error(error) => self.error(error),
                     detail::Action::None => {}
                 }
             }
@@ -188,10 +189,14 @@ impl App {
             Char('c') => self.note("Offline files are read-only"),
             Char('y') => {
                 let packet = self.current()?;
-                if packet.frame.data.len() > 1024 * 1024 {
+                if packet.frame.data.len() > detail::MAX_COPY_BYTES {
                     return Err(io::Error::other(
                         "packet exceeds 1 MiB clipboard limit; export instead",
                     ));
+                }
+                #[cfg(unix)]
+                if packet.frame.data.len() > detail::MAX_OSC52_BYTES / 3 {
+                    return Err(io::Error::other("Packet too large for OSC 52; use export"));
                 }
                 self.copy(&export::packet_text(&packet)?)?;
             }
@@ -327,7 +332,7 @@ impl App {
         {
             use base64::{engine::general_purpose::STANDARD, Engine};
             use std::io::Write;
-            if text.len() > 74_000 {
+            if text.len() > detail::MAX_OSC52_BYTES {
                 return Err(io::Error::other("Text too large for OSC 52; use export"));
             }
             let mut out = stdout().lock();

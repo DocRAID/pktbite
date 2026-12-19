@@ -9,6 +9,10 @@ use ratatui::{
 };
 use std::{fmt::Write, ops::Range, time::Duration};
 
+pub const MAX_COPY_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+pub const MAX_OSC52_BYTES: usize = 74_000;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -17,6 +21,7 @@ pub enum Action {
     Previous,
     Stream,
     Copy(String),
+    Error(String),
 }
 
 // A structural address survives folding and unfolding earlier parts of the tree.
@@ -108,7 +113,11 @@ impl Detail {
     }
 
     fn highlight(&self, len: usize) -> Range<usize> {
-        if let Some(row) = self.selected {
+        // In the hex pane a matching header gives tree context, not a byte span.
+        if let Some(row) = self
+            .selected
+            .filter(|row| !self.bytes_focused || row.field.is_some())
+        {
             let range = row.range(&self.layers);
             let start = range.start.min(len);
             start..range.end.clamp(start, len)
@@ -181,7 +190,17 @@ impl Detail {
         if self.bytes_focused {
             let bytes = &data[self.highlight(data.len())];
             if let Some((first, rest)) = bytes.split_first() {
-                let mut text = String::with_capacity(bytes.len() * 3 - 1);
+                if bytes.len() > MAX_COPY_BYTES {
+                    return Action::Error(
+                        "Selection exceeds 1 MiB clipboard limit; use export".into(),
+                    );
+                }
+                let size = bytes.len() * 3 - 1;
+                #[cfg(unix)]
+                if size > MAX_OSC52_BYTES {
+                    return Action::Error("Text too large for OSC 52; use export".into());
+                }
+                let mut text = String::with_capacity(size);
                 write!(text, "{first:02x}").unwrap();
                 for byte in rest {
                     write!(text, " {byte:02x}").unwrap();
@@ -192,6 +211,13 @@ impl Detail {
             let value = row
                 .field(&self.layers)
                 .map_or(&self.layers[row.layer].name, |f| &f.value);
+            if value.len() > MAX_COPY_BYTES {
+                return Action::Error("Value exceeds 1 MiB clipboard limit; use export".into());
+            }
+            #[cfg(unix)]
+            if value.len() > MAX_OSC52_BYTES {
+                return Action::Error("Text too large for OSC 52; use export".into());
+            }
             return Action::Copy(value.clone());
         }
         Action::None
@@ -450,7 +476,11 @@ fn matching_row(layers: &[Layer], offset: usize) -> Option<Row> {
             header = Some(Row::header(layer));
         }
         for (i, f) in l.fields.iter().enumerate() {
-            if f.range.contains(&offset) && f.range.len() < field_len {
+            // Diagnostics describe a span but are not fields encoded there.
+            if f.range.contains(&offset)
+                && f.range.len() < field_len
+                && !matches!(f.name, "Problem" | "Record display limit")
+            {
                 field_len = f.range.len();
                 field = Some(Row {
                     layer,
@@ -588,13 +618,17 @@ pub fn preview(f: &mut Frame, mut area: Rect, p: &Packet) {
     }
     if area.height > 0 {
         text.clear();
-        write!(
-            text,
-            "Time {}.{:09} s",
-            frame.ts_ns / 1_000_000_000,
-            frame.ts_ns % 1_000_000_000
-        )
-        .unwrap();
+        if let Some(ns) = frame.timestamp() {
+            write!(
+                text,
+                "Time {}.{:09} s",
+                ns / 1_000_000_000,
+                ns % 1_000_000_000
+            )
+            .unwrap();
+        } else {
+            text.push_str("Time unavailable");
+        }
         if p.analysis.session != 0 {
             write!(text, "  Session #{}", p.analysis.session).unwrap();
         }
@@ -639,6 +673,98 @@ mod tests {
             ..Default::default()
         };
         (detail, packet)
+    }
+
+    #[test]
+    fn raw_ethernet_payload_copies_one_byte_and_metadata_has_no_wire_span() {
+        use KeyCode::*;
+        let bytes = b"abcdefghijkl\x88\xb5\xde\xad\xbe\xef";
+        let p = parse::decode(crate::model::Frame {
+            id: 42,
+            linktype: 1,
+            original_len: bytes.len() as u32,
+            data: bytes.as_slice().into(),
+            ..Default::default()
+        });
+        let mut d = Detail::default();
+        d.key(Down, &p);
+        assert!(d.highlight(bytes.len()).is_empty());
+        assert_eq!(d.key(Char('y'), &p), Action::Copy("42".into()));
+        d.key(Enter, &p);
+        assert_eq!(d.highlight(bytes.len()), 0..6);
+        d.key(End, &p);
+        assert_eq!(d.highlight(bytes.len()), 17..18);
+        assert_eq!(d.key(Char('y'), &p), Action::Copy("ef".into()));
+        d.key(Left, &p);
+        assert_eq!(d.key(Char('y'), &p), Action::Copy("be".into()));
+        d.key(Left, &p);
+        d.key(Left, &p);
+        assert_eq!(d.key(Char('y'), &p), Action::Copy("de".into()));
+        d.key(Left, &p);
+        assert_eq!(d.key(Char('y'), &p), Action::Copy("88 b5".into()));
+    }
+
+    #[test]
+    fn unsupported_link_does_not_select_the_frame_in_byte_focus() {
+        let p = parse::decode(crate::model::Frame {
+            linktype: 147,
+            data: b"xyz".as_slice().into(),
+            ..Default::default()
+        });
+        let mut d = Detail::default();
+        d.key(KeyCode::Tab, &p);
+        d.key(KeyCode::Right, &p);
+        assert_eq!(d.highlight(3), 1..2);
+        assert_eq!(d.key(KeyCode::Char('y'), &p), Action::Copy("79".into()));
+    }
+
+    #[test]
+    fn copy_limits_apply_to_the_selected_bytes_not_the_packet() {
+        let (mut d, _) = fixture();
+        let bytes = vec![0xab; MAX_COPY_BYTES + 1];
+        d.layers[0].range = 0..bytes.len();
+        d.layers[0].fields[0].range = 0..bytes.len();
+        d.toggle_focus(bytes.len());
+        assert!(matches!(d.copy(&bytes), Action::Error(_)));
+        d.seek(3, bytes.len());
+        assert_eq!(d.copy(&bytes), Action::Copy("ab".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osc52_limit_includes_hex_spaces_but_no_trailing_space() {
+        let (mut d, _) = fixture();
+        let n = (MAX_OSC52_BYTES + 1) / 3;
+        let bytes = vec![0xab; n + 1];
+        d.layers[0].range = 0..bytes.len();
+        d.layers[0].fields[0].range = 0..n;
+        d.toggle_focus(bytes.len());
+        assert!(matches!(d.copy(&bytes), Action::Copy(s) if s.len() == MAX_OSC52_BYTES));
+        d.layers[0].fields[0].range.end += 1;
+        assert!(matches!(d.copy(&bytes), Action::Error(_)));
+    }
+
+    #[test]
+    fn preview_distinguishes_missing_time_from_epoch_zero() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(64, 5)).unwrap();
+        let mut p = Packet::default();
+        for (missing, expected) in [(true, "Time unavailable"), (false, "Time 0.000000000 s")] {
+            p.frame.timestamp_missing = missing;
+            term.draw(|f| {
+                let area = f.area();
+                preview(f, area, &p);
+            })
+            .unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains(expected));
+        }
     }
 
     #[test]

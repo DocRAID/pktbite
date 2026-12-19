@@ -8,6 +8,8 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+const MAX_INPUT_BYTES: usize = 4096;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Filter,
@@ -38,17 +40,35 @@ impl Input {
     }
     fn hint(self) -> &'static str {
         match self {
-        Self::Filter=>"Up/Down history | tcp.port == 443 or dns | Ctrl+U clear | Enter apply | Esc cancel",
-        Self::Find=>"Text, hex:de ad be ef, or filter:tcp and port 80 | Enter find | Esc cancel",
-        Self::Goto=>"Enter a visible frame number | Esc cancel",
-        Self::Export=>"New file: .pcapng / .pcap / .json / .csv | visible packets only | Esc cancel",
-        Self::Columns=>"no,time,iface,proto,len,src,dst,info,caplen,direction,sport,dport,stream,rtt,dns_time,vlan,flags,seq,ack,linktype,expert",
-        Self::Color=>"First match wins: red:tcp.analysis.retransmission | - clears rules | Esc cancel",
-        Self::Profile=>"Save columns, colors, preview, display filter and history to a new JSON file",
-        Self::StreamFind=>"Find text or hex:00 ff within contiguous bytes | Enter find | Esc cancel",
-        Self::StreamSave=>"New path for reconstructed payload | gaps are not filled | Esc cancel",
-        Self::Clear=>"Type yes to clear the live window, marks and statistics. Recordings remain intact.",
-    }
+            Self::Filter => {
+                "Up/Down history | tcp.port == 443 or dns | Ctrl+U clear | Enter apply | Esc cancel"
+            }
+            Self::Find => {
+                "Text, hex:de ad be ef, or filter:tcp and port 80 | Enter find | Esc cancel"
+            }
+            Self::Goto => "Enter a visible frame number | Esc cancel",
+            Self::Export => {
+                "New file: .pcapng / .pcap / .json / .csv | visible packets only | Esc cancel"
+            }
+            Self::Columns => {
+                "name[:width] (3-256), e.g. no:10,time,proto,src:48,dst:48,info | Ctrl+U clear"
+            }
+            Self::Color => {
+                "First match wins: red:tcp.analysis.retransmission | - clears rules | Esc cancel"
+            }
+            Self::Profile => {
+                "Save columns, colors, preview, display filter and history to a new JSON file"
+            }
+            Self::StreamFind => {
+                "Find text or hex:00 ff within contiguous bytes | Enter find | Esc cancel"
+            }
+            Self::StreamSave => {
+                "New path for reconstructed payload | gaps are not filled | Esc cancel"
+            }
+            Self::Clear => {
+                "Type yes to clear the live window, marks and statistics. Recordings remain intact."
+            }
+        }
     }
 }
 
@@ -57,6 +77,7 @@ pub struct Editor {
     pub text: String,
     pub error: Option<String>,
     pub hint: Option<String>,
+    rejected: bool,
     cursor: usize,
     history: Option<usize>,
     draft: String,
@@ -69,22 +90,47 @@ impl Editor {
             text,
             error: None,
             hint: None,
+            rejected: false,
             history: None,
             draft: String::new(),
         }
     }
+    // A rejected insertion leaves the old draft intact. Enter must not submit
+    // that draft by accident, even after cursor movement or another Enter.
+    pub fn can_submit(&self) -> bool {
+        !self.rejected
+    }
+    fn edited(&mut self) {
+        self.rejected = false;
+        self.error = None;
+    }
     pub fn paste(&mut self, txt: &str) {
-        let s: String = txt.chars().filter(|c| !c.is_control()).take(4096).collect();
-        if self.text.len() + s.len() > 4096 {
-            self.error = Some("Input is limited to 4096 bytes".into());
+        if txt.is_empty() {
             return;
         }
-        self.error = None;
-        self.text.insert_str(self.cursor, &s);
-        self.cursor += s.len();
+        if txt.len() > MAX_INPUT_BYTES.saturating_sub(self.text.len()) {
+            self.rejected = true;
+            self.error = Some(format!(
+                "Input rejected: {MAX_INPUT_BYTES} byte limit. Edit or Esc to cancel"
+            ));
+            return;
+        }
+        if txt
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            self.rejected = true;
+            self.error = Some(
+                "Input rejected: no line breaks or control characters. Edit or Esc to cancel"
+                    .into(),
+            );
+            return;
+        }
+        self.text.insert_str(self.cursor, txt);
+        self.cursor += txt.len();
+        self.edited();
     }
     pub fn key(&mut self, key: KeyEvent, history: &[String]) {
-        self.error = None;
         let prev = || {
             self.text[..self.cursor]
                 .char_indices()
@@ -101,24 +147,22 @@ impl Editor {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('u') if ctrl => {
-                self.text.clear();
+                if !self.text.is_empty() {
+                    self.text.clear();
+                    self.edited();
+                }
                 self.cursor = 0;
                 self.history = None;
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                if self.text.len() + c.len_utf8() <= 4096 {
-                    self.text.insert(self.cursor, c);
-                    self.cursor += c.len_utf8();
-                } else {
-                    self.error = Some("Input is limited to 4096 bytes".into());
-                }
-            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => self.paste(c.encode_utf8(&mut [0; 4])),
             KeyCode::Backspace if self.cursor > 0 => {
                 self.cursor = prev();
                 self.text.remove(self.cursor);
+                self.edited();
             }
             KeyCode::Delete if self.cursor < self.text.len() => {
                 self.text.remove(self.cursor);
+                self.edited();
             }
             KeyCode::Left => self.cursor = prev(),
             KeyCode::Right => self.cursor = next(),
@@ -135,8 +179,11 @@ impl Editor {
                 } else {
                     return;
                 }
-                self.text
-                    .clone_from(self.history.map_or(&self.draft, |n| &history[n]));
+                let text = self.history.map_or(&self.draft, |n| &history[n]);
+                if &self.text != text {
+                    self.text.clone_from(text);
+                    self.edited();
+                }
                 self.cursor = self.text.len();
             }
             _ => {}
@@ -192,6 +239,59 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_paste_preserves_draft_and_blocks_submission_until_edited() {
+        let mut edit = Editor::new(Input::Clear, "yes".into());
+        edit.key(KeyCode::Left.into(), &[]);
+        for paste in [
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\0b",
+            "a\u{1b}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            edit.paste(paste);
+            assert_eq!(edit.text, "yes");
+            assert_eq!(edit.cursor, 2);
+            assert!(!edit.can_submit());
+        }
+        edit.paste("");
+        for code in [
+            KeyCode::End,
+            KeyCode::Delete,
+            KeyCode::Enter,
+            KeyCode::Enter,
+        ] {
+            edit.key(code.into(), &[]);
+            assert!(!edit.can_submit());
+            assert!(edit.error.as_deref().unwrap().contains("control"));
+        }
+        edit.key(KeyCode::Backspace.into(), &[]);
+        assert!(edit.can_submit());
+        assert_eq!(edit.text, "ye");
+        assert!(edit.error.is_none());
+    }
+
+    #[test]
+    fn paste_limit_counts_utf8_bytes_and_rejects_without_truncation() {
+        let mut edit = Editor::new(Input::Find, String::new());
+        edit.paste(&"x".repeat(MAX_INPUT_BYTES + 1));
+        assert!(edit.text.is_empty());
+        assert!(!edit.can_submit());
+        assert!(edit.error.as_deref().unwrap().contains("4096"));
+        edit.paste(&"x".repeat(MAX_INPUT_BYTES - 2));
+        edit.paste("中");
+        assert_eq!(edit.text.len(), MAX_INPUT_BYTES - 2);
+        assert!(!edit.can_submit());
+        edit.paste("é");
+        assert_eq!(edit.text.len(), MAX_INPUT_BYTES);
+        assert!(edit.text.ends_with('é'));
+        assert!(edit.can_submit());
+        assert!(edit.error.is_none());
+    }
     #[test]
     fn unicode_edits_and_history_roundtrip_the_unsubmitted_draft() {
         let history = ["tcp or dns".into(), "arp".into()];
