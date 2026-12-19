@@ -85,6 +85,7 @@ impl Latency {
 
 #[derive(Clone, Copy, Default)]
 pub struct Counters {
+    pub untimed: u64,
     pub sessions: u64,
     pub tcp_packets: u64,
     pub retransmissions: u64,
@@ -105,6 +106,7 @@ pub struct Counters {
 impl Counters {
     fn observe(&mut self, p: &Packet, finding: Finding, warning: bool) {
         let a = p.analysis;
+        self.untimed += u64::from(p.frame.timestamp_missing);
         self.sessions += u64::from(a.session != 0 && a.session == p.frame.id);
         self.tcp_packets += u64::from(p.parsed.tcp.is_some());
         self.retransmissions += u64::from(a.retransmission);
@@ -254,6 +256,7 @@ pub struct InterfaceStats {
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub first_timestamp: Option<u64>,
     pub pps: u64,
     pub bps: u64,
     pub total: Traffic,
@@ -307,7 +310,7 @@ struct Query {
 struct Flow {
     activity: Activity,
     session: u64,
-    last_ts: u64,
+    last_ts: Option<u64>,
     tcp: Option<Box<Connection>>,
     queries: VecDeque<Query>,
 }
@@ -323,9 +326,11 @@ impl Flow {
             Protocol::Udp => 60 * SECOND,
             _ => return,
         };
-        let now = p.frame.ts_ns;
+        let now = p.frame.timestamp();
         if self.session == 0
-            || now.saturating_sub(self.last_ts) >= timeout
+            || now
+                .zip(self.last_ts)
+                .is_some_and(|(t, last)| t.saturating_sub(last) >= timeout)
             || self
                 .tcp
                 .as_ref()
@@ -349,39 +354,43 @@ impl Flow {
         }
     }
 
-    fn dns(&mut self, side: usize, d: DnsMeta, now: u64) -> Option<u64> {
+    fn dns(&mut self, side: usize, d: DnsMeta, now: Option<u64>) -> Option<u64> {
         let sender = if d.response { 1 - side } else { side };
+        if let Some(t) = now {
+            self.queries
+                .retain(|q| t.saturating_sub(q.ts) <= DNS_TIMEOUT);
+        }
         let index = self
             .queries
             .iter()
             .position(|q| q.id == d.id && q.side == sender);
-        if d.response {
+        // An untimed reply consumes the outstanding query. An untimed retry
+        // also invalidates it; neither establishes a new timing reference.
+        if d.response || now.is_none() {
             let q = self.queries.remove(index?)?;
+            let now = now?;
             return now
                 .checked_sub(q.ts)
                 .filter(|&elapsed| !q.repeated && elapsed <= DNS_TIMEOUT);
         }
+        let now = now?;
         if let Some(i) = index {
-            // A retry makes it impossible to identify the triggering query.
-            let q = &mut self.queries[i];
-            q.repeated = now.saturating_sub(q.ts) <= DNS_TIMEOUT;
-            q.ts = now;
-        } else {
-            if self.queries.len() == DNS_PENDING {
-                self.queries.pop_front();
-            }
-            self.queries.push_back(Query {
-                id: d.id,
-                side,
-                ts: now,
-                repeated: false,
-            });
+            self.queries.remove(i);
+        } else if self.queries.len() == DNS_PENDING {
+            self.queries.pop_front();
         }
+        self.queries.push_back(Query {
+            id: d.id,
+            side,
+            ts: now,
+            repeated: index.is_some(),
+        });
         None
     }
 }
 
 pub struct Analyzer {
+    first_timestamp: Option<u64>,
     latest: u64,
     total: Traffic,
     directions: Directions,
@@ -398,6 +407,7 @@ pub struct Analyzer {
 impl Analyzer {
     pub fn new(capacity: usize) -> Self {
         Self {
+            first_timestamp: None,
             latest: 0,
             total: Traffic::default(),
             directions: Directions::default(),
@@ -414,14 +424,16 @@ impl Analyzer {
 
     pub fn observe(&mut self, p: &mut Packet) {
         p.analysis = Analysis::default();
-        let now = p.frame.ts_ns;
         let direction = p.frame.direction;
         let bytes = u64::from(p.frame.original_len).max(p.frame.data.len() as u64);
-        self.latest = self.latest.max(now);
         self.total.add(bytes);
         self.directions.add(direction, bytes);
-        Bin::record(&mut self.seconds, now / SECOND, bytes);
-        Bin::record(&mut self.slices, now / (SECOND / RATE_SLICES as u64), bytes);
+        if let Some(now) = p.frame.timestamp() {
+            self.first_timestamp.get_or_insert(now);
+            self.latest = self.latest.max(now);
+            Bin::record(&mut self.seconds, now / SECOND, bytes);
+            Bin::record(&mut self.slices, now / (SECOND / RATE_SLICES as u64), bytes);
+        }
         if let Some(iface) = self.interfaces.touch(&p.frame.iface) {
             iface.total.add(bytes);
             iface.directions.add(direction, bytes);
@@ -484,6 +496,7 @@ impl Analyzer {
             })
             .collect();
         Snapshot {
+            first_timestamp: self.first_timestamp,
             pps: rate.packets,
             bps: rate.bytes.saturating_mul(8),
             total: self.total,

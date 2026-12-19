@@ -86,6 +86,82 @@ fn rtt_uses_advancing_acks_and_excludes_ambiguous_flights() {
 }
 
 #[test]
+fn first_midstream_ack_is_a_baseline_even_without_sender_data() {
+    let mut a = Analyzer::new(4);
+    segment(&mut a, 1, true, 42, 0, 110, 16);
+    segment(&mut a, 2, false, 100, 10, 42, 16);
+    let repeated = segment(&mut a, 3, true, 42, 0, 110, 16);
+    assert!(repeated.duplicate_ack && repeated.rtt_ns.is_none());
+}
+
+#[test]
+fn untimed_segments_contribute_bytes_but_never_create_timing_samples() {
+    let mut a = Analyzer::new(4);
+    let mut p = packet(1, 0, false, Protocol::Tcp);
+    p.frame.timestamp_missing = true;
+    p.parsed.tcp = Some(TcpMeta {
+        seq: 11,
+        payload_len: 12,
+        ..TcpMeta::default()
+    });
+    a.observe(&mut p);
+    let s = a.snapshot(0, 1);
+    assert_eq!((s.total.packets, s.pps, s.counters.untimed), (1, 0, 1));
+    let mut ack = packet(2, 1_740_000_000 * SECOND, true, Protocol::Tcp);
+    ack.parsed.tcp = Some(TcpMeta {
+        flags: 16,
+        ack: 23,
+        ..TcpMeta::default()
+    });
+    a.observe(&mut ack);
+    assert_eq!(ack.analysis.session, 1);
+    assert_eq!(ack.analysis.rtt_ns, None);
+    let mut q = packet(3, 0, false, Protocol::Udp);
+    q.parsed.dns = Some(DnsMeta {
+        id: 2,
+        response: false,
+        rcode: 0,
+    });
+    q.frame.timestamp_missing = true;
+    a.observe(&mut q);
+    let mut r = packet(4, 0, true, Protocol::Udp);
+    r.parsed.dns = Some(DnsMeta {
+        id: 2,
+        response: true,
+        rcode: 0,
+    });
+    a.observe(&mut r);
+    assert_eq!(r.analysis.dns_ns, None);
+    q.frame.id = 5;
+    q.frame.timestamp_missing = false;
+    a.observe(&mut q);
+    r.frame.id = 6;
+    a.observe(&mut r);
+    assert_eq!(r.analysis.dns_ns, Some(0));
+}
+
+#[test]
+fn stale_dns_entries_cannot_evict_a_refreshed_query() {
+    let mut a = Analyzer::new(1);
+    let mut exchange = |n, ts, id, response| {
+        let mut p = packet(n, ts, response, Protocol::Udp);
+        p.parsed.dns = Some(DnsMeta {
+            id,
+            response,
+            rcode: 0,
+        });
+        a.observe(&mut p);
+        p.analysis.dns_ns
+    };
+    for n in 0..32 {
+        exchange(n + 1, 0, n as u16, false);
+    }
+    exchange(33, 31 * SECOND, 0, false);
+    exchange(34, 31 * SECOND, 32, false);
+    assert_eq!(exchange(35, 31 * SECOND + 1, 0, true), Some(1));
+}
+
+#[test]
 fn retried_syn_and_reused_tuple_have_different_histories() {
     let mut a = Analyzer::new(4);
     segment(&mut a, 1, false, 100, 0, 0, 2);

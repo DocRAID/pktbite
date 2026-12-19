@@ -300,8 +300,8 @@ fn overview(f: &mut Frame, a: Rect, s: &Snapshot) {
         a,
         1,
         format!(
-            "{} sessions   {} retained tuples   {} expert packets",
-            s.counters.sessions, s.flow_count, s.counters.findings
+            "{} sessions   {} retained tuples   {} expert packets   {} untimed",
+            s.counters.sessions, s.flow_count, s.counters.findings, s.counters.untimed
         ),
         Color::Gray,
     );

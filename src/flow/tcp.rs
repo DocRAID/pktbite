@@ -28,7 +28,7 @@ impl Connection {
         }
     }
 
-    pub fn observe(&mut self, side: usize, tcp: TcpMeta, now: u64, out: &mut Analysis) {
+    pub fn observe(&mut self, side: usize, tcp: TcpMeta, now: Option<u64>, out: &mut Analysis) {
         if tcp.syn() {
             self.half[side].isn = Some(tcp.seq);
         } else {
@@ -46,8 +46,13 @@ impl Connection {
         out.duplicate_ack = pure_ack && sender.previous_ack == Some(signature);
         sender.previous_ack = pure_ack.then_some(signature);
         let length = i64::from(tcp.payload_len) + i64::from(tcp.syn()) + i64::from(tcp.fin());
-        if length != 0 && !tcp.rst() {
-            sender.segment(tcp.seq, length, now, out);
+        if !tcp.rst() {
+            let start = sender.unwrap_seq(tcp.seq);
+            let end = start + length;
+            sender.reference = Some(sender.reference.map_or(end, |r| r.max(end)));
+            if length != 0 {
+                sender.segment(start, end, now, out);
+            }
         }
     }
 }
@@ -60,6 +65,7 @@ struct Sender {
     seen: Vec<Range<i64>>,
     forgotten: Option<i64>,
     acked: Option<i64>,
+    reference: Option<i64>,
     // Candidate cumulative ACK boundaries and their transmit timestamps.
     probes: VecDeque<(i64, u64)>,
     ambiguous_until: Option<i64>,
@@ -72,10 +78,14 @@ fn extend(raw: u32, reference: i64) -> i64 {
 }
 
 impl Sender {
-    fn segment(&mut self, seq: u32, length: i64, now: u64, out: &mut Analysis) {
-        let next = self.seen.last().map_or(i64::from(seq), |r| r.end);
-        let start = extend(seq, next);
-        let end = start + length;
+    fn unwrap_seq(&self, raw: u32) -> i64 {
+        self.reference
+            .max(self.acked)
+            .map_or(i64::from(raw), |reference| extend(raw, reference))
+    }
+
+    fn segment(&mut self, start: i64, end: i64, now: Option<u64>, out: &mut Analysis) {
+        let next = self.seen.last().map_or(start, |r| r.end);
         if let Some(last) = self.seen.last_mut().filter(|r| r.end == start) {
             last.end = end;
         } else if start >= next {
@@ -118,7 +128,7 @@ impl Sender {
         if start != next {
             self.probes.clear();
             self.ambiguous_until = Some(next.max(end));
-        } else {
+        } else if let Some(now) = now {
             if self.probes.len() == MAX_PROBES {
                 self.probes.pop_front();
             }
@@ -126,8 +136,10 @@ impl Sender {
         }
     }
 
-    fn acknowledge(&mut self, raw: u32, now: u64) -> Option<u64> {
-        let ack = extend(raw, self.seen.last()?.end);
+    fn acknowledge(&mut self, raw: u32, now: Option<u64>) -> Option<u64> {
+        // Midstream captures may start with an ACK for unseen data. Retain
+        // that baseline so a repeated ACK cannot also contribute an RTT.
+        let ack = self.unwrap_seq(raw);
         if self.acked.is_some_and(|prev| ack <= prev) {
             return None;
         }
@@ -139,7 +151,7 @@ impl Sender {
             }
             self.probes.pop_front();
             if end == ack {
-                sample = now.checked_sub(sent);
+                sample = now.and_then(|t| t.checked_sub(sent));
             }
         }
         if let Some(boundary) = self.ambiguous_until {
