@@ -170,6 +170,13 @@ pub struct DnsMeta {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct TcpPrefix {
+    pub seq: Option<u32>,
+    pub ack: Option<u32>,
+    pub flags: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Parsed {
     pub protocol: Protocol,
     pub application: Option<&'static str>,
@@ -179,6 +186,8 @@ pub struct Parsed {
     pub dst_port: Option<u16>,
     pub vlan: Option<u16>,
     pub tcp: Option<TcpMeta>,
+    /// Header fields captured before the window; never sufficient to infer sequence extent.
+    pub tcp_prefix: Option<Box<TcpPrefix>>,
     pub network_checksum: Option<Checksum>,
     pub transport_checksum: Option<Checksum>,
     pub dns: Option<DnsMeta>,
@@ -189,6 +198,22 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    pub fn tcp_seq(&self) -> Option<u32> {
+        self.tcp
+            .map(|t| t.seq)
+            .or_else(|| self.tcp_prefix.as_ref()?.seq)
+    }
+    pub fn tcp_ack(&self) -> Option<u32> {
+        self.tcp
+            .map(|t| t.ack)
+            .or_else(|| self.tcp_prefix.as_ref()?.ack)
+    }
+    pub fn tcp_flags(&self) -> Option<u16> {
+        self.tcp
+            .map(|t| t.flags)
+            .or_else(|| self.tcp_prefix.as_ref()?.flags)
+    }
+
     pub fn suspect_checksum(&self) -> bool {
         self.network_checksum.is_some_and(Checksum::suspect)
             || self.transport_checksum.is_some_and(Checksum::suspect)

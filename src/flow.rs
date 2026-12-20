@@ -109,7 +109,7 @@ impl Counters {
         let a = p.analysis;
         self.untimed += u64::from(p.frame.timestamp_missing);
         self.sessions += u64::from(a.session != 0 && a.session == p.frame.id);
-        self.tcp_packets += u64::from(p.parsed.tcp.is_some());
+        self.tcp_packets += u64::from(p.parsed.protocol == Protocol::Tcp);
         self.retransmissions += u64::from(a.retransmission);
         self.out_of_order += u64::from(a.out_of_order);
         self.duplicate_acks += u64::from(a.duplicate_ack);
@@ -151,7 +151,7 @@ impl Finding {
             problem: p.parsed.problem.is_some(),
             truncated: p.frame.data.len() < p.frame.original_len as usize,
             checksum: p.parsed.suspect_checksum(),
-            reset: p.parsed.tcp.is_some_and(TcpMeta::rst),
+            reset: p.parsed.tcp_flags().is_some_and(|flags| flags & 4 != 0),
             retransmission: p.analysis.retransmission,
             out_of_order: p.analysis.out_of_order,
             duplicate_ack: p.analysis.duplicate_ack,

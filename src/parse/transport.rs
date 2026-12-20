@@ -63,17 +63,24 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             "Checksum", 16..18, format_args!("0x{:04x}", u16be(b, 16));
             "Urgent pointer", 18..20, u16be(b, 18);
         );
-        if b.len() < 20 {
+        if b.len() < 16 || size < 20 || size > seg.declared {
+            if b.len() >= 8 {
+                self.p.tcp_prefix = Some(Box::new(TcpPrefix {
+                    seq: Some(u32be(b, 4)),
+                    ack: (b.len() >= 12).then(|| u32be(b, 8)),
+                    flags: (b.len() >= 14).then(|| u16be(b, 12) & 511),
+                }));
+            }
+            if b.len() >= 13 && size < 20 {
+                self.bad("Invalid TCP data offset", 12..13);
+            }
             return;
         }
-        if size < 20 {
-            self.bad("Invalid TCP data offset", 12..13);
-            return;
+        if b.len() >= 18 {
+            self.transport_checksum(seg, 6, 16);
+        } else if self.level == AnalysisLevel::Deep {
+            self.p.transport_checksum = Some(Checksum::Truncated);
         }
-        if size > seg.declared {
-            return;
-        }
-        self.transport_checksum(seg, 6, 16);
         let meta = TcpMeta {
             seq: u32be(b, 4),
             ack: u32be(b, 8),

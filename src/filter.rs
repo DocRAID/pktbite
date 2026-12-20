@@ -247,9 +247,9 @@ impl Number {
             Self::PayloadLen => p.payload().len() as u64,
             Self::Vlan => d.vlan?.into(),
             Self::Stream => return (p.analysis.session != 0).then_some(p.analysis.session),
-            Self::TcpFlags => d.tcp?.flags.into(),
-            Self::Seq => d.tcp?.seq.into(),
-            Self::Ack => d.tcp?.ack.into(),
+            Self::TcpFlags => d.tcp_flags()?.into(),
+            Self::Seq => d.tcp_seq()?.into(),
+            Self::Ack => d.tcp_ack()?.into(),
             Self::Window => d.tcp?.window.into(),
             Self::TcpLen => d.tcp?.payload_len.into(),
             Self::Rtt => p.analysis.rtt_ns?,
@@ -276,7 +276,7 @@ enum Flag {
 impl Flag {
     fn get(self, p: &Packet) -> Option<bool> {
         Some(match self {
-            Self::Tcp(mask) => p.parsed.tcp?.flags & mask != 0,
+            Self::Tcp(mask) => p.parsed.tcp_flags()? & mask != 0,
             Self::Retransmission => p.analysis.retransmission,
             Self::DuplicateAck => p.analysis.duplicate_ack,
             Self::OutOfOrder => p.analysis.out_of_order,

@@ -534,11 +534,11 @@ fn cell(
             }
         }
         Flags => d
-            .tcp
-            .map(|t| format!("0x{:03x}", t.flags))
+            .tcp_flags()
+            .map(|flags| format!("0x{flags:03x}"))
             .unwrap_or_default(),
-        Seq => d.tcp.map(|t| t.seq.to_string()).unwrap_or_default(),
-        Ack => d.tcp.map(|t| t.ack.to_string()).unwrap_or_default(),
+        Seq => d.tcp_seq().map(|n| n.to_string()).unwrap_or_default(),
+        Ack => d.tcp_ack().map(|n| n.to_string()).unwrap_or_default(),
         Rtt => timing(p.analysis.rtt_ns),
         DnsTime => timing(p.analysis.dns_ns),
         Expert => flow::expert(p).unwrap_or_default(),
