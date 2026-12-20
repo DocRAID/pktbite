@@ -4,6 +4,7 @@ mod queue;
 mod recorder;
 use crate::{
     buffer::{PacketBuffer, Window},
+    extension::Publisher,
     flow::{Analyzer, Snapshot},
     function::{self, CaptureConfig, KernelStats, OpenDevice},
     model::{AnalysisLevel, Frame, Packet},
@@ -169,7 +170,8 @@ impl Ingest {
     }
 
     fn clear(&mut self) {
-        self.analyzer = Analyzer::new(MAX_FLOWS, self.analyzer.level());
+        self.analyzer.reset(MAX_FLOWS);
+        self.analyzer.publish_progress();
         let mut p = self.shared.published.lock().expect("capture publication");
         p.status.cleared += p.ring.window.len() as u64;
         p.ring.clear();
@@ -274,10 +276,19 @@ pub struct Session {
 impl Session {
     pub fn start(options: Options) -> io::Result<Self> {
         let inputs = function::open(&options.capture)?;
-        Self::from_inputs(options, inputs)
+        Self::from_inputs(options, inputs, None)
     }
 
-    fn from_inputs(options: Options, inputs: Vec<OpenDevice>) -> io::Result<Self> {
+    pub fn start_with_events(options: Options, events: Publisher) -> io::Result<Self> {
+        let inputs = function::open(&options.capture)?;
+        Self::from_inputs(options, inputs, Some(events))
+    }
+
+    fn from_inputs(
+        options: Options,
+        inputs: Vec<OpenDevice>,
+        events: Option<Publisher>,
+    ) -> io::Result<Self> {
         let links: Vec<_> = inputs
             .iter()
             .map(|i| (i.iface.clone(), i.linktype))
@@ -315,7 +326,7 @@ impl Session {
             spill_failed: false,
             discarded: 0,
             evicted: Vec::new(),
-            analyzer: Analyzer::new(MAX_FLOWS, options.analysis),
+            analyzer: Analyzer::configured(MAX_FLOWS, options.analysis, events),
             local,
             shared: shared.clone(),
         }));

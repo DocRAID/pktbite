@@ -222,6 +222,24 @@ pub struct Offline {
 
 impl Offline {
     pub fn open(path: &Path, local: Vec<IpAddr>, level: AnalysisLevel) -> io::Result<Self> {
+        Self::configured(path, local, level, None)
+    }
+
+    pub fn open_with_events(
+        path: &Path,
+        local: Vec<IpAddr>,
+        level: AnalysisLevel,
+        events: crate::extension::Publisher,
+    ) -> io::Result<Self> {
+        Self::configured(path, local, level, Some(events))
+    }
+
+    fn configured(
+        path: &Path,
+        local: Vec<IpAddr>,
+        level: AnalysisLevel,
+        events: Option<crate::extension::Publisher>,
+    ) -> io::Result<Self> {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -244,7 +262,7 @@ impl Offline {
             interfaces: Vec::new(),
             local,
             cache: Cache::default(),
-            analyzer: Analyzer::new(MAX_FLOWS, level),
+            analyzer: Analyzer::configured(MAX_FLOWS, level, events),
             progress: 0,
         })
     }
@@ -289,7 +307,8 @@ impl Offline {
         for _ in 0..4096 {
             let Some((frame, offset)) = reader.next_frame()? else {
                 self.input = None;
-                return self.check_source();
+                self.check_source()?;
+                break;
             };
             let identity = (frame.iface.clone(), frame.linktype);
             let interface = *self.names.entry(identity).or_insert_with(|| {
@@ -316,6 +335,7 @@ impl Offline {
                 break;
             }
         }
+        self.analyzer.publish_progress();
         Ok(())
     }
 

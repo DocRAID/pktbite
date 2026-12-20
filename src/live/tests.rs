@@ -61,7 +61,7 @@ fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("saved.pcapng");
     let source = file_source(dir.path(), 127);
-    let mut session = Session::from_inputs(options(output.clone()), vec![source]).unwrap();
+    let mut session = Session::from_inputs(options(output.clone()), vec![source], None).unwrap();
     session.stop().unwrap();
     let mut screen = Window::default();
     let status = session.refresh(Some(&mut screen));
@@ -91,11 +91,62 @@ fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
 }
 
 #[test]
+fn stalled_consumer_drops_events_not_packets_and_offline_reads_do_not_republish() {
+    use crate::{
+        extension::{channel, Interests},
+        offline::Offline,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.pcapng");
+    let (tx, rx) = channel(
+        Interests {
+            metadata: true,
+            statistics: true,
+            ..Default::default()
+        },
+        1,
+    );
+    let mut session = Session::from_inputs(
+        options(path.clone()),
+        vec![file_source(dir.path(), 257)],
+        Some(tx),
+    )
+    .unwrap();
+    session.finish().unwrap();
+    assert_eq!(session.refresh(None).synced, 257);
+    assert_eq!(rx.dropped(), 256);
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first.metadata.unwrap().id, 1);
+    assert!(first.protocol.is_none() && first.finding.is_none());
+    assert_eq!(rx.statistics().unwrap().total.packets, 257);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    let (tx, rx) = channel(
+        Interests {
+            metadata: true,
+            ..Default::default()
+        },
+        300,
+    );
+    let mut f = Offline::open_with_events(&path, vec![], AnalysisLevel::Capture, tx).unwrap();
+    while f.loading() {
+        f.step(|_| {}).unwrap();
+    }
+    assert_eq!(f.packet(2).unwrap().frame.data.as_ref(), 2u64.to_be_bytes());
+    for i in 1..=257 {
+        assert_eq!(rx.try_recv().unwrap().frame_id, i);
+    }
+    assert!(rx.try_recv().is_err() && rx.statistics().is_none());
+}
+
+#[test]
 fn capture_without_recording_skips_second_queue_and_drains_every_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path().join("unused"));
     opts.path = None;
-    let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 513)]).unwrap();
+    let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 513)], None).unwrap();
     session.finish().unwrap();
     let mut screen = Window::default();
     let status = session.refresh(Some(&mut screen));
@@ -114,7 +165,7 @@ fn failed_rotation_is_reported_and_does_not_overwrite_or_lie_about_count() {
     fs::write(&occupied, b"other recording").unwrap();
     let mut opts = options(dir.path().join("rec.pcapng"));
     opts.rotate_bytes = 1;
-    let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 8)]).unwrap();
+    let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 8)], None).unwrap();
     session.finish().unwrap();
     let status = session.refresh(None);
     assert_eq!(status.received, 8);
@@ -130,6 +181,7 @@ fn reopening_capture_keeps_ids_and_recording_without_touching_frozen_view() {
     let mut session = Session::from_inputs(
         options(dir.path().join("kept.pcap")),
         vec![file_source(dir.path(), 3)],
+        None,
     )
     .unwrap();
     session.stop().unwrap();

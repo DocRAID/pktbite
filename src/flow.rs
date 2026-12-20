@@ -9,7 +9,7 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 
-use crate::model::*;
+use crate::{extension::Publisher, model::*};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::net::IpAddr;
@@ -332,6 +332,7 @@ struct Query {
 #[derive(Default)]
 struct Flow {
     activity: Activity,
+    session_activity: Option<Box<Activity>>,
     session: u64,
     last_ts: Option<u64>,
     tcp: Option<Box<Connection>>,
@@ -366,6 +367,7 @@ impl Flow {
                 .is_some_and(|(conn, t)| conn.reused(side, t))
         {
             self.session = p.frame.id;
+            self.session_activity = None;
             self.tcp = None;
             self.queries.clear();
             self.last_ts = now;
@@ -422,6 +424,7 @@ impl Flow {
 }
 
 pub struct Analyzer {
+    events: Option<Publisher>,
     level: AnalysisLevel,
     first_timestamp: Option<u64>,
     latest: u64,
@@ -441,7 +444,24 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new(capacity: usize, level: AnalysisLevel) -> Self {
+        Self::configured(capacity, level, None)
+    }
+
+    pub fn with_events(capacity: usize, level: AnalysisLevel, events: Publisher) -> Self {
+        Self::configured(capacity, level, Some(events))
+    }
+
+    pub(crate) fn reset(&mut self, capacity: usize) {
+        *self = Self::configured(capacity, self.level, self.events.take());
+    }
+
+    pub(crate) fn configured(
+        capacity: usize,
+        level: AnalysisLevel,
+        events: Option<Publisher>,
+    ) -> Self {
         Self {
+            events,
             level,
             first_timestamp: None,
             latest: 0,
@@ -475,6 +495,9 @@ impl Analyzer {
 
     pub fn observe(&mut self, p: &mut Packet) {
         p.analysis = Analysis::default();
+        if self.events.as_ref().is_some_and(Publisher::closed) {
+            self.events = None;
+        }
         let direction = p.frame.direction;
         let bytes = u64::from(p.frame.original_len).max(p.frame.data.len() as u64);
         self.total.add(bytes);
@@ -500,6 +523,9 @@ impl Analyzer {
             self.counters.problems += u64::from(p.parsed.problem.is_some());
             self.counters.truncated +=
                 u64::from(p.frame.data.len() < p.frame.original_len as usize);
+            if let Some(feed) = &self.events {
+                feed.packet(p, None, None);
+            }
             return;
         }
         let ready = self.level != AnalysisLevel::Deep || self.fragments.accept(p);
@@ -518,8 +544,17 @@ impl Analyzer {
             }
             self.findings.push_back(finding);
         }
+        let mut session = None;
         if let Some((flow, side)) = current {
             flow.activity.add(p, bytes, side == 0, side == 1, warning);
+            if p.analysis.session != 0 && self.events.as_ref().is_some_and(Publisher::sessions) {
+                let activity = flow.session_activity.get_or_insert_with(Box::default);
+                activity.add(p, bytes, side == 0, side == 1, warning);
+                session = flow.session_activity.as_deref();
+            }
+        }
+        if let Some(feed) = &self.events {
+            feed.packet(p, session, warning.then_some(finding));
         }
         let (src, dst) = (p.parsed.src, p.parsed.dst);
         if let Some(a) = src.and_then(|ip| self.endpoints.touch(&ip)) {
@@ -529,6 +564,12 @@ impl Analyzer {
             if let Some(b) = dst.and_then(|ip| self.endpoints.touch(&ip)) {
                 b.add(p, bytes, false, true, warning);
             }
+        }
+    }
+
+    pub(crate) fn publish_progress(&self) {
+        if self.events.as_ref().is_some_and(Publisher::statistics) {
+            self.snapshot(0, 0);
         }
     }
 
@@ -558,7 +599,7 @@ impl Analyzer {
                 }
             })
             .collect();
-        Snapshot {
+        let result = Snapshot {
             first_timestamp: self.first_timestamp,
             pps: rate.packets,
             bps: rate.bytes.saturating_mul(8),
@@ -603,6 +644,10 @@ impl Analyzer {
                 },
             ),
             findings: self.findings.iter().rev().take(limit).copied().collect(),
+        };
+        if let Some(feed) = &self.events {
+            feed.snapshot(&result);
         }
+        result
     }
 }

@@ -50,6 +50,42 @@ fn segment(
 }
 
 #[test]
+fn session_feed_resets_on_reuse_and_can_disconnect_without_losing_analysis() {
+    use crate::extension::{channel, Interests};
+    let (tx, rx) = channel(
+        Interests {
+            sessions: true,
+            protocols: true,
+            findings: true,
+            ..Default::default()
+        },
+        1,
+    );
+    let mut a = Analyzer::with_events(10, AnalysisLevel::Standard, tx);
+    for (id, ts, session, packets) in [(1, 0, 1, 1), (2, 1, 1, 2), (3, 61 * SECOND, 3, 1)] {
+        let mut p = packet(id, ts, id == 2, Protocol::Udp);
+        p.parsed.dns.push(DnsMeta {
+            id: 1,
+            response: id == 2,
+            rcode: if id == 2 { 3 } else { 0 },
+            ..Default::default()
+        });
+        a.observe(&mut p);
+        let e = rx.try_recv().unwrap();
+        let s = e.session.unwrap();
+        assert_eq!((s.id, s.activity.total.packets), (session, packets));
+        assert!(e.metadata.is_none());
+        assert_eq!(e.finding.is_some(), id == 2);
+        assert_eq!(
+            e.protocol.unwrap().dns[0].response_ns,
+            (id == 2).then_some(1)
+        );
+    }
+    drop(rx);
+    a.observe(&mut packet(4, 62 * SECOND, false, Protocol::Udp));
+    assert_eq!(a.snapshot(0, 1).flows[0].activity.total.packets, 4);
+}
+#[test]
 fn fills_holes_across_wrap_without_mistaking_them_for_retries() {
     let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     segment(&mut a, 1, false, u32::MAX - 9, 8, 0, 0);

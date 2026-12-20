@@ -1,5 +1,8 @@
 //! Read-only inputs for local analysis consumers. No packet or UI back-references,
 //! free-form summaries, host names, or automatic raw-byte access.
+mod feed;
+pub use feed::{channel, Event, Interests, Publisher, Subscription};
+
 use crate::{
     flow::{Activity, Counters, Directions, Snapshot, Traffic},
     model::{Analysis, Checksum, Direction, DnsMeta, Packet, Protocol, StreamInfo, VlanStack},
