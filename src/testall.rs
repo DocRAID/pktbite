@@ -57,7 +57,10 @@ pub fn run() -> io::Result<()> {
             || p.parsed.problem.is_some()
             || p.frame.direction != Direction::Outbound
             || p.analysis.session != 1
-            || p.parsed.dns.is_none_or(|d| d.id != 0x1234 || d.response)
+            || p.parsed
+                .dns
+                .first()
+                .is_none_or(|d| d.id != 0x1234 || d.response)
             || !p.parsed.info.contains("example.org")
             || !parse::layers(&p).iter().any(|l| l.name == "DNS")
         {

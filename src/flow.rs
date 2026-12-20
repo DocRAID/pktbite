@@ -116,11 +116,11 @@ impl Counters {
         self.zero_windows += u64::from(a.zero_window);
         self.resets += u64::from(finding.reset);
         self.rtt.add(a.rtt_ns);
-        if let Some(dns) = p.parsed.dns {
+        for dns in &p.parsed.dns {
             self.dns_queries += u64::from(!dns.response);
             self.dns_responses += u64::from(dns.response);
-            self.dns_errors += u64::from(finding.rcode != 0);
-            self.dns_latency.add(a.dns_ns);
+            self.dns_errors += u64::from(dns.response && dns.rcode != 0);
+            self.dns_latency.add(dns.response_ns);
         }
         self.problems += u64::from(finding.problem);
         self.truncated += u64::from(finding.truncated);
@@ -141,7 +141,7 @@ pub struct Finding {
     out_of_order: bool,
     duplicate_ack: bool,
     zero_window: bool,
-    rcode: u8,
+    rcode: u16,
 }
 
 impl Finding {
@@ -156,7 +156,12 @@ impl Finding {
             out_of_order: p.analysis.out_of_order,
             duplicate_ack: p.analysis.duplicate_ack,
             zero_window: p.analysis.zero_window,
-            rcode: p.parsed.dns.filter(|d| d.response).map_or(0, |d| d.rcode),
+            rcode: p
+                .parsed
+                .dns
+                .iter()
+                .find(|d| d.response && d.rcode != 0)
+                .map_or(0, |d| d.rcode),
         }
     }
 
@@ -234,7 +239,9 @@ impl Activity {
             self.rx.add(bytes);
         }
         self.rtt.add(p.analysis.rtt_ns);
-        self.dns_latency.add(p.analysis.dns_ns);
+        for dns in &p.parsed.dns {
+            self.dns_latency.add(dns.response_ns);
+        }
         self.findings += u64::from(warning);
         self.last_id = p.frame.id;
     }
@@ -355,8 +362,9 @@ impl Flow {
                 .get_or_insert_with(Box::default)
                 .observe(side, t, now, &mut p.analysis);
         }
-        if let Some(d) = parsed.dns {
-            p.analysis.dns_ns = self.dns(side, d, now);
+        for d in &mut p.parsed.dns {
+            d.response_ns = self.dns(side, *d, now);
+            p.analysis.dns_ns = p.analysis.dns_ns.or(d.response_ns);
         }
     }
 

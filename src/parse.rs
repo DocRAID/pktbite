@@ -54,7 +54,25 @@ pub fn decode(frame: Frame, level: AnalysisLevel) -> Packet {
 }
 
 pub fn layers(packet: &Packet) -> Vec<Layer> {
-    Parser::<true>::walk(&packet.frame, AnalysisLevel::Deep).layers
+    let mut layers = Parser::<true>::walk(&packet.frame, AnalysisLevel::Deep).layers;
+    let mut messages = packet.parsed.dns.iter();
+    for layer in &mut layers {
+        if matches!(layer.name.as_str(), "DNS" | "LLMNR" | "mDNS")
+            && layer
+                .fields
+                .iter()
+                .any(|field| field.name == "Response code")
+        {
+            if let Some(ns) = messages.next().and_then(|m| m.response_ns) {
+                layer.fields.push(Field {
+                    name: "DNS response time (ns)",
+                    range: 0..0,
+                    value: ns.to_string(),
+                });
+            }
+        }
+    }
+    layers
 }
 
 struct Parser<'a, const DETAIL: bool> {

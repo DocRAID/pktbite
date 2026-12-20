@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod notes;
+
 const PAGE: usize = 65_536;
 const CACHE_PACKETS: usize = 512;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -32,6 +34,7 @@ struct Location {
     timestamp_missing: bool,
     direction: Direction,
     analysis: Analysis,
+    note: Option<u64>,
 }
 
 // Fixed-size private scratch records allow direct lookup in O(1). Presence bits
@@ -45,14 +48,15 @@ impl Location {
             | (u8::from(a.zero_window) << 3)
             | (u8::from(a.rtt_ns.is_some()) << 4)
             | (u8::from(a.dns_ns.is_some()) << 5)
-            | (u8::from(self.timestamp_missing) << 6);
+            | (u8::from(self.timestamp_missing) << 6)
+            | (u8::from(self.note.is_some()) << 7);
         let mut row = [0; INDEX_SIZE];
         for (chunk, value) in row.as_chunks_mut::<8>().0.iter_mut().zip([
             self.offset,
             self.ts_ns,
             a.session,
             a.rtt_ns.unwrap_or(0),
-            a.dns_ns.unwrap_or(0),
+            self.note.or(a.dns_ns).unwrap_or(0),
         ]) {
             *chunk = value.to_ne_bytes();
         }
@@ -77,6 +81,7 @@ impl Location {
             offset: long(0),
             ts_ns: long(8),
             timestamp_missing: flags & 64 != 0,
+            note: (flags & 128 != 0).then(|| long(32)),
             interface: word(40),
             captured: word(44),
             original: word(48),
@@ -93,7 +98,7 @@ impl Location {
                 out_of_order: flags & 4 != 0,
                 zero_window: flags & 8 != 0,
                 rtt_ns: (flags & 16 != 0).then(|| long(24)),
-                dns_ns: (flags & 32 != 0).then(|| long(32)),
+                dns_ns: (flags & (32 | 128) == 32).then(|| long(32)),
             },
         }
     }
@@ -206,6 +211,7 @@ pub struct Offline {
     source_len: u64,
     modified: Option<SystemTime>,
     index: Index,
+    notes: notes::Notes,
     names: HashMap<(Arc<str>, u32), u32>,
     interfaces: Vec<(Arc<str>, u32)>,
     local: Vec<IpAddr>,
@@ -233,6 +239,7 @@ impl Offline {
             source_len: meta.len(),
             modified: meta.modified().ok(),
             index: Index::default(),
+            notes: notes::Notes::default(),
             names: HashMap::new(),
             interfaces: Vec::new(),
             local,
@@ -300,6 +307,7 @@ impl Offline {
                 captured: p.frame.data.len() as u32,
                 direction: p.frame.direction,
                 analysis: p.analysis,
+                note: self.notes.store(&p)?,
             };
             self.index.push(row.encode())?;
             self.progress = offset + p.frame.data.len() as u64;
@@ -330,6 +338,7 @@ impl Offline {
             self.level(),
         );
         p.analysis = loc.analysis;
+        self.notes.restore(loc.note, &mut p)?;
         Ok(p)
     }
 
@@ -375,6 +384,7 @@ mod tests {
                 .push(
                     Location {
                         offset: i * 100,
+                        note: None,
                         interface: 1,
                         captured: 99,
                         original: 120,

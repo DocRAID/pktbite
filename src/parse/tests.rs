@@ -101,7 +101,7 @@ fn analysis_levels_leave_frame_bytes_untouched_and_gate_work() {
             p.parsed.dst_port.is_some(),
             level >= AnalysisLevel::Lightweight
         );
-        assert_eq!(p.parsed.dns.is_some(), level >= AnalysisLevel::Standard);
+        assert_eq!(!p.parsed.dns.is_empty(), level >= AnalysisLevel::Standard);
         assert_eq!(
             p.analysis.session,
             u64::from(level >= AnalysisLevel::Standard)
@@ -272,7 +272,7 @@ const DNS: &[u8] = b"\x12\x34\x81\x80\0\x01\0\x01\0\0\0\0\x03www\x07example\x03o
 fn compressed_dns_spans_cover_encoded_pointer_not_target() {
     let p = frame(101, &udp(5353, DNS));
     assert_eq!(p.parsed.application, Some("mDNS"));
-    assert_eq!(p.parsed.dns.unwrap().id, 0x1234);
+    assert_eq!(p.parsed.dns[0].id, 0x1234);
     let name = field(&p, "Answer");
     assert_eq!(name.value, "www.example.org");
     assert_eq!(&p.frame.data[name.range], &[0xc0, 12]);
@@ -281,10 +281,10 @@ fn compressed_dns_spans_cover_encoded_pointer_not_target() {
     stream.extend_from_slice(DNS);
     let dns = frame(101, &tcp(53, &stream));
     assert_eq!(field(&dns, "Question").range, 54..71);
-    assert!(dns.parsed.dns.unwrap().response);
+    assert!(dns.parsed.dns[0].response);
     assert_eq!(dns.payload(), stream);
     let partial = frame(101, &tcp(53, &stream[..10]));
-    assert!(partial.parsed.dns.is_none() && partial.parsed.problem.is_none());
+    assert!(partial.parsed.dns.is_empty() && partial.parsed.problem.is_none());
 }
 
 #[test]

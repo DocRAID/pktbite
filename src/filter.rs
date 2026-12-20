@@ -83,13 +83,18 @@ impl Expr {
                 terms.iter().map(Self::minimum).max().unwrap_or(Capture)
             }
             Self::Not(expr) => expr.minimum(),
-            Self::Term(_, Test::Flag(Flag::Checksum, _)) => Deep,
+            Self::Term(_, Test::Flag(Flag::Checksum, ..)) => Deep,
             Self::Term(Scope::Application(_), _)
             | Self::Term(_, Test::Text(Text::App, ..))
             | Self::Term(
                 _,
                 Test::Number(
-                    Number::Stream | Number::Rtt | Number::DnsId | Number::DnsTime | Number::Rcode,
+                    Number::Stream
+                    | Number::Rtt
+                    | Number::DnsId
+                    | Number::DnsTime
+                    | Number::Opcode
+                    | Number::Rcode,
                     _,
                 ),
             )
@@ -102,7 +107,7 @@ impl Expr {
                     | Flag::DuplicateAck
                     | Flag::DnsResponse
                     | Flag::DnsQuery,
-                    _,
+                    ..,
                 ),
             ) => Standard,
             Self::Term(
@@ -147,7 +152,7 @@ impl Scope {
                 p.protocol == Protocol::Ipv6 || p.src.or(p.dst).is_some_and(|ip| ip.is_ipv6())
             }
             Self::Application(app) => {
-                (app == "DNS" && p.dns.is_some())
+                (app == "DNS" && !p.dns.is_empty())
                     || p.application
                         .is_some_and(|label| label.eq_ignore_ascii_case(app))
             }
@@ -234,31 +239,34 @@ enum Number {
     TcpLen,
     Rtt,
     DnsId,
+    Opcode,
     Rcode,
     DnsTime,
 }
 
 impl Number {
-    fn get(self, p: &Packet) -> Option<u64> {
+    fn matches(self, p: &Packet, cmp: Option<(Op, u64)>) -> bool {
         let d = &p.parsed;
-        Some(match self {
-            Self::Id => p.frame.id,
-            Self::WireLen => p.frame.original_len.into(),
-            Self::CapLen => p.frame.data.len() as u64,
-            Self::PayloadLen => p.payload().len() as u64,
-            Self::Vlan => return None, // multi-valued; matched separately
-            Self::InterfaceIndex => d.if_index?.into(),
-            Self::Stream => return (p.analysis.session != 0).then_some(p.analysis.session),
-            Self::TcpFlags => d.tcp_flags()?.into(),
-            Self::Seq => d.tcp_seq()?.into(),
-            Self::Ack => d.tcp_ack()?.into(),
-            Self::Window => d.tcp?.window.into(),
-            Self::TcpLen => d.tcp?.payload_len.into(),
-            Self::Rtt => p.analysis.rtt_ns?,
-            Self::DnsId => d.dns?.id.into(),
-            Self::Rcode => d.dns?.rcode.into(),
-            Self::DnsTime => p.analysis.dns_ns?,
-        })
+        let value = match self {
+            Self::Vlan => return any_number(d.vlans.ids().iter().copied().map(u64::from), cmp),
+            Self::DnsId => return any_number(d.dns.iter().map(|m| u64::from(m.id)), cmp),
+            Self::Rcode => return any_number(d.dns.iter().map(|m| u64::from(m.rcode)), cmp),
+            Self::Opcode => return any_number(d.dns.iter().map(|m| u64::from(m.opcode)), cmp),
+            Self::DnsTime => return any_number(d.dns.iter().filter_map(|m| m.response_ns), cmp),
+            Self::Id => Some(p.frame.id),
+            Self::WireLen => Some(p.frame.original_len.into()),
+            Self::CapLen => Some(p.frame.data.len() as u64),
+            Self::PayloadLen => Some(p.payload().len() as u64),
+            Self::InterfaceIndex => d.if_index.map(u64::from),
+            Self::Stream => (p.analysis.session != 0).then_some(p.analysis.session),
+            Self::TcpFlags => d.tcp_flags().map(u64::from),
+            Self::Seq => d.tcp_seq().map(u64::from),
+            Self::Ack => d.tcp_ack().map(u64::from),
+            Self::Window => d.tcp.map(|t| t.window.into()),
+            Self::TcpLen => d.tcp.map(|t| t.payload_len.into()),
+            Self::Rtt => p.analysis.rtt_ns,
+        };
+        value.is_some_and(|v| cmp.is_none_or(|(op, expected)| op.number(v, expected)))
     }
 }
 
@@ -276,27 +284,41 @@ enum Flag {
 }
 
 impl Flag {
-    fn get(self, p: &Packet) -> Option<bool> {
-        Some(match self {
-            Self::Tcp(mask) => p.parsed.tcp_flags()? & mask != 0,
+    fn matches(self, p: &Packet, op: Op, expected: bool) -> bool {
+        let value = match self {
+            Self::Tcp(mask) => {
+                return p
+                    .parsed
+                    .tcp_flags()
+                    .is_some_and(|flags| (flags & mask != 0) == (expected == (op == Op::Eq)))
+            }
             Self::Retransmission => p.analysis.retransmission,
             Self::DuplicateAck => p.analysis.duplicate_ack,
             Self::OutOfOrder => p.analysis.out_of_order,
             Self::ZeroWindow => p.analysis.zero_window,
-            Self::DnsResponse => p.parsed.dns?.response,
-            Self::DnsQuery => !p.parsed.dns?.response,
+            Self::DnsResponse | Self::DnsQuery => {
+                let response = matches!(self, Self::DnsResponse);
+                return any_number(
+                    p.parsed
+                        .dns
+                        .iter()
+                        .map(|m| u64::from(m.response == response)),
+                    Some((op, u64::from(expected))),
+                );
+            }
             Self::Checksum => {
                 let parsed = &p.parsed;
                 if !parsed.suspect_checksum()
                     && ![parsed.network_checksum, parsed.transport_checksum]
                         .contains(&Some(Checksum::Correct))
                 {
-                    return None;
+                    return false;
                 }
                 parsed.suspect_checksum()
             }
             Self::Problem => p.parsed.problem.is_some(),
-        })
+        };
+        value == (expected == (op == Op::Eq))
     }
 }
 
@@ -318,7 +340,7 @@ enum Test {
     Address(Side, Op, IpAddr),
     Port(Side, Op, u16),
     Number(Number, Option<(Op, u64)>),
-    Flag(Flag, bool),
+    Flag(Flag, Op, bool),
     Text(Text, Op, String),
 }
 
@@ -345,13 +367,8 @@ impl Test {
             Self::Port(side, op, port) => side.matches(d.src_port, d.dst_port, op, |v| {
                 op.number(v.into(), port.into())
             }),
-            Self::Number(Number::Vlan, cmp) => {
-                any_number(d.vlans.ids().iter().copied().map(u64::from), cmp)
-            }
-            Self::Number(field, cmp) => field
-                .get(p)
-                .is_some_and(|v| cmp.is_none_or(|(op, value)| op.number(v, value))),
-            Self::Flag(flag, value) => flag.get(p) == Some(value),
+            Self::Number(field, cmp) => field.matches(p, cmp),
+            Self::Flag(flag, op, value) => flag.matches(p, op, value),
             Self::Text(field, op, ref s) => match field {
                 Text::Info => op.text(d.info.as_bytes(), s),
                 Text::Interface => op.text(p.frame.iface.as_bytes(), s),

@@ -117,18 +117,18 @@ fn untimed_segments_contribute_bytes_but_never_create_timing_samples() {
     assert_eq!(ack.analysis.session, 1);
     assert_eq!(ack.analysis.rtt_ns, None);
     let mut q = packet(3, 0, false, Protocol::Udp);
-    q.parsed.dns = Some(DnsMeta {
+    q.parsed.dns.push(DnsMeta {
         id: 2,
         response: false,
-        rcode: 0,
+        ..DnsMeta::default()
     });
     q.frame.timestamp_missing = true;
     a.observe(&mut q);
     let mut r = packet(4, 0, true, Protocol::Udp);
-    r.parsed.dns = Some(DnsMeta {
+    r.parsed.dns.push(DnsMeta {
         id: 2,
         response: true,
-        rcode: 0,
+        ..DnsMeta::default()
     });
     a.observe(&mut r);
     assert_eq!(r.analysis.dns_ns, None);
@@ -145,10 +145,10 @@ fn stale_dns_entries_cannot_evict_a_refreshed_query() {
     let mut a = Analyzer::new(1, AnalysisLevel::Standard);
     let mut exchange = |n, ts, id, response| {
         let mut p = packet(n, ts, response, Protocol::Udp);
-        p.parsed.dns = Some(DnsMeta {
+        p.parsed.dns.push(DnsMeta {
             id,
             response,
-            rcode: 0,
+            ..DnsMeta::default()
         });
         a.observe(&mut p);
         p.analysis.dns_ns
@@ -201,10 +201,10 @@ fn dns_pairs_by_direction_and_id_and_discards_ambiguous_times() {
     let mut a = Analyzer::new(4, AnalysisLevel::Standard);
     let mut dns = |id, ts, reverse, tx, response| {
         let mut p = packet(id, ts, reverse, Protocol::Udp);
-        p.parsed.dns = Some(DnsMeta {
+        p.parsed.dns.push(DnsMeta {
             id: tx,
             response,
-            rcode: 0,
+            ..DnsMeta::default()
         });
         a.observe(&mut p);
         p.analysis

@@ -5,7 +5,7 @@ use crate::{
     filter::DisplayFilter,
     flow,
     live::MAX_FLOWS,
-    model::{AnalysisLevel, Checksum, Packet},
+    model::{AnalysisLevel, Checksum, DnsMeta, Packet},
     pcap_io::{CaptureReader, Recording},
     staged::StagedFile,
 };
@@ -25,7 +25,7 @@ fn direction<S: serde::Serializer>(
 }
 
 #[derive(Serialize)]
-struct Summary<'a, V> {
+struct Summary<'a, V, D> {
     number: u64,
     timestamp_ns: Option<u64>,
     interface: &'a str,
@@ -56,13 +56,15 @@ struct Summary<'a, V> {
     zero_window: bool,
     rtt_ns: Option<u64>,
     dns_id: Option<u16>,
+    dns_rcode: Option<u16>,
     dns_response_ns: Option<u64>,
+    dns_messages: D,
     info: &'a str,
     expert: Option<String>,
 }
 
-impl<'a, V> Summary<'a, V> {
-    fn new(p: &'a Packet, vlan_stack: V) -> Self {
+impl<'a, V, D> Summary<'a, V, D> {
+    fn new(p: &'a Packet, vlan_stack: V, dns_messages: D) -> Self {
         let d = &p.parsed;
         let a = p.analysis;
         Self {
@@ -94,17 +96,23 @@ impl<'a, V> Summary<'a, V> {
             out_of_order: a.out_of_order,
             zero_window: a.zero_window,
             rtt_ns: a.rtt_ns,
-            dns_id: d.dns.map(|d| d.id),
-            dns_response_ns: a.dns_ns,
+            dns_id: d.dns.first().map(|m| m.id),
+            dns_rcode: d.dns.first().map(|m| m.rcode),
+            dns_response_ns: d.dns.first().and_then(|m| m.response_ns),
+            dns_messages,
             info: &d.info,
             expert: flow::expert(p),
         }
     }
 }
 
+fn summary(p: &Packet) -> Summary<'_, &[u16], &[DnsMeta]> {
+    Summary::new(p, p.parsed.vlans.ids(), &p.parsed.dns)
+}
+
 pub fn packet_text(packet: &Packet) -> io::Result<String> {
     use std::fmt::Write;
-    let mut text = serde_json::to_string_pretty(&Summary::new(packet, packet.parsed.vlans.ids()))?;
+    let mut text = serde_json::to_string_pretty(&summary(packet))?;
     text.reserve(packet.frame.data.len() * 3 + 1);
     for (index, byte) in packet.frame.data.iter().enumerate() {
         if index % 16 == 0 {
@@ -162,10 +170,17 @@ impl Exporter {
     pub fn write(&mut self, p: &Packet) -> io::Result<()> {
         match &mut self.output {
             Output::Capture(w) => w.write(&p.frame)?,
-            Output::Csv(w) => w.serialize(Summary::new(p, p.parsed.vlans.to_string()))?,
+            Output::Csv(w) => {
+                let messages = if p.parsed.dns.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&p.parsed.dns)?
+                };
+                w.serialize(Summary::new(p, p.parsed.vlans.to_string(), messages))?
+            }
             Output::Json(w) => {
                 w.write_all(if self.count == 0 { b"\n" } else { b",\n" })?;
-                serde_json::to_writer(w, &Summary::new(p, p.parsed.vlans.ids()))?;
+                serde_json::to_writer(w, &summary(p))?;
             }
         }
         self.count += 1;

@@ -162,11 +162,14 @@ impl TcpMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DnsMeta {
     pub id: u16,
     pub response: bool,
-    pub rcode: u8,
+    pub opcode: u8,
+    /// The 4 header bits plus the 8 extended bits from an EDNS OPT record.
+    pub rcode: u16,
+    pub response_ns: Option<u64>,
 }
 
 /// No heap allocation for untagged, VLAN or QinQ traffic. Ordering is
@@ -225,7 +228,7 @@ pub struct Parsed {
     pub tcp_prefix: Option<Box<TcpPrefix>>,
     pub network_checksum: Option<Checksum>,
     pub transport_checksum: Option<Checksum>,
-    pub dns: Option<DnsMeta>,
+    pub dns: Vec<DnsMeta>,
     pub info: String,
     /// Absolute, captured payload bytes only, excluding link padding and transport headers.
     pub payload: Range<usize>,

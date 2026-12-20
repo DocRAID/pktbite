@@ -1,4 +1,48 @@
 use super::*;
+#[cfg(test)]
+mod tests;
+
+pub(super) const MAX_MESSAGES: usize = 256;
+
+fn rcode_name(code: u16) -> &'static str {
+    match code {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        6 => "YXDOMAIN",
+        7 => "YXRRSET",
+        8 => "NXRRSET",
+        9 => "NOTAUTH",
+        10 => "NOTZONE",
+        16 => "BADVERS",
+        23 => "BADCOOKIE",
+        _ => "Error",
+    }
+}
+
+/// RFC 2136: a prerequisite can refer to an RRset without supplying a value.
+/// The update section uses ANY for a set deletion and NONE for an individual RR.
+fn update_rule(
+    section: usize,
+    zone: u16,
+    class: u16,
+    ty: u16,
+    ttl: u32,
+    n: usize,
+) -> Result<bool, &'static str> {
+    let specific = !matches!(ty, 0 | 41 | 249..=255);
+    match (section, class) {
+        (1, 254 | 255) | (2, 255) if ttl == 0 && n == 0 && (specific || ty == 255) => Ok(true),
+        (1, c) if c == zone && ttl == 0 && specific => Ok(false),
+        (2, c) if c == zone && specific => Ok(false),
+        (2, 254) if ttl == 0 && specific => Ok(false),
+        (1, _) => Err("Invalid DNS UPDATE prerequisite"),
+        _ => Err("Invalid DNS UPDATE operation"),
+    }
+}
 
 /// The end of the encoded name (before following compression) determines the
 /// byte span. Each pointer must refer to a prior, non-overlapping suffix.
@@ -94,7 +138,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
     pub(super) fn dns(&mut self, label: &'static str, tcp: bool) {
         let Range { mut start, end } = self.p.payload.clone();
         self.p.application = Some(label);
-        for _ in 0..32 {
+        for _ in 0..MAX_MESSAGES {
             let mut size = end - start;
             if tcp {
                 if size < 2 {
@@ -117,10 +161,37 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             self.layer(label, start..start + size);
             self.dns_message(&self.data[start..start + size]);
             start += size;
-            if !tcp || start == end || self.p.problem.is_some() {
+            if !tcp || start == end {
                 return;
             }
         }
+        self.layer("DNS message limit", start..end);
+        self.bad("DNS message analysis limit reached", 0..0);
+    }
+
+    fn edns(&mut self, b: &[u8], header: usize, mut pos: usize, end: usize) -> bool {
+        self.field("Extended RCODE", header + 4..header + 5, b[header + 4]);
+        self.field("EDNS version", header + 5..header + 6, b[header + 5]);
+        self.field(
+            "DNSSEC OK",
+            header + 6..header + 7,
+            b[header + 6] & 128 != 0,
+        );
+        while pos < end {
+            if end - pos < 4 {
+                self.bad("Short EDNS option header", pos..end);
+                return false;
+            }
+            let stop = pos + 4 + usize::from(u16be(b, pos + 2));
+            if stop > end {
+                self.bad("Invalid EDNS option length", pos + 2..pos + 4);
+                return false;
+            }
+            self.field("EDNS option", pos..pos + 2, u16be(b, pos));
+            self.field("EDNS option length", pos + 2..pos + 4, stop - pos - 4);
+            pos = stop;
+        }
+        true
     }
 
     fn dns_message(&mut self, b: &[u8]) {
@@ -133,7 +204,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             "Truncated", 2..3, b[2] & 2 != 0;
             "Recursion desired", 2..3, b[2] & 1 != 0;
             "Recursion available", 3..4, b[3] & 128 != 0;
-            "Response code", 3..4, b[3] & 15;
+            "Header response code", 3..4, b[3] & 15;
             "Questions", 4..6, u16be(b,4);
             "Answers", 6..8, u16be(b,6);
             "Authority records", 8..10, u16be(b,8);
@@ -145,39 +216,27 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         let id = u16be(b, 0);
         let response = b[2] & 128 != 0;
-        let rcode = b[3] & 15;
-        let first = self.p.dns.is_none();
-        if first {
-            self.p.dns = Some(DnsMeta {
-                id,
-                response,
-                rcode,
-            });
-            self.p.info = String::with_capacity(64);
-            let action = if response { "Response" } else { "Query" };
-            let _ = write!(self.p.info, "{action} 0x{id:04x}");
-            if response {
-                let code = match rcode {
-                    0 => "NOERROR",
-                    1 => "FORMERR",
-                    2 => "SERVFAIL",
-                    3 => "NXDOMAIN",
-                    4 => "NOTIMP",
-                    5 => "REFUSED",
-                    _ => "Error",
-                };
-                let _ = write!(self.p.info, " {code} ({})", u16be(b, 6));
-            }
+        let opcode = (b[2] >> 3) & 15;
+        let update = opcode == 5 && !response;
+        let mut zone = 0;
+        if update && u16be(b, 4) != 1 {
+            self.bad("DNS UPDATE must specify one zone", 4..6);
+            return;
         }
+        let mut rcode = u16::from(b[3] & 15);
+        let mut opt = false;
+        let mut summary = None;
         let mut i = 12;
         let mut remaining = 512;
-        for (idx, section) in ["Question", "Answer", "Authority", "Additional"]
-            .into_iter()
-            .enumerate()
-        {
+        let sections = if update {
+            ["Zone", "Prerequisite", "Update", "Additional"]
+        } else {
+            ["Question", "Answer", "Authority", "Additional"]
+        };
+        for (idx, section) in sections.into_iter().enumerate() {
             for _ in 0..u16be(b, 4 + idx * 2) {
                 if remaining == 0 {
-                    self.field("Record display limit", i..b.len(), "First 512 records");
+                    self.bad("DNS record analysis limit reached", i..b.len());
                     return;
                 }
                 let name = Name { msg: b, start: i };
@@ -193,18 +252,30 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 }
                 let ty = u16be(b, j);
                 let kind = dns_type(ty);
-                if first && remaining == 512 {
-                    let _ = write!(self.p.info, " {kind} {name}");
+                if remaining == 512 {
+                    summary = Some((kind, name));
+                }
+                let class = u16be(b, j + 2);
+                if ty == 41 && (idx != 3 || opt || b[i] != 0) {
+                    self.bad("Invalid or duplicate EDNS OPT record", i..j + 2);
+                    return;
                 }
                 remaining -= 1;
                 self.field("Type", j..j + 2, format_args!("{kind} ({ty})"));
                 self.field(
                     if ty == 41 { "EDNS UDP size" } else { "Class" },
                     j + 2..j + 4,
-                    u16be(b, j + 2),
+                    class,
                 );
                 i = j + fixed;
                 if idx == 0 {
+                    if update {
+                        if ty != 6 || matches!(class, 0 | 254 | 255) {
+                            self.bad("Invalid DNS UPDATE zone type or class", j..i);
+                            return;
+                        }
+                        zone = class;
+                    }
                     continue;
                 }
                 self.field(
@@ -223,10 +294,34 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     return;
                 }
                 let end = i + n;
+                if update && matches!(idx, 1 | 2) {
+                    match update_rule(idx, zone, class, ty, u32be(b, j + 4), n) {
+                        Ok(true) => {
+                            self.field("RRset without RDATA", j + 8..i, true);
+                            i = end;
+                            continue;
+                        }
+                        Ok(false) => (),
+                        Err(message) => {
+                            self.bad(message, j..end);
+                            return;
+                        }
+                    }
+                }
                 match ty {
+                    41 => {
+                        if !self.edns(b, j, i, end) {
+                            return;
+                        }
+                        opt = true;
+                        rcode |= u16::from(b[j + 4]) << 4;
+                    }
                     1 if n == 4 => self.field("IPv4 address", i..end, ip4(b, i)),
                     28 if n == 16 => self.field("IPv6 address", i..end, ip6(b, i)),
-                    1 | 28 => self.bad("Invalid DNS address length", i..end),
+                    1 | 28 => {
+                        self.bad("Invalid DNS address length", i..end);
+                        return;
+                    }
                     2 | 5 | 12 | 15 | 33 => {
                         let offset = match ty {
                             15 => 2,
@@ -253,6 +348,35 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     _ => self.field("Record data (bytes)", i..end, n),
                 }
                 i = end;
+            }
+        }
+        self.field(
+            "Response code",
+            if opt { 0..0 } else { 3..4 },
+            format_args!("{rcode} ({})", rcode_name(rcode)),
+        );
+        self.p.dns.push(DnsMeta {
+            id,
+            response,
+            opcode,
+            rcode,
+            response_ns: None,
+        });
+        if self.p.info.len() < 512 {
+            if !self.p.info.is_empty() {
+                self.p.info.push_str("; ");
+            }
+            let action = match (response, opcode) {
+                (true, _) => "Response",
+                (_, 5) => "Update",
+                _ => "Query",
+            };
+            let _ = write!(self.p.info, "{action} 0x{id:04x}");
+            if response {
+                let _ = write!(self.p.info, " {} ({})", rcode_name(rcode), u16be(b, 6));
+            }
+            if let Some((kind, name)) = summary {
+                let _ = write!(self.p.info, " {kind} {name}");
             }
         }
     }

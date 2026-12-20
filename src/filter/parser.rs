@@ -270,7 +270,7 @@ impl<'a> Parser<'a> {
 
     fn flag(&mut self, name: &str, field: Flag) -> Result<Test, String> {
         if !matches!(self.next, Token::Compare(_)) {
-            return Ok(Test::Flag(field, true));
+            return Ok(Test::Flag(field, Op::Eq, true));
         }
         let op = self.operator(Op::Eq)?;
         if !matches!(op, Op::Eq | Op::Ne) {
@@ -284,7 +284,7 @@ impl<'a> Parser<'a> {
         } else {
             return Err(format!("Expected true, false, 1 or 0 for {name}"));
         };
-        Ok(Test::Flag(field, expected == (op == Op::Eq)))
+        Ok(Test::Flag(field, op, expected))
     }
 
     fn number(&mut self, name: &str, field: Number) -> Result<Test, String> {
@@ -308,8 +308,9 @@ impl<'a> Parser<'a> {
             let max = match field {
                 Number::Vlan => 4095,
                 Number::TcpFlags => 0x1ff,
+                Number::Opcode => 15,
                 Number::Window | Number::DnsId => u16::MAX.into(),
-                Number::Rcode => u8::MAX.into(),
+                Number::Rcode => 4095,
                 Number::Id | Number::Stream => u64::MAX,
                 _ => u32::MAX.into(),
             };
@@ -364,6 +365,7 @@ fn number_field(name: &str) -> Option<Number> {
         "tcp.len" => Number::TcpLen,
         "tcp.analysis.ack_rtt" | "tcp.rtt" | "tcp.rtt_ms" | "rtt" | "rtt_ms" => Number::Rtt,
         "dns.id" => Number::DnsId,
+        "dns.flags.opcode" | "dns.opcode" => Number::Opcode,
         "dns.flags.rcode" | "dns.rcode" => Number::Rcode,
         "dns.time" | "dns.ms" => Number::DnsTime,
         _ => return None,

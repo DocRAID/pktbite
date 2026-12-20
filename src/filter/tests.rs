@@ -113,10 +113,12 @@ fn dns_fields_match_only_decoded_dns() {
     let mut p = Packet::default();
     p.parsed.protocol = Protocol::Udp;
     p.parsed.application = Some("mDNS");
-    p.parsed.dns = Some(DnsMeta {
+    p.parsed.dns.push(DnsMeta {
         id: 12,
         response: true,
         rcode: 3,
+        response_ns: Some(120_000_000),
+        ..DnsMeta::default()
     });
     p.parsed.info = "Printer.local".into();
     p.analysis.dns_ns = Some(120_000_000);
