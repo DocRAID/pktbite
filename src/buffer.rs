@@ -97,11 +97,11 @@ impl PacketBuffer {
             .window
             .last_id()
             .is_none_or(|id| packet.frame.id == id + 1));
-        self.bytes += packet.frame.data.len();
+        self.bytes += packet.retained_bytes();
         self.window.push(packet);
         while self.window.len() > self.capacity || self.bytes > self.byte_limit {
             let old = self.window.pop();
-            self.bytes -= old.frame.data.len();
+            self.bytes -= old.retained_bytes();
             evicted.push(old);
         }
     }

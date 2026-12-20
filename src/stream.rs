@@ -56,9 +56,10 @@ struct Chunk {
 
 impl Chunk {
     fn new(p: &Packet, relative: Range<usize>) -> Self {
-        let base = p.parsed.payload.start;
+        let (storage, payload) = p.payload_storage();
+        let base = payload.start;
         Self {
-            frame: Arc::clone(&p.frame.data),
+            frame: Arc::clone(storage),
             payload: base + relative.start..base + relative.end,
             offset: 0,
         }
@@ -118,7 +119,7 @@ impl Half {
         if let Some((&pos, (_, prev))) = self.chunks.range(..=start).next_back() {
             cursor = cursor.max(pos + prev.payload.len() as i64);
         }
-        let mut charge = p.frame.data.len();
+        let mut charge = p.payload_storage().0.len();
         while cursor < limit {
             let (stop, resume) = self
                 .chunks
@@ -219,8 +220,9 @@ impl Data {
         }
         // The UDP length includes its eight-byte header. A zero length in
         // IPv6 jumbograms supplies no usable bound for the missing tail.
-        let start = p.parsed.payload.start;
-        if let Some(&[hi, lo]) = p.frame.data.get(start - 4..start - 2) {
+        let (storage, payload) = p.payload_storage();
+        let start = payload.start;
+        if let Some(&[hi, lo]) = storage.get(start - 4..start - 2) {
             let declared = usize::from(u16::from_be_bytes([hi, lo]));
             run.gap = declared.saturating_sub(8 + len) as u64;
         }
@@ -293,12 +295,12 @@ impl StreamBuilder {
             } else {
                 self.data.skipped[side] += 1;
             }
-        } else if p.parsed.payload.start < 8 {
+        } else if p.payload_storage().1.start < 8 {
             // Ports alone don't establish an empty UDP datagram. A decoded
             // one always has a payload offset past its eight-byte header.
             self.data.skipped[side] += 1;
         } else {
-            self.budget.reserve(p.frame.data.len())?;
+            self.budget.reserve(p.payload_storage().0.len())?;
             self.data.datagram(side, p);
         }
         Ok(())

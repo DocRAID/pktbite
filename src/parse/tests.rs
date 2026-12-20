@@ -268,6 +268,120 @@ fn fragments_and_extensions_never_invent_ports_from_noninitial_data() {
 
 const DNS: &[u8] = b"\x12\x34\x81\x80\0\x01\0\x01\0\0\0\0\x03www\x07example\x03org\0\0\x01\0\x01\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc0\0\x02\x01";
 
+fn fragment_pair(v6: bool) -> [Frame; 2] {
+    let ip = udp(53, DNS);
+    let fragment = |offset: usize, more: bool, data: &[u8]| {
+        let mut bytes = if v6 {
+            let mut b = vec![0; 48];
+            b[0] = 0x60;
+            b[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+            b[6] = 44;
+            b[23] = 1;
+            b[39] = 2;
+            b[40] = 17;
+            b[42..44].copy_from_slice(&((offset as u16) | u16::from(more)).to_be_bytes());
+            b[47] = 99;
+            b.extend_from_slice(data);
+            b
+        } else {
+            let mut b = ipv4(17, data);
+            b[5] = 99;
+            b[6] = u8::from(more) << 5;
+            b[7] = (offset / 8) as u8;
+            b
+        };
+        Frame {
+            original_len: bytes.len() as u32,
+            data: std::mem::take(&mut bytes).into(),
+            iface: "trace".into(),
+            linktype: 101,
+            ..Frame::default()
+        }
+    };
+    [
+        fragment(0, true, &ip[20..36]),
+        fragment(16, false, &ip[36..]),
+    ]
+}
+
+#[test]
+fn complete_ipv4_and_ipv6_datagrams_replay_without_fabricating_wire_bytes() {
+    use crate::{
+        filter::DisplayFilter, offline::Offline, pcap_io::Recording, stream::StreamBuilder,
+    };
+    for v6 in [false, true] {
+        for reversed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fragments.pcapng");
+            let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+            let mut pieces = fragment_pair(v6);
+            if reversed {
+                pieces.reverse();
+            }
+            for f in &pieces {
+                w.write(f).unwrap();
+            }
+            w.finish().unwrap();
+            let mut file = Offline::open(&path, vec![], AnalysisLevel::Deep).unwrap();
+            while file.loading() {
+                file.step(|_| {}).unwrap();
+            }
+            let p = file.packet(2).unwrap();
+            assert_eq!(p.frame.data, pieces[1].data);
+            assert_eq!(p.parsed.ip_reassembled_from(), Some(1));
+            assert!(
+                DisplayFilter::parse("ip.reassembled && dns.id == 0x1234 && udp.port == 53")
+                    .unwrap()
+                    .matches(&p)
+            );
+            assert_eq!(p.payload(), DNS);
+            assert_eq!(field(&p, "IPv4 address").range, 0..0);
+            assert_eq!(file.packet(1).unwrap().analysis.session, 0);
+            let s = file.snapshot(0);
+            assert_eq!(
+                (
+                    s.total.packets,
+                    s.counters.ip_reassembled,
+                    s.counters.dns_responses
+                ),
+                (2, 1, 1)
+            );
+            let mut builder = StreamBuilder::new(&p).unwrap();
+            builder.push(&p).unwrap();
+            let mut stream = builder.finish().unwrap();
+            let output = dir.path().join("datagram.raw");
+            let mut save = stream.start_save(&output).unwrap();
+            while save.step(&mut stream).unwrap().is_none() {
+                std::thread::yield_now();
+            }
+            assert_eq!(std::fs::read(output).unwrap(), DNS);
+        }
+    }
+}
+
+#[test]
+fn ip_fragments_cannot_cross_capture_interfaces_or_overlap() {
+    for v6 in [false, true] {
+        let mut analyzer = crate::flow::Analyzer::new(8, AnalysisLevel::Deep);
+        let [mut head, mut tail] = fragment_pair(v6);
+        head.id = 1;
+        tail.id = 2;
+        tail.iface = "elsewhere".into();
+        assert!(analyzer.process(head.clone(), &[]).parsed.dns.is_empty());
+        assert!(analyzer.process(tail.clone(), &[]).parsed.dns.is_empty());
+        tail.id = 3;
+        tail.iface = head.iface;
+        let bytes = std::sync::Arc::make_mut(&mut tail.data);
+        if v6 {
+            bytes[43] = 8;
+        } else {
+            bytes[7] = 1;
+        }
+        let p = analyzer.process(tail, &[]);
+        assert!(p.parsed.problem.unwrap().contains("Overlapping"));
+        assert!(p.parsed.dns.is_empty());
+    }
+}
 #[test]
 fn compressed_dns_spans_cover_encoded_pointer_not_target() {
     let p = frame(101, &udp(5353, DNS));

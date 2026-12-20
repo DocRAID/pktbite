@@ -189,7 +189,7 @@ struct Cache {
 
 impl Cache {
     fn insert(&mut self, p: Arc<Packet>) {
-        let bytes = p.frame.data.len();
+        let bytes = p.retained_bytes();
         if bytes > CACHE_BYTES {
             return;
         }
@@ -197,7 +197,7 @@ impl Cache {
             let Some(first) = self.order.pop_front() else {
                 break;
             };
-            self.bytes -= self.entries.remove(&first).unwrap().frame.data.len();
+            self.bytes -= self.entries.remove(&first).unwrap().retained_bytes();
         }
         self.bytes += bytes;
         self.order.push_back(p.frame.id);

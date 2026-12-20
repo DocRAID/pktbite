@@ -53,8 +53,96 @@ pub fn decode(frame: Frame, level: AnalysisLevel) -> Packet {
     }
 }
 
+fn datagram_parser<'a, const DETAIL: bool>(
+    d: &Parsed,
+    bytes: &'a [u8],
+    pseudo_known: bool,
+) -> Parser<'a, DETAIL> {
+    let ipv6 = d.src.is_some_and(|ip| ip.is_ipv6());
+    let next = d.fragment.as_ref().unwrap().next;
+    let mut parser = Parser {
+        data: bytes,
+        p: Parsed {
+            src: d.src,
+            dst: d.dst,
+            protocol: if ipv6 { Protocol::Ipv6 } else { Protocol::Ipv4 },
+            ..Parsed::default()
+        },
+        layers: Vec::new(),
+        level: AnalysisLevel::Deep,
+    };
+    parser.extensions(
+        network::Segment {
+            start: 0,
+            end: bytes.len(),
+            declared: bytes.len(),
+            more: false,
+            pseudo_known,
+        },
+        next,
+        ipv6,
+        true,
+    );
+    parser
+}
+
+pub(crate) fn attach_datagram(
+    packet: &mut Packet,
+    first: u64,
+    bytes: std::sync::Arc<[u8]>,
+    pseudo_known: bool,
+) {
+    let d = &mut packet.parsed;
+    let decoded = datagram_parser::<false>(d, &bytes, pseudo_known).p;
+    d.src_port = decoded.src_port;
+    d.dst_port = decoded.dst_port;
+    d.tcp = decoded.tcp;
+    d.tcp_prefix = decoded.tcp_prefix;
+    d.transport_checksum = decoded.transport_checksum;
+    d.protocol = decoded.protocol;
+    d.application = decoded.application;
+    d.dns = decoded.dns;
+    d.info = decoded.info;
+    d.problem = d.problem.take().or(decoded.problem);
+    let f = d.fragment.as_mut().unwrap();
+    f.pseudo_known = pseudo_known;
+    f.complete = Some(Datagram {
+        first,
+        bytes,
+        payload: decoded.payload,
+    });
+}
+
 pub fn layers(packet: &Packet) -> Vec<Layer> {
     let mut layers = Parser::<true>::walk(&packet.frame, AnalysisLevel::Deep).layers;
+    if let Some(ip) = packet.parsed.datagram() {
+        let d = &packet.parsed;
+        let pseudo_known = d.fragment.as_ref().unwrap().pseudo_known;
+        let logical = datagram_parser::<true>(d, &ip.bytes, pseudo_known);
+        layers.push(Layer {
+            name: "Reassembled IP datagram".into(),
+            range: 0..0,
+            fields: vec![
+                Field {
+                    name: "First fragment frame",
+                    value: ip.first.to_string(),
+                    range: 0..0,
+                },
+                Field {
+                    name: "Reassembled bytes",
+                    value: ip.bytes.len().to_string(),
+                    range: 0..0,
+                },
+            ],
+        });
+        for mut layer in logical.layers {
+            layer.range = 0..0;
+            for f in &mut layer.fields {
+                f.range = 0..0;
+            }
+            layers.push(layer);
+        }
+    }
     let mut messages = packet.parsed.dns.iter();
     for layer in &mut layers {
         if matches!(layer.name.as_str(), "DNS" | "LLMNR" | "mDNS")

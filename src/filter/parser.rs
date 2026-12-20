@@ -209,9 +209,11 @@ impl<'a> Parser<'a> {
                     self.number(name, field)?
                 } else if let Some(field) = flag_field(name) {
                     let scope = match field {
-                        Flag::Problem | Flag::Checksum | Flag::DnsResponse | Flag::DnsQuery => {
-                            Scope::Any
-                        }
+                        Flag::Problem
+                        | Flag::Reassembled
+                        | Flag::Checksum
+                        | Flag::DnsResponse
+                        | Flag::DnsQuery => Scope::Any,
                         _ => Scope::Transport(Protocol::Tcp),
                     };
                     return Ok(Expr::Term(scope, self.flag(name, field)?));
@@ -394,6 +396,7 @@ fn flag_field(name: &str) -> Option<Flag> {
         "dns.flags.response" | "dns.response" => Flag::DnsResponse,
         "dns.query" => Flag::DnsQuery,
         "checksum.suspect" => Flag::Checksum,
+        "ip.reassembled" => Flag::Reassembled,
         "malformed" | "problem" => Flag::Problem,
         _ => return None,
     })

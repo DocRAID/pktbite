@@ -1,5 +1,7 @@
 //! Passive analysis. Totals cover the complete capture, even after a tuple,
 //! endpoint, interface or finding leaves its bounded working set.
+mod datagrams;
+mod fragments;
 mod table;
 mod tcp;
 #[cfg(test)]
@@ -101,6 +103,7 @@ pub struct Counters {
     pub problems: u64,
     pub truncated: u64,
     pub suspect_checksums: u64,
+    pub ip_reassembled: u64,
     pub findings: u64,
 }
 
@@ -125,6 +128,7 @@ impl Counters {
         self.problems += u64::from(finding.problem);
         self.truncated += u64::from(finding.truncated);
         self.suspect_checksums += u64::from(finding.checksum);
+        self.ip_reassembled += u64::from(p.parsed.datagram().is_some());
         self.findings += u64::from(warning);
     }
 }
@@ -411,6 +415,7 @@ pub struct Analyzer {
     directions: Directions,
     counters: Counters,
     flows: Table<FlowKey, Flow>,
+    fragments: fragments::Fragments,
     endpoints: Table<IpAddr, Activity>,
     interfaces: Table<(Arc<str>, Option<u32>), InterfaceStats>,
     finding_capacity: usize,
@@ -429,6 +434,7 @@ impl Analyzer {
             directions: Directions::default(),
             counters: Counters::default(),
             flows: Table::new(capacity),
+            fragments: fragments::Fragments::new(capacity),
             endpoints: Table::new(capacity.saturating_mul(2)),
             interfaces: Table::new(capacity.min(256)),
             finding_capacity: capacity.min(1024),
@@ -479,7 +485,8 @@ impl Analyzer {
                 u64::from(p.frame.data.len() < p.frame.original_len as usize);
             return;
         }
-        let current = p.flow_key().and_then(|key| {
+        let ready = self.level != AnalysisLevel::Deep || self.fragments.accept(p);
+        let current = ready.then(|| p.flow_key()).flatten().and_then(|key| {
             let side = usize::from(p.parsed.source() != Some(key.a));
             let flow = self.flows.touch(&key)?;
             flow.analyze(p, side);

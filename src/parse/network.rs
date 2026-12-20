@@ -99,10 +99,13 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             more,
             pseudo_known,
         };
+        if self.level == AnalysisLevel::Deep && !DETAIL && (offset != 0 || more) {
+            self.record_fragment(seg, offset, b[9], u16be(b, 4).into(), size);
+        }
         if offset != 0 {
             self.fragment(seg, offset, b[9]);
         } else {
-            self.extensions(seg, b[9], false);
+            self.extensions(seg, b[9], false, false);
         }
         self.trailer(end);
     }
@@ -157,12 +160,19 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             },
             b[6],
             true,
+            false,
         );
         self.trailer(end);
     }
 
-    fn extensions(&mut self, mut seg: Segment, mut next: u8, v6: bool) {
-        let mut saw_fragment = false;
+    pub(super) fn extensions(
+        &mut self,
+        mut seg: Segment,
+        mut next: u8,
+        v6: bool,
+        mut saw_fragment: bool,
+    ) {
+        let unfragmentable_start = seg.start;
         let jumbo = seg.declared > 65535;
         for _ in 0..32 {
             let name = match next {
@@ -230,6 +240,15 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                         return;
                     }
                     saw_fragment = true;
+                    if self.level == AnalysisLevel::Deep && !DETAIL && (offset != 0 || seg.more) {
+                        self.record_fragment(
+                            seg,
+                            offset,
+                            b[0],
+                            u32be(b, 4),
+                            seg.start - 8 - unfragmentable_start,
+                        );
+                    }
                     if seg.more && seg.declared % 8 != 0 {
                         self.bad("Unaligned IPv6 fragment", 2..4);
                     }
@@ -293,6 +312,27 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             next = b[0];
         }
         self.bad("Excessive IP extension nesting", 0..1);
+    }
+
+    fn record_fragment(
+        &mut self,
+        seg: Segment,
+        offset: usize,
+        next: u8,
+        id: u32,
+        prefix_len: usize,
+    ) {
+        self.p.fragment = Some(Box::new(IpFragment {
+            id,
+            next,
+            offset,
+            more: seg.more,
+            declared: seg.declared,
+            bytes: seg.start..seg.end,
+            pseudo_known: seg.pseudo_known,
+            prefix_len,
+            complete: None,
+        }));
     }
 
     fn fragment(&mut self, seg: Segment, offset: usize, next: u8) {

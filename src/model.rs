@@ -213,6 +213,26 @@ pub struct TcpPrefix {
     pub flags: Option<u16>,
 }
 
+#[derive(Debug, Clone)]
+pub struct IpFragment {
+    pub id: u32,
+    pub next: u8,
+    pub offset: usize,
+    pub more: bool,
+    pub declared: usize,
+    pub bytes: Range<usize>,
+    pub(crate) pseudo_known: bool,
+    pub(crate) prefix_len: usize,
+    pub(crate) complete: Option<Datagram>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Datagram {
+    pub first: u64,
+    pub bytes: Arc<[u8]>,
+    pub payload: Range<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
     pub protocol: Protocol,
@@ -226,6 +246,7 @@ pub struct Parsed {
     pub tcp: Option<TcpMeta>,
     /// Header fields captured before the window; never sufficient to infer sequence extent.
     pub tcp_prefix: Option<Box<TcpPrefix>>,
+    pub fragment: Option<Box<IpFragment>>,
     pub network_checksum: Option<Checksum>,
     pub transport_checksum: Option<Checksum>,
     pub dns: Vec<DnsMeta>,
@@ -236,6 +257,13 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    pub(crate) fn datagram(&self) -> Option<&Datagram> {
+        self.fragment.as_ref()?.complete.as_ref()
+    }
+    pub fn ip_reassembled_from(&self) -> Option<u64> {
+        Some(self.datagram()?.first)
+    }
+
     pub fn tcp_seq(&self) -> Option<u32> {
         self.tcp
             .map(|t| t.seq)
@@ -354,11 +382,26 @@ impl Packet {
         pair == (Some(key.a), Some(key.b)) || pair == (Some(key.b), Some(key.a))
     }
 
+    /// Addressing for logical transport data is separate from captured-frame
+    /// field spans. A completed IP datagram never replaces frame.data.
+    pub(crate) fn payload_storage(&self) -> (&Arc<[u8]>, Range<usize>) {
+        match self.parsed.datagram() {
+            Some(d) => (&d.bytes, d.payload.clone()),
+            None => (&self.frame.data, self.parsed.payload.clone()),
+        }
+    }
+
     pub fn payload(&self) -> &[u8] {
-        self.frame
-            .data
-            .get(self.parsed.payload.clone())
-            .unwrap_or_default()
+        let (data, range) = self.payload_storage();
+        data.get(range).unwrap_or_default()
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.frame.data.len()
+            + self.parsed.datagram().map_or(0, |d| d.bytes.len())
+            + self.parsed.dns.capacity() * std::mem::size_of::<DnsMeta>()
+            + self.parsed.info.capacity()
+            + self.parsed.problem.as_ref().map_or(0, String::capacity)
     }
 }
 
