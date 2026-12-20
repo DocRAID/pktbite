@@ -1,0 +1,305 @@
+//! Incremental framing on one direction of an already ordered TCP session.
+//! Borrow whole records; retain only an incomplete prefix. Never join over a
+//! sequence hole or retain a body after the application line has ended.
+use super::{app::tls::Handshakes, dns::MAX_MESSAGES, *};
+
+const MAX_LINE: usize = 8192;
+const MAX_RECORD: usize = 18432;
+
+#[derive(Default)]
+pub(crate) struct Decoder {
+    kind: Option<MessageKind>,
+    pending: Vec<u8>,
+    start: u64,
+    handshakes: Handshakes,
+    hello_start: Option<u64>,
+}
+
+/// All messages completed while accepting one frame, including any pieces
+/// that were queued before the gap closed.
+#[derive(Default)]
+pub(crate) struct Messages {
+    parsed: Parsed,
+    first: Option<u64>,
+    count: usize,
+    kind: Option<MessageKind>,
+}
+
+impl Messages {
+    fn include(&mut self, kind: MessageKind, first: u64) {
+        self.kind = Some(kind);
+        self.first = Some(self.first.map_or(first, |id| first.min(id)));
+    }
+
+    pub(crate) fn apply(mut self, p: &mut Packet) {
+        let Some(kind) = self.kind else { return };
+        let first = self.first.unwrap();
+        let d = &mut p.parsed;
+        let complete = self.count != 0;
+        // Standalone messages already have their precise wire-backed fields.
+        if first == p.frame.id
+            && complete
+            && self.parsed.dns == d.dns
+            && self.parsed.info == d.info
+            && self.parsed.problem == d.problem
+        {
+            return;
+        }
+        if self.parsed.info.is_empty() {
+            self.parsed.info = format!("{} segment (incomplete)", kind.label().unwrap_or("TCP"));
+        }
+        d.replace_application(
+            StreamInfo {
+                first,
+                kind,
+                complete,
+            },
+            self.parsed.info,
+            self.parsed.problem,
+            self.parsed.dns,
+        );
+    }
+
+    pub(crate) fn unavailable(p: &mut Packet, reason: &'static str, error: bool) {
+        let kind = match p.parsed.application {
+            Some("DNS") => MessageKind::Dns,
+            Some("LLMNR") => MessageKind::Llmnr,
+            _ => MessageKind::Unknown,
+        };
+        p.parsed.replace_application(
+            StreamInfo {
+                first: p.frame.id,
+                kind,
+                complete: false,
+            },
+            reason.into(),
+            error.then(|| reason.into()),
+            Vec::new(),
+        );
+    }
+}
+
+pub(super) fn layers(packet: &Packet, stream: StreamInfo, layers: &mut Vec<Layer>) {
+    let d = &packet.parsed;
+    if d.datagram().is_none() && !d.payload.is_empty() {
+        layers.push(Layer {
+            name: "TCP segment data".into(),
+            range: d.payload.clone(),
+            fields: Vec::new(),
+        });
+    }
+    let synthetic = |name, value| Field {
+        name,
+        value,
+        range: 0..0,
+    };
+    let mut fields = vec![
+        synthetic("First contributing frame", stream.first.to_string()),
+        synthetic("Summary", d.info.clone()),
+    ];
+    if stream.kind == MessageKind::Tls {
+        if let Some((_, sni)) = d.info.split_once(" SNI=") {
+            fields.push(synthetic("Server name (SNI)", sni.to_string()));
+        }
+    }
+    layers.push(Layer {
+        name: if packet.tcp_reassembled_from().is_some() {
+            "Reassembled TCP messages"
+        } else {
+            "TCP message state"
+        }
+        .into(),
+        range: 0..0,
+        fields,
+    });
+    for dns in &d.dns {
+        layers.push(Layer {
+            name: d.application.unwrap_or("DNS").into(),
+            range: 0..0,
+            fields: vec![
+                synthetic("Transaction ID", format!("0x{:04x}", dns.id)),
+                synthetic("Opcode", dns.opcode.to_string()),
+                synthetic("Response", dns.response.to_string()),
+                synthetic("Response code", dns.rcode.to_string()),
+            ],
+        });
+    }
+}
+
+fn http_prefix(data: &[u8]) -> bool {
+    [
+        b"GET ".as_slice(),
+        b"HEAD ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"CONNECT ",
+        b"PATCH ",
+        b"TRACE ",
+        b"HTTP/1.",
+    ]
+    .iter()
+    .any(|prefix| data.starts_with(prefix) || prefix.starts_with(data))
+}
+
+fn tls_prefix(bytes: &[u8]) -> bool {
+    (20..=24).contains(&bytes[0])
+        && bytes.get(1).is_none_or(|v| *v == 3)
+        && bytes.get(2).is_none_or(|v| *v <= 4)
+}
+
+fn packet_size(kind: MessageKind, header: &[u8]) -> Result<usize, &'static str> {
+    match kind {
+        MessageKind::Tls => {
+            if !tls_prefix(header) {
+                return Err("Invalid TLS record header");
+            }
+            let n = usize::from(u16be(header, 3));
+            if n > MAX_RECORD {
+                return Err("Invalid TLS record length");
+            }
+            Ok(n + 5)
+        }
+        MessageKind::Dns | MessageKind::Llmnr => Ok(2 + usize::from(u16be(header, 0))),
+        _ => unreachable!(),
+    }
+}
+
+impl Decoder {
+    /// The wire walker already decoded these common complete messages. There
+    /// is no need to construct a second parse tree or copy their summaries.
+    pub(crate) fn standalone(&self, packet: &Packet) -> bool {
+        if !self.pending.is_empty() || self.hello_start.is_some() {
+            return false;
+        }
+        let data = packet.payload();
+        match packet.parsed.application {
+            Some("DNS" | "LLMNR") => {
+                data.len() >= 2 && usize::from(u16be(data, 0)) + 2 == data.len()
+            }
+            Some("HTTP") => self.kind.is_none(),
+            Some("TLS") => {
+                data.len() >= 5 && data[0] == 23 && usize::from(u16be(data, 3)) + 5 == data.len()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        source: u64,
+        mut data: &[u8],
+        ports: [u16; 2],
+        out: &mut Messages,
+    ) -> Result<(), &'static str> {
+        while !data.is_empty() {
+            if out.count >= MAX_MESSAGES {
+                return Err("Application message analysis limit reached");
+            }
+            let kind = match self.kind {
+                Some(kind) => kind,
+                None if ports.contains(&53) => MessageKind::Dns,
+                None if ports.contains(&5355) => MessageKind::Llmnr,
+                None if tls_prefix(data) => MessageKind::Tls,
+                None if http_prefix(data) => MessageKind::Http,
+                None => return Ok(()),
+            };
+            self.start = if self.pending.is_empty() {
+                source
+            } else {
+                self.start.min(source)
+            };
+            if kind == MessageKind::Http {
+                self.http_line(data, out);
+                return Ok(());
+            }
+            let header = if kind == MessageKind::Tls { 5 } else { 2 };
+            self.kind = Some(kind);
+            if self.pending.is_empty() && data.len() >= header {
+                let n = packet_size(kind, data)?;
+                if let Some(whole) = data.get(..n) {
+                    self.decode(kind, whole, out);
+                    data = &data[n..];
+                    continue;
+                }
+            }
+            if self.pending.len() < header {
+                let n = data.len().min(header - self.pending.len());
+                self.pending.extend_from_slice(&data[..n]);
+                data = &data[n..];
+            }
+            if self.pending.len() >= header {
+                let size = packet_size(kind, &self.pending)?;
+                let n = data.len().min(size - self.pending.len());
+                self.pending.extend_from_slice(&data[..n]);
+                data = &data[n..];
+                if self.pending.len() == size {
+                    let mut record = std::mem::take(&mut self.pending);
+                    self.decode(kind, &record, out);
+                    record.clear();
+                    self.pending = record;
+                    continue;
+                }
+            }
+            out.include(kind, self.hello_start.unwrap_or(self.start));
+            break;
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, kind: MessageKind, bytes: &[u8], out: &mut Messages) {
+        let first = self.hello_start.map_or(self.start, |id| id.min(self.start));
+        out.include(kind, first);
+        let mut parser = Parser::<false> {
+            data: bytes,
+            p: std::mem::take(&mut out.parsed),
+            layers: Vec::new(),
+            level: AnalysisLevel::Deep,
+        };
+        parser.p.payload = 0..bytes.len();
+        if kind == MessageKind::Tls {
+            parser.tls_records(0, bytes.len(), &mut self.handshakes);
+            self.hello_start = self.handshakes.partial().then_some(first);
+            if self.hello_start.is_none() {
+                out.count += 1;
+            }
+        } else {
+            parser.dns(kind.label().unwrap(), true);
+            out.count += 1;
+        }
+        out.parsed = parser.p;
+    }
+
+    fn http_line(&mut self, data: &[u8], out: &mut Messages) {
+        let available = MAX_LINE - self.pending.len();
+        let line = &data[..available.min(data.len())];
+        if let Some(n) = line.iter().position(|&v| v == b'\n') {
+            let bytes = if self.pending.is_empty() {
+                &line[..=n]
+            } else {
+                self.pending.extend_from_slice(&line[..=n]);
+                &self.pending[..]
+            };
+            let mut parser = Parser::<false> {
+                data: bytes,
+                p: Parsed::default(),
+                layers: Vec::new(),
+                level: AnalysisLevel::Deep,
+            };
+            if parser.http(0, bytes) {
+                out.include(MessageKind::Http, self.start);
+                out.parsed = parser.p;
+                out.count += 1;
+            }
+        } else if line.len() < available {
+            self.pending.extend_from_slice(line);
+            if http_prefix(&self.pending) {
+                self.kind = Some(MessageKind::Http);
+                return;
+            }
+        }
+        self.pending.clear();
+        self.kind = None;
+    }
+}

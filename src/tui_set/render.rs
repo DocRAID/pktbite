@@ -406,7 +406,7 @@ impl App {
                 AnalysisLevel::Lightweight => "link through transport headers; no session tracking",
                 AnalysisLevel::Standard => "applications, sessions, timing and findings",
                 AnalysisLevel::Deep =>
-                    "applications, sessions and checksum verification; offload is possible",
+                    "IP/TCP reassembly and checksum verification; offload is possible",
             }
         ));
         if let Some(s) = &self.live_status {

@@ -233,6 +233,34 @@ pub(crate) struct Datagram {
     pub payload: Range<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MessageKind {
+    Dns,
+    Llmnr,
+    Tls,
+    Http,
+    Unknown,
+}
+
+impl MessageKind {
+    pub(crate) fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Dns => Some("DNS"),
+            Self::Llmnr => Some("LLMNR"),
+            Self::Tls => Some("TLS"),
+            Self::Http => Some("HTTP"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct StreamInfo {
+    pub first: u64,
+    pub kind: MessageKind,
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
     pub protocol: Protocol,
@@ -247,6 +275,8 @@ pub struct Parsed {
     /// Header fields captured before the window; never sufficient to infer sequence extent.
     pub tcp_prefix: Option<Box<TcpPrefix>>,
     pub fragment: Option<Box<IpFragment>>,
+    pub stream: Option<StreamInfo>,
+    pub application_problem: bool,
     pub network_checksum: Option<Checksum>,
     pub transport_checksum: Option<Checksum>,
     pub dns: Vec<DnsMeta>,
@@ -257,6 +287,22 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    pub(crate) fn replace_application(
+        &mut self,
+        stream: StreamInfo,
+        info: String,
+        problem: Option<String>,
+        dns: Vec<DnsMeta>,
+    ) {
+        self.stream = Some(stream);
+        self.application = stream.kind.label();
+        self.info = info;
+        self.dns = dns;
+        if self.problem.is_none() || self.application_problem {
+            self.application_problem = problem.is_some();
+            self.problem = problem;
+        }
+    }
     pub(crate) fn datagram(&self) -> Option<&Datagram> {
         self.fragment.as_ref()?.complete.as_ref()
     }
@@ -354,6 +400,12 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub fn tcp_reassembled_from(&self) -> Option<u64> {
+        self.parsed
+            .stream
+            .filter(|s| s.complete && s.first != self.frame.id)
+            .map(|s| s.first)
+    }
     pub fn flow_key(&self) -> Option<FlowKey> {
         let p = &self.parsed;
         let (a, b) = (p.source()?, p.destination()?);

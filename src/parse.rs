@@ -21,6 +21,7 @@ macro_rules! fields {
 mod app;
 mod dns;
 mod llc;
+pub(crate) mod messages;
 mod network;
 #[cfg(test)]
 mod tests;
@@ -69,7 +70,11 @@ fn datagram_parser<'a, const DETAIL: bool>(
             ..Parsed::default()
         },
         layers: Vec::new(),
-        level: AnalysisLevel::Deep,
+        level: if DETAIL && d.stream.is_some() {
+            AnalysisLevel::Lightweight
+        } else {
+            AnalysisLevel::Deep
+        },
     };
     parser.extensions(
         network::Segment {
@@ -103,6 +108,9 @@ pub(crate) fn attach_datagram(
     d.application = decoded.application;
     d.dns = decoded.dns;
     d.info = decoded.info;
+    if d.problem.is_none() {
+        d.application_problem = decoded.application_problem;
+    }
     d.problem = d.problem.take().or(decoded.problem);
     let f = d.fragment.as_mut().unwrap();
     f.pseudo_known = pseudo_known;
@@ -114,7 +122,14 @@ pub(crate) fn attach_datagram(
 }
 
 pub fn layers(packet: &Packet) -> Vec<Layer> {
-    let mut layers = Parser::<true>::walk(&packet.frame, AnalysisLevel::Deep).layers;
+    // A continuation need not start with an application header. Dissect only
+    // its wire headers and append the actual ordered message below.
+    let level = if packet.parsed.stream.is_some() {
+        AnalysisLevel::Lightweight
+    } else {
+        AnalysisLevel::Deep
+    };
+    let mut layers = Parser::<true>::walk(&packet.frame, level).layers;
     if let Some(ip) = packet.parsed.datagram() {
         let d = &packet.parsed;
         let pseudo_known = d.fragment.as_ref().unwrap().pseudo_known;
@@ -142,6 +157,9 @@ pub fn layers(packet: &Packet) -> Vec<Layer> {
             }
             layers.push(layer);
         }
+    }
+    if let Some(stream) = packet.parsed.stream {
+        messages::layers(packet, stream, &mut layers);
     }
     let mut messages = packet.parsed.dns.iter();
     for layer in &mut layers {
@@ -240,6 +258,9 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
     }
 
     fn bad(&mut self, message: &str, span: Range<usize>) {
+        if self.p.problem.is_none() {
+            self.p.application_problem = self.p.application.is_some();
+        }
         self.p.problem.get_or_insert_with(|| message.to_owned());
         self.field("Problem", span, message);
     }

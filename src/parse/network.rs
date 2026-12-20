@@ -51,7 +51,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         if b.len() < size {
             return;
         }
-        if self.level == AnalysisLevel::Deep {
+        if DETAIL || self.level == AnalysisLevel::Deep {
             let status = checksum_status(sum_words(b));
             self.p.network_checksum = Some(status);
             self.field("Checksum status", 10..12, status);
@@ -345,7 +345,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
     }
 
     pub(super) fn transport_checksum(&mut self, seg: Segment, proto: u8, pos: usize) {
-        if self.level != AnalysisLevel::Deep {
+        if !DETAIL && self.level != AnalysisLevel::Deep {
             return;
         }
         let data = &self.data[seg.start..seg.end];

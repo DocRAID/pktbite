@@ -471,6 +471,120 @@ fn opaque_split_handshake_cannot_create_a_false_server_hello() {
         "ClientHello SNI=example.org"
     );
 }
+fn stream_segment(port: u16, seq: u32, id: u64, bytes: &[u8]) -> Frame {
+    let mut b = tcp(port, bytes);
+    b[24..28].copy_from_slice(&seq.to_be_bytes());
+    Frame {
+        id,
+        ts_ns: 1000 * id,
+        original_len: b.len() as u32,
+        linktype: 101,
+        data: b.into(),
+        iface: "test".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn every_tcp_cut_in_dns_tls_and_http_uses_only_contiguous_payload() {
+    use crate::{filter::DisplayFilter, flow::Analyzer};
+    let mut dns = (DNS.len() as u16).to_be_bytes().to_vec();
+    dns.extend_from_slice(DNS);
+    let hello = hello();
+    let tls = [
+        record(&hello[45..47]),
+        record(&hello[47..94]),
+        record(&hello[94..]),
+    ]
+    .concat();
+    for (port, bytes, name, summary) in [
+        (53, dns.as_slice(), "DNS", "www.example.org"),
+        (443, tls.as_slice(), "TLS", "ClientHello SNI=example.org"),
+        (
+            8080,
+            b"GET /private HTTP/1.1\r\n".as_slice(),
+            "HTTP",
+            "GET HTTP/1.1",
+        ),
+    ] {
+        for cut in 1..bytes.len() {
+            let mut a = Analyzer::new(4, AnalysisLevel::Deep);
+            let base = u32::MAX - 5;
+            let head = a.process(stream_segment(port, base, 1, &bytes[..cut]), &[]);
+            assert!(head.parsed.dns.is_empty());
+            let p = a.process(
+                stream_segment(port, base.wrapping_add(cut as u32), 2, &bytes[cut..]),
+                &[],
+            );
+            assert_eq!(p.parsed.application, Some(name), "{name}, {cut}");
+            assert!(
+                p.parsed.info.contains(summary),
+                "{name}, {cut}: {}",
+                p.parsed.info
+            );
+            assert!(
+                p.parsed.problem.is_none(),
+                "{name}, {cut}: {:?}",
+                p.parsed.problem
+            );
+            assert_eq!(p.tcp_reassembled_from(), Some(1), "{name}, {cut}");
+            assert!(DisplayFilter::parse("tcp.reassembled").unwrap().matches(&p));
+            assert!(layers(&p)
+                .iter()
+                .any(|l| l.name == "Reassembled TCP messages" && l.range.is_empty()));
+            if port == 443 {
+                assert_eq!(field(&p, "Server name (SNI)").range, 0..0);
+            }
+        }
+    }
+}
+
+#[test]
+fn dns_hole_repair_then_retry_preserves_replay_and_does_not_double_count() {
+    use crate::{filter::DisplayFilter, offline::Offline, pcap_io::Recording};
+    let mut bytes = (DNS.len() as u16).to_be_bytes().to_vec();
+    bytes.extend_from_slice(DNS);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.pcapng");
+    let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+    for (id, seq, data) in [
+        (1, 100, &bytes[..1]),
+        (2, 130, &bytes[30..]),
+        (3, 101, &bytes[1..30]),
+        (4, 100, &bytes[..]),
+    ] {
+        w.write(&stream_segment(53, seq, id, data)).unwrap();
+    }
+    w.finish().unwrap();
+    let mut file = Offline::open(&path, vec![], AnalysisLevel::Deep).unwrap();
+    while file.loading() {
+        file.step(|_| {}).unwrap();
+    }
+    let c = file.snapshot(0).counters;
+    assert_eq!((c.dns_responses, c.tcp_reassembled), (1, 1));
+    let selected = DisplayFilter::parse("tcp.reassembled && dns.id==0x1234").unwrap();
+    for id in [4, 2, 3, 1] {
+        let p = file.packet(id).unwrap();
+        assert_eq!(selected.matches(&p), id == 3);
+        assert_eq!(p.parsed.dns.is_empty(), id != 3);
+        assert!(p.parsed.problem.is_none());
+    }
+}
+
+#[test]
+fn new_connection_and_reset_never_finish_an_earlier_http_line() {
+    let mut a = crate::flow::Analyzer::new(8, AnalysisLevel::Deep);
+    a.process(stream_segment(8080, 1, 1, b"GET /"), &[]);
+    let mut reset = stream_segment(8080, 6, 2, b" HTTP/1.1\r\n");
+    std::sync::Arc::make_mut(&mut reset.data)[33] = 4;
+    assert!(a.process(reset, &[]).parsed.application.is_none());
+    let mut syn = stream_segment(8080, 5, 3, b"");
+    std::sync::Arc::make_mut(&mut syn.data)[33] = 2;
+    a.process(syn, &[]);
+    let p = a.process(stream_segment(8080, 6, 4, b" HTTP/1.1\r\n"), &[]);
+    assert_eq!(p.analysis.session, 3);
+    assert!(p.parsed.application.is_none());
+}
 #[test]
 fn tls_sni_and_http_hints_are_bounded() {
     let mut data = hello();

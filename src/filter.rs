@@ -83,7 +83,10 @@ impl Expr {
                 terms.iter().map(Self::minimum).max().unwrap_or(Capture)
             }
             Self::Not(expr) => expr.minimum(),
-            Self::Term(_, Test::Flag(Flag::Checksum | Flag::Reassembled, ..)) => Deep,
+            Self::Term(
+                _,
+                Test::Flag(Flag::Checksum | Flag::Reassembled | Flag::TcpReassembled, ..),
+            ) => Deep,
             Self::Term(Scope::Application(_), _)
             | Self::Term(_, Test::Text(Text::App, ..))
             | Self::Term(
@@ -273,6 +276,7 @@ impl Number {
 #[derive(Clone, Copy, Debug)]
 enum Flag {
     Reassembled,
+    TcpReassembled,
     Checksum,
     Tcp(u16),
     Retransmission,
@@ -308,6 +312,7 @@ impl Flag {
                 );
             }
             Self::Reassembled => p.parsed.ip_reassembled_from().is_some(),
+            Self::TcpReassembled => p.tcp_reassembled_from().is_some(),
             Self::Checksum => {
                 let parsed = &p.parsed;
                 if !parsed.suspect_checksum()

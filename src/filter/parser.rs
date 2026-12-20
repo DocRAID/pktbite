@@ -397,6 +397,7 @@ fn flag_field(name: &str) -> Option<Flag> {
         "dns.query" => Flag::DnsQuery,
         "checksum.suspect" => Flag::Checksum,
         "ip.reassembled" => Flag::Reassembled,
+        "tcp.reassembled" => Flag::TcpReassembled,
         "malformed" | "problem" => Flag::Problem,
         _ => return None,
     })

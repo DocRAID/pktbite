@@ -1,6 +1,6 @@
 use super::*;
 
-mod tls;
+pub(super) mod tls;
 
 impl<const DETAIL: bool> Parser<'_, DETAIL> {
     pub(super) fn application(&mut self, tcp: bool, declared: usize) {
@@ -98,7 +98,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         self.layer(label, self.p.payload.clone());
     }
 
-    fn http(&mut self, start: usize, b: &[u8]) -> bool {
+    pub(super) fn http(&mut self, start: usize, b: &[u8]) -> bool {
         let Some(token) = b.iter().take(10).position(|&v| v == b' ') else {
             return false;
         };

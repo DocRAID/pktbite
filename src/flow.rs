@@ -1,7 +1,9 @@
 //! Passive analysis. Totals cover the complete capture, even after a tuple,
 //! endpoint, interface or finding leaves its bounded working set.
+mod applications;
 mod datagrams;
 mod fragments;
+mod segments;
 mod table;
 mod tcp;
 #[cfg(test)]
@@ -104,6 +106,7 @@ pub struct Counters {
     pub truncated: u64,
     pub suspect_checksums: u64,
     pub ip_reassembled: u64,
+    pub tcp_reassembled: u64,
     pub findings: u64,
 }
 
@@ -129,6 +132,7 @@ impl Counters {
         self.truncated += u64::from(finding.truncated);
         self.suspect_checksums += u64::from(finding.checksum);
         self.ip_reassembled += u64::from(p.parsed.datagram().is_some());
+        self.tcp_reassembled += u64::from(p.tcp_reassembled_from().is_some());
         self.findings += u64::from(warning);
     }
 }
@@ -333,7 +337,12 @@ struct Flow {
 }
 
 impl Flow {
-    fn analyze(&mut self, p: &mut Packet, side: usize) {
+    fn analyze(
+        &mut self,
+        p: &mut Packet,
+        side: usize,
+        applications: Option<&mut applications::Applications>,
+    ) {
         let parsed = &p.parsed;
         if parsed.src_port.is_none() || parsed.dst_port.is_none() {
             return;
@@ -365,6 +374,9 @@ impl Flow {
             self.tcp
                 .get_or_insert_with(Box::default)
                 .observe(side, t, now, &mut p.analysis);
+            if let Some(applications) = applications {
+                applications.observe(p, side);
+            }
         }
         for d in &mut p.parsed.dns {
             d.response_ns = self.dns(side, *d, now);
@@ -416,6 +428,7 @@ pub struct Analyzer {
     counters: Counters,
     flows: Table<FlowKey, Flow>,
     fragments: fragments::Fragments,
+    applications: Option<applications::Applications>,
     endpoints: Table<IpAddr, Activity>,
     interfaces: Table<(Arc<str>, Option<u32>), InterfaceStats>,
     finding_capacity: usize,
@@ -435,6 +448,8 @@ impl Analyzer {
             counters: Counters::default(),
             flows: Table::new(capacity),
             fragments: fragments::Fragments::new(capacity),
+            applications: (level == AnalysisLevel::Deep)
+                .then(|| applications::Applications::new(capacity)),
             endpoints: Table::new(capacity.saturating_mul(2)),
             interfaces: Table::new(capacity.min(256)),
             finding_capacity: capacity.min(1024),
@@ -489,7 +504,7 @@ impl Analyzer {
         let current = ready.then(|| p.flow_key()).flatten().and_then(|key| {
             let side = usize::from(p.parsed.source() != Some(key.a));
             let flow = self.flows.touch(&key)?;
-            flow.analyze(p, side);
+            flow.analyze(p, side, self.applications.as_mut());
             Some((flow, side))
         });
         let finding = Finding::new(p);

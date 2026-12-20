@@ -2,7 +2,10 @@
 //! context use this private seekable stream. Store completed IP payloads in
 //! binary form, never encode packet bytes as strings or numbers in JSON.
 use super::{Packet, ReaderAt};
-use crate::{model::DnsMeta, parse};
+use crate::{
+    model::{DnsMeta, StreamInfo},
+    parse,
+};
 use std::{
     io::{self, Seek, SeekFrom, Write},
     sync::Arc,
@@ -15,13 +18,20 @@ pub(super) struct Notes {
     buffer: Vec<u8>,
 }
 
-type Note = (Vec<DnsMeta>, Option<(u64, bool)>, String, Option<String>);
+type Note = (
+    Vec<DnsMeta>,
+    Option<(u64, bool)>,
+    Option<StreamInfo>,
+    String,
+    Option<String>,
+);
 
 impl Notes {
     pub(super) fn store(&mut self, packet: &Packet) -> io::Result<Option<u64>> {
         let d = &packet.parsed;
         let ip = d.datagram();
         if ip.is_none()
+            && d.stream.is_none()
             && !(d.fragment.is_some() && d.problem.is_some())
             && (d.dns.len() < 2 || packet.analysis.dns_ns.is_none())
         {
@@ -29,7 +39,10 @@ impl Notes {
         }
         self.buffer.clear();
         let context = ip.map(|ip| (ip.first, d.fragment.as_ref().unwrap().pseudo_known));
-        serde_json::to_writer(&mut self.buffer, &(&d.dns, context, &d.info, &d.problem))?;
+        serde_json::to_writer(
+            &mut self.buffer,
+            &(&d.dns, context, d.stream, &d.info, &d.problem),
+        )?;
         if self.disk.is_none() {
             self.disk = Some(ReaderAt::new(tempfile::tempfile()?));
         }
@@ -69,11 +82,15 @@ impl Notes {
         }
         self.buffer.resize(len, 0);
         disk.read(offset + 6, &mut self.buffer)?;
-        let (dns, context, info, problem): Note = serde_json::from_slice(&self.buffer)?;
+        let (dns, context, stream, info, problem): Note = serde_json::from_slice(&self.buffer)?;
         if let Some((first, pseudo_known)) = context {
             let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, count).collect();
             disk.read(offset + 6 + len as u64, Arc::get_mut(&mut bytes).unwrap())?;
             parse::attach_datagram(packet, first, bytes, pseudo_known);
+        }
+        if let Some(s) = stream {
+            packet.parsed.stream = Some(s);
+            packet.parsed.application = s.kind.label();
         }
         packet.parsed.info = info;
         packet.parsed.problem = problem;

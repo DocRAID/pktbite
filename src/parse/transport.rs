@@ -94,7 +94,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         }
         self.tcp_options(b);
         self.p.payload = seg.start + size..seg.end;
-        if !seg.more && meta.payload_len != 0 {
+        if !seg.more && !meta.rst() && meta.payload_len != 0 {
             self.application(true, meta.payload_len as usize);
         }
         if self.p.info.is_empty() {

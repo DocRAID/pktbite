@@ -1,0 +1,73 @@
+use super::{segments::Sequence, table::Table};
+use crate::{
+    model::Packet,
+    parse::messages::{Decoder, Messages},
+};
+
+// The session ID is the first frame number; a reused tuple is never allowed
+// to continue an old decoder. Bound independently from the flow summary table.
+const DIRECTIONS: usize = 128;
+
+#[derive(Default)]
+struct State {
+    sequence: Sequence,
+    decoder: Decoder,
+}
+
+pub(super) struct Applications(Table<(u64, usize), State>);
+
+impl Applications {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self(Table::new(capacity.saturating_mul(2).min(DIRECTIONS)))
+    }
+
+    pub(super) fn observe(&mut self, p: &mut Packet, side: usize) {
+        let Some(tcp) = p.parsed.tcp else { return };
+        let session = p.analysis.session;
+        if tcp.rst() {
+            for direction in 0..2 {
+                if let Some(state) = self.0.touch(&(session, direction)) {
+                    *state = State::default();
+                }
+            }
+            return;
+        }
+        if !tcp.syn() && tcp.payload_len == 0 {
+            return;
+        }
+        let Some(state) = self.0.touch(&(session, side)) else {
+            return;
+        };
+        let ports = [p.parsed.src_port.unwrap(), p.parsed.dst_port.unwrap()];
+        let mut messages = Messages::default();
+        let mut delivered = false;
+        let mut parsed = Ok(());
+        let payload = p.payload();
+        let direct = !state.sequence.waiting() && state.decoder.standalone(p);
+        let result = state.sequence.push(p.frame.id, tcp, payload, |id, data| {
+            delivered = true;
+            if direct && data.len() == payload.len() {
+                return;
+            }
+            if parsed.is_ok() {
+                parsed = state.decoder.accept(id, data, ports, &mut messages);
+            }
+        });
+        if let Err(reason) = result.and(parsed) {
+            *state = State::default();
+            Messages::unavailable(p, reason, true);
+        } else if delivered {
+            messages.apply(p);
+        } else if !p.payload().is_empty() {
+            // A complete retransmission is still inspectable on the wire. It
+            // must never consume another DNS query or double-count a response.
+            if p.analysis.retransmission {
+                if ports.contains(&53) || ports.contains(&5355) {
+                    Messages::unavailable(p, "Retransmitted DNS bytes", false);
+                }
+            } else {
+                Messages::unavailable(p, "TCP segment awaiting earlier bytes", false);
+            }
+        }
+    }
+}
