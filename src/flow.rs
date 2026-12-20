@@ -153,6 +153,11 @@ pub struct Finding {
 }
 
 impl Finding {
+    pub fn for_packet(p: &Packet) -> Option<Self> {
+        let finding = Self::new(p);
+        finding.any().then_some(finding)
+    }
+
     fn new(p: &Packet) -> Self {
         Self {
             id: p.frame.id,
@@ -219,10 +224,7 @@ impl Finding {
 }
 
 pub fn expert(p: &Packet) -> Option<String> {
-    let finding = Finding::new(p);
-    finding
-        .any()
-        .then(|| finding.describe(p.parsed.problem.as_deref()))
+    Finding::for_packet(p).map(|f| f.describe(p.parsed.problem.as_deref()))
 }
 
 #[derive(Clone, Copy, Default)]

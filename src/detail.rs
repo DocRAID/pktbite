@@ -128,6 +128,15 @@ impl Detail {
         }
     }
 
+    /// Explicit export of the highlighted span only. A derived field has no
+    /// on-wire span, and an expired selection cannot select a different frame.
+    pub fn selected_bytes(&self, p: &Packet) -> Option<crate::extension::SelectedBytes> {
+        if self.id != Some(p.frame.id) {
+            return None;
+        }
+        crate::extension::SelectedBytes::new(p, self.highlight(p.frame.data.len()))
+    }
+
     fn select(&mut self, row: Option<Row>, len: usize) {
         self.selected = row;
         self.cursor = self.highlight(len).start.min(len.saturating_sub(1));
@@ -693,11 +702,16 @@ mod tests {
         d.key(Down, &p);
         assert!(d.highlight(bytes.len()).is_empty());
         assert_eq!(d.key(Char('y'), &p), Action::Copy("42".into()));
+        assert!(d.selected_bytes(&p).is_none());
         d.key(Enter, &p);
         assert_eq!(d.highlight(bytes.len()), 0..6);
         d.key(End, &p);
         assert_eq!(d.highlight(bytes.len()), 17..18);
         assert_eq!(d.key(Char('y'), &p), Action::Copy("ef".into()));
+        assert_eq!(&*d.selected_bytes(&p).unwrap().bytes, &[0xef]);
+        let mut next = p.clone();
+        next.frame.id += 1;
+        assert!(d.selected_bytes(&next).is_none());
         d.key(Left, &p);
         assert_eq!(d.key(Char('y'), &p), Action::Copy("be".into()));
         d.key(Left, &p);

@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod dashboard;
 pub mod detail;
 pub mod export;
+pub mod extension;
 pub mod filter;
 pub mod flow;
 pub mod function;
