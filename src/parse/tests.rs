@@ -315,6 +315,48 @@ fn hello() -> Vec<u8> {
     tcp(443, &data)
 }
 
+fn record(body: &[u8]) -> Vec<u8> {
+    let mut data = vec![22, 3, 3];
+    data.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    data.extend_from_slice(body);
+    data
+}
+
+#[test]
+fn every_record_cut_including_the_handshake_header_recovers_the_same_sni() {
+    let data = hello();
+    let body = &data[45..];
+    for cut in 1..body.len() {
+        let mut tls = record(&body[..cut]);
+        tls.extend(record(&body[cut..]));
+        let p = frame(101, &tcp(443, &tls));
+        assert_eq!(p.parsed.info, "ClientHello SNI=example.org", "cut {cut}");
+        assert!(p.parsed.problem.is_none());
+        assert_eq!(field(&p, "Server name (SNI)").range, 0..0);
+        let tree = layers(&p);
+        assert_eq!(tree.iter().filter(|l| l.name == "TLS record").count(), 2);
+        assert_eq!(
+            tree.iter()
+                .filter(|l| l.name.contains("(reassembled)"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn opaque_split_handshake_cannot_create_a_false_server_hello() {
+    let mut tls = record(&[11, 0, 0, 8, 9, 8, 7, 6]);
+    tls.extend(record(&[2, 0, 0, 0]));
+    let p = frame(101, &tcp(443, &tls));
+    assert!(p.parsed.problem.is_none());
+    assert!(!p.parsed.info.contains("ServerHello"));
+    tls.extend(record(&hello()[45..]));
+    assert_eq!(
+        frame(101, &tcp(443, &tls)).parsed.info,
+        "ClientHello SNI=example.org"
+    );
+}
 #[test]
 fn tls_sni_and_http_hints_are_bounded() {
     let mut data = hello();

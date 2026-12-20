@@ -1,7 +1,54 @@
 use super::*;
 
+const MAX_HELLO: usize = 128 * 1024;
+
+/// Record framing and handshake framing are independent. Buffer only split
+/// Hello messages. Large opaque bodies (e.g. certificate chains) are skipped
+/// by their declared length rather than retained or mistaken for new headers.
+#[derive(Default)]
+pub(in crate::parse) struct Handshakes {
+    header: [u8; 4],
+    filled: usize,
+    remaining: usize,
+    hello: Vec<u8>,
+    opaque: bool,
+}
+
+impl Handshakes {
+    pub(in crate::parse) fn partial(&self) -> bool {
+        self.filled != 0 || self.remaining != 0
+    }
+}
+
+fn handshake_name(kind: u8) -> &'static str {
+    match kind {
+        1 => "ClientHello",
+        2 => "ServerHello",
+        4 => "NewSessionTicket",
+        8 => "EncryptedExtensions",
+        11 => "Certificate",
+        12 => "ServerKeyExchange",
+        13 => "CertificateRequest",
+        14 => "ServerHelloDone",
+        15 => "CertificateVerify",
+        16 => "ClientKeyExchange",
+        20 => "Finished",
+        24 => "KeyUpdate",
+        _ => "Unknown",
+    }
+}
+
 impl<const DETAIL: bool> Parser<'_, DETAIL> {
-    pub(super) fn tls(&mut self, mut start: usize, end: usize) {
+    pub(super) fn tls(&mut self, start: usize, end: usize) {
+        self.tls_records(start, end, &mut Handshakes::default());
+    }
+
+    pub(in crate::parse) fn tls_records(
+        &mut self,
+        mut start: usize,
+        end: usize,
+        state: &mut Handshakes,
+    ) {
         for _ in 0..32 {
             let bytes = &self.data[start..end];
             if bytes.len() < 5 || bytes[1] != 3 || bytes[2] > 4 {
@@ -35,49 +82,102 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     self.p.info.push_str(" (segmented)");
                 }
             }
-            if bytes[0] == 22 && stop - start >= 9 {
-                self.handshakes(start + 5, stop);
+            if bytes[0] == 22 && !state.opaque {
+                self.handshakes(start + 5, stop, state);
+            } else if bytes[0] == 20 {
+                // A TLS 1.2 Handshake after ChangeCipherSpec can be encrypted.
+                *state = Handshakes {
+                    opaque: true,
+                    ..Default::default()
+                };
+            } else if state.partial() {
+                *state = Handshakes::default();
             }
             start = stop;
         }
     }
 
-    fn handshakes(&mut self, mut start: usize, end: usize) {
-        for _ in 0..16 {
-            if end - start < 4 {
-                break;
+    fn handshakes(&mut self, mut start: usize, end: usize, state: &mut Handshakes) {
+        for _ in 0..64 {
+            if start == end {
+                return;
             }
-            let b = &self.data[start..end];
-            let name = match b[0] {
-                1 => "ClientHello",
-                2 => "ServerHello",
-                4 => "NewSessionTicket",
-                8 => "EncryptedExtensions",
-                11 => "Certificate",
-                12 => "ServerKeyExchange",
-                13 => "CertificateRequest",
-                14 => "ServerHelloDone",
-                15 => "CertificateVerify",
-                16 => "ClientKeyExchange",
-                20 => "Finished",
-                24 => "KeyUpdate",
-                _ => break,
-            };
-            let n = (u32be(b, 0) & 0xff_ffff) as usize;
-            let stop = start + (n + 4).min(b.len());
-            self.layer("TLS handshake", start..stop);
-            self.field("Handshake type", 0..1, name);
-            self.field("Handshake length", 1..4, n);
-            if matches!(b[0], 1 | 2) {
-                self.p.info.clear();
-                self.p.info.push_str(name);
-                if n + 4 > b.len() {
-                    self.p.info.push_str(" (segmented)");
+            let origin = start;
+            let split = state.partial();
+            if state.remaining == 0 {
+                let n = (4 - state.filled).min(end - start);
+                state.header[state.filled..state.filled + n]
+                    .copy_from_slice(&self.data[start..start + n]);
+                state.filled += n;
+                start += n;
+                if state.filled != 4 {
+                    self.layer("TLS handshake header fragment", origin..end);
                     return;
                 }
-                self.hello(&b[..n + 4], b[0] == 1);
+                state.filled = 0;
+                state.remaining = (u32be(&state.header, 0) & 0xff_ffff) as usize;
+                if !split && state.remaining <= end - start {
+                    start += state.remaining;
+                    state.remaining = 0;
+                    self.handshake(&self.data[origin..start], Some(origin));
+                    continue;
+                }
+                if matches!(state.header[0], 1 | 2) {
+                    let name = handshake_name(state.header[0]);
+                    if state.remaining <= MAX_HELLO - 4 {
+                        state.hello.extend_from_slice(&state.header);
+                        self.p.info = format!("{name} (segmented)");
+                    } else {
+                        self.p.info = format!("{name} (exceeds reassembly limit)");
+                    }
+                }
             }
-            start = stop;
+            let n = state.remaining.min(end - start);
+            if !state.hello.is_empty() {
+                state.hello.extend_from_slice(&self.data[start..start + n]);
+            }
+            start += n;
+            state.remaining -= n;
+            self.layer("TLS handshake fragment", origin..start);
+            self.field("Remaining handshake bytes", 0..0, state.remaining);
+            if state.remaining == 0 && !state.hello.is_empty() {
+                self.handshake(&state.hello, None);
+                state.hello.clear();
+            }
+        }
+        if start != end {
+            state.opaque = true;
+            self.layer("TLS handshake limit", start..end);
+            self.bad("TLS handshake analysis limit reached", 0..0);
+        }
+    }
+
+    fn handshake(&mut self, b: &[u8], wire: Option<usize>) {
+        let name = handshake_name(b[0]);
+        let start = wire.unwrap_or(0);
+        self.layer(
+            if wire.is_some() {
+                "TLS handshake"
+            } else {
+                "TLS handshake (reassembled)"
+            },
+            start..start + b.len(),
+        );
+        self.field("Handshake type", 0..1, name);
+        self.field("Handshake length", 1..4, b.len() - 4);
+        if matches!(b[0], 1 | 2) {
+            self.p.info.clear();
+            self.p.info.push_str(name);
+            self.hello(b, b[0] == 1);
+        }
+        // The handshake spans disjoint wire ranges. Expose the decoded values
+        // without letting byte selection copy an intervening record header.
+        if DETAIL && wire.is_none() {
+            let layer = self.layers.last_mut().unwrap();
+            layer.range = 0..0;
+            for field in &mut layer.fields {
+                field.range = 0..0;
+            }
         }
     }
 
