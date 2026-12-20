@@ -20,6 +20,7 @@ macro_rules! fields {
 
 mod app;
 mod dns;
+mod llc;
 mod network;
 #[cfg(test)]
 mod tests;
@@ -188,6 +189,9 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                     "Packet type", 10..11, b[10];
                     "Address length", 11..12, b[11];
                 );
+                if b.len() >= 8 {
+                    self.p.if_index = Some(u32be(b, 4));
+                }
                 if b.len() < 20 {
                     return;
                 }
@@ -240,12 +244,12 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             }
         };
         let mut tags = 0;
+        let mut ids = [0; 16];
         while matches!(kind, 0x8100 | 0x88a8 | 0x9100 | 0x9200) {
             if tags == 16 {
                 self.bad("Excessive VLAN nesting", 2..4);
-                return;
+                break;
             }
-            tags += 1;
             let b = self.header("802.1Q VLAN", off, 4, len);
             fields!(self, b;
                 "Priority", 0..1, b[0] >> 5;
@@ -253,13 +257,34 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                 "VLAN ID", 0..2, u16be(b, 0) & 0xfff;
                 "Encapsulated type", 2..4, format_args!("0x{:04x}", u16be(b, 2));
             );
-            if b.len() < 4 {
-                return;
+            if b.len() >= 2 {
+                ids[tags] = u16be(b, 0) & 0xfff;
+                tags += 1;
             }
-            self.p.vlan = Some(u16be(b, 0) & 0xfff);
+            if b.len() < 4 {
+                break;
+            }
             kind = u16be(b, 2);
             off += 4;
         }
+        self.p.vlans = match &ids[..tags] {
+            [] => VlanStack::Untagged,
+            [one] => VlanStack::One(*one),
+            [outer, inner] => VlanStack::Pair([*outer, *inner]),
+            many => VlanStack::Nested(many.into()),
+        };
+        if matches!(kind, 0x8100 | 0x88a8 | 0x9100 | 0x9200) {
+            return; // The next type/length is missing or beyond the nesting limit.
+        }
+        if link == 1 && kind <= 1500 {
+            self.ieee8023(off, usize::from(kind));
+        } else {
+            self.ethertype(off, kind);
+        }
+    }
+
+    fn ethertype(&mut self, off: usize, kind: u16) {
+        let len = self.data.len();
         match kind {
             0x0800 => self.ipv4(off),
             0x86dd => self.ipv6(off),

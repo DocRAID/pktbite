@@ -252,7 +252,7 @@ fn ranking_eviction_and_direction_totals_use_wire_lengths() {
     for (i, tag) in [1, 2, 1, 3].into_iter().enumerate() {
         let id = i as u64 + 1;
         let mut p = packet(id, id, i == 2, Protocol::Udp);
-        p.parsed.vlan = Some(tag);
+        p.parsed.vlans = VlanStack::One(tag);
         if i == 1 {
             p.frame.direction = Direction::Unknown;
         }
@@ -264,7 +264,7 @@ fn ranking_eviction_and_direction_totals_use_wire_lengths() {
     }
     let s = a.snapshot(4, 2);
     assert_eq!((s.flow_count, s.flow_evictions), (2, 1));
-    assert_eq!(s.flows[0].key.vlan, Some(3));
+    assert_eq!(s.flows[0].key.vlans, VlanStack::One(3));
     assert_eq!(s.flows[1].session, 1);
     assert_eq!(
         (s.flows[1].activity.tx.bytes, s.flows[1].activity.rx.bytes),
@@ -276,5 +276,5 @@ fn ranking_eviction_and_direction_totals_use_wire_lengths() {
     assert_eq!(s.directions.unknown.packets, 1);
     assert_eq!(s.directions.inbound.bytes, 64);
     assert_eq!(s.directions.outbound.bytes, 64);
-    assert_eq!(a.snapshot(4, 1).flows[0].key.vlan, Some(3));
+    assert_eq!(a.snapshot(4, 1).flows[0].key.vlans, VlanStack::One(3));
 }

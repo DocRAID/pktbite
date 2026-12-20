@@ -94,7 +94,7 @@ fn tcp_first_seen_wins_across_wrap_and_reused_tuple() {
     let mut later = tcp(8, 4, 0, b"next session");
     later.analysis.session = 8;
     let mut other = tcp(9, 4, 0, b"other VLAN");
-    other.parsed.vlan = Some(10);
+    other.parsed.vlans = VlanStack::One(10);
     let mut view = follow(&[
         tcp(1, u32::MAX - 3, 2, b""),
         reverse(tcp(2, 70, 2, b"\0\xff")),
@@ -114,6 +114,23 @@ fn tcp_first_seen_wins_across_wrap_and_reused_tuple() {
     view.key(KeyCode::Tab);
     assert_eq!(exported(&mut view), b"\0\xff");
     assert!(!search(&mut view, "abc"));
+}
+
+#[test]
+fn identical_inner_vlan_cannot_mix_streams_between_outer_tags_or_devices() {
+    let row = |id, seq, index, outer, data: &[u8]| {
+        let mut p = tcp(id, seq, 0, data);
+        p.parsed.if_index = Some(index);
+        p.parsed.vlans = VlanStack::Pair([outer, 10]);
+        p
+    };
+    let mut view = follow(&[
+        row(1, 0, 3, 100, b"start"),
+        row(2, 5, 3, 200, b"outer"),
+        row(3, 5, 4, 100, b"index"),
+        row(4, 5, 3, 100, b"end"),
+    ]);
+    assert_eq!(exported(&mut view), b"startend");
 }
 
 #[test]

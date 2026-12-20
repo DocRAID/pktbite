@@ -816,7 +816,9 @@ mod tests {
         Conversation {
             key: FlowKey {
                 iface: "eth0".into(),
-                vlan: None,
+                vlans: Default::default(),
+                if_index: None,
+                linktype: 1,
                 protocol: Protocol::Tcp,
                 a: SocketAddr::from(([192, 0, 2, 1], port)),
                 b: SocketAddr::from(([192, 0, 2, 2], 443)),

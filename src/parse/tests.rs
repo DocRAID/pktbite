@@ -56,7 +56,7 @@ fn qinq_udp_ignores_both_ip_trailer_and_link_padding() {
     b.extend(ip);
     b.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
     let p = frame(1, &b);
-    assert_eq!(p.parsed.vlan, Some(123));
+    assert_eq!(p.parsed.vlans.ids(), [42, 123]);
     assert_eq!(p.parsed.protocol, Protocol::Udp);
     assert_eq!(p.parsed.payload, 50..53);
     assert_eq!(p.payload(), b"abc");
@@ -142,6 +142,61 @@ fn link_headers_do_not_depend_on_host_endianness() {
         assert_eq!(p.parsed.protocol, Protocol::Icmp);
         assert_eq!(field(&p, "Sequence number").range, seq..seq + 2);
         assert!(p.parsed.info.contains("seq=7"));
+    }
+}
+
+#[test]
+fn stacked_tags_and_sll2_indices_partition_sessions_and_filters() {
+    use crate::filter::DisplayFilter;
+    let mut analyzer = crate::flow::Analyzer::new(8, AnalysisLevel::Standard);
+    let mut first = None;
+    for (id, outer, index, session) in [
+        (1, 100, 3, 1),
+        (2, 200, 3, 2),
+        (3, 100, 4, 3),
+        (4, 100, 3, 1),
+    ] {
+        let mut b = vec![0; 20];
+        b[..2].copy_from_slice(&[0x88, 0xa8]);
+        b[7] = index;
+        b.extend_from_slice(&[0, outer, 0x81, 0, 0, 10, 8, 0]);
+        b.extend_from_slice(&tcp(53, &[]));
+        let mut p = frame(276, &b);
+        p.frame.id = id;
+        analyzer.observe(&mut p);
+        assert_eq!(p.analysis.session, session);
+        let key = first.get_or_insert_with(|| p.flow_key().unwrap());
+        assert_eq!(p.in_flow(key), session == 1);
+        let matches = |text| DisplayFilter::parse(text).unwrap().matches(&p);
+        assert!(matches("vlan.id == 10 and vlan.id != 0"));
+        assert!(!matches("vlan.id != 10"));
+        assert_eq!(matches("sll.ifindex == 3 and vlan.id == 100"), session == 1);
+    }
+    let snap = analyzer.snapshot(0, 8);
+    assert_eq!((snap.flow_count, snap.interface_count), (3, 2));
+}
+
+#[test]
+fn short_tcp_headers_publish_only_complete_fields_and_never_payload() {
+    let bytes = tcp(22, b"abc");
+    for n in 0..20 {
+        let p = frame(101, &bytes[..20 + n]);
+        assert_eq!(p.parsed.dst_port, (n >= 4).then_some(22));
+        assert_eq!(p.parsed.tcp_seq(), (n >= 8).then_some(1));
+        assert_eq!(p.parsed.tcp_ack(), (n >= 12).then_some(2));
+        assert_eq!(p.parsed.tcp_flags(), (n >= 14).then_some(0x18));
+        assert_eq!(
+            p.parsed.tcp.map(|t| (t.window, t.payload_len)),
+            (n >= 16).then_some((258, 3))
+        );
+        assert!(p.payload().is_empty());
+        assert!(p.parsed.problem.is_some());
+        let filter =
+            crate::filter::DisplayFilter::parse("tcp.seq==1 && tcp.ack==2 && tcp.flags.push")
+                .unwrap();
+        assert_eq!(filter.matches(&p), n >= 14);
+        let deep = decode(p.frame, AnalysisLevel::Deep);
+        assert_ne!(deep.parsed.transport_checksum, Some(Checksum::Correct));
     }
 }
 

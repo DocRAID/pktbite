@@ -25,7 +25,7 @@ fn direction<S: serde::Serializer>(
 }
 
 #[derive(Serialize)]
-struct Summary<'a> {
+struct Summary<'a, V> {
     number: u64,
     timestamp_ns: Option<u64>,
     interface: &'a str,
@@ -41,6 +41,8 @@ struct Summary<'a> {
     dst: Option<IpAddr>,
     dst_port: Option<u16>,
     vlan: Option<u16>,
+    vlan_stack: V,
+    interface_index: Option<u32>,
     network_checksum: Option<Checksum>,
     transport_checksum: Option<Checksum>,
     session: Option<u64>,
@@ -59,8 +61,8 @@ struct Summary<'a> {
     expert: Option<String>,
 }
 
-impl<'a> From<&'a Packet> for Summary<'a> {
-    fn from(p: &'a Packet) -> Self {
+impl<'a, V> Summary<'a, V> {
+    fn new(p: &'a Packet, vlan_stack: V) -> Self {
         let d = &p.parsed;
         let a = p.analysis;
         Self {
@@ -77,7 +79,9 @@ impl<'a> From<&'a Packet> for Summary<'a> {
             src_port: d.src_port,
             dst: d.dst,
             dst_port: d.dst_port,
-            vlan: d.vlan,
+            vlan: d.vlans.ids().last().copied(),
+            vlan_stack,
+            interface_index: d.if_index,
             network_checksum: d.network_checksum,
             transport_checksum: d.transport_checksum,
             session: (a.session != 0).then_some(a.session),
@@ -100,7 +104,7 @@ impl<'a> From<&'a Packet> for Summary<'a> {
 
 pub fn packet_text(packet: &Packet) -> io::Result<String> {
     use std::fmt::Write;
-    let mut text = serde_json::to_string_pretty(&Summary::from(packet))?;
+    let mut text = serde_json::to_string_pretty(&Summary::new(packet, packet.parsed.vlans.ids()))?;
     text.reserve(packet.frame.data.len() * 3 + 1);
     for (index, byte) in packet.frame.data.iter().enumerate() {
         if index % 16 == 0 {
@@ -158,10 +162,10 @@ impl Exporter {
     pub fn write(&mut self, p: &Packet) -> io::Result<()> {
         match &mut self.output {
             Output::Capture(w) => w.write(&p.frame)?,
-            Output::Csv(w) => w.serialize(Summary::from(p))?,
+            Output::Csv(w) => w.serialize(Summary::new(p, p.parsed.vlans.to_string()))?,
             Output::Json(w) => {
                 w.write_all(if self.count == 0 { b"\n" } else { b",\n" })?;
-                serde_json::to_writer(w, &Summary::from(p))?;
+                serde_json::to_writer(w, &Summary::new(p, p.parsed.vlans.ids()))?;
             }
         }
         self.count += 1;

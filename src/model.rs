@@ -169,6 +169,40 @@ pub struct DnsMeta {
     pub rcode: u8,
 }
 
+/// No heap allocation for untagged, VLAN or QinQ traffic. Ordering is
+/// outside-to-inside; [100, 10] and [200, 10] are distinct broadcast domains.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum VlanStack {
+    #[default]
+    Untagged,
+    One(u16),
+    Pair([u16; 2]),
+    Nested(Arc<[u16]>),
+}
+
+impl VlanStack {
+    pub fn ids(&self) -> &[u16] {
+        match self {
+            Self::Untagged => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Pair(pair) => pair,
+            Self::Nested(tags) => tags,
+        }
+    }
+}
+
+impl fmt::Display for VlanStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, id) in self.ids().iter().enumerate() {
+            if i != 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{id}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TcpPrefix {
     pub seq: Option<u32>,
@@ -184,7 +218,8 @@ pub struct Parsed {
     pub dst: Option<IpAddr>,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
-    pub vlan: Option<u16>,
+    pub vlans: VlanStack,
+    pub if_index: Option<u32>,
     pub tcp: Option<TcpMeta>,
     /// Header fields captured before the window; never sufficient to infer sequence extent.
     pub tcp_prefix: Option<Box<TcpPrefix>>,
@@ -247,7 +282,9 @@ fn address(ip: Option<IpAddr>, port: Option<u16>) -> String {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FlowKey {
     pub iface: Arc<str>,
-    pub vlan: Option<u16>,
+    pub linktype: u32,
+    pub vlans: VlanStack,
+    pub if_index: Option<u32>,
     pub protocol: Protocol,
     pub a: SocketAddr,
     pub b: SocketAddr,
@@ -256,8 +293,11 @@ pub struct FlowKey {
 impl fmt::Display for FlowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.protocol, self.iface)?;
-        if let Some(tag) = self.vlan {
-            write!(f, ".{tag}")?;
+        if let Some(index) = self.if_index {
+            write!(f, "#{index}")?;
+        }
+        if !self.vlans.ids().is_empty() {
+            write!(f, ".{}", self.vlans)?;
         }
         write!(f, " {} ↔ {}", self.a, self.b)
     }
@@ -288,7 +328,9 @@ impl Packet {
         let (a, b) = (p.source()?, p.destination()?);
         Some(FlowKey {
             iface: Arc::clone(&self.frame.iface),
-            vlan: p.vlan,
+            linktype: self.frame.linktype,
+            vlans: p.vlans.clone(),
+            if_index: p.if_index,
             protocol: p.protocol,
             a: a.min(b),
             b: a.max(b),
@@ -297,7 +339,12 @@ impl Packet {
 
     pub fn in_flow(&self, key: &FlowKey) -> bool {
         let p = &self.parsed;
-        if self.frame.iface != key.iface || p.protocol != key.protocol || p.vlan != key.vlan {
+        if self.frame.iface != key.iface
+            || self.frame.linktype != key.linktype
+            || p.if_index != key.if_index
+            || p.protocol != key.protocol
+            || p.vlans != key.vlans
+        {
             return false;
         }
         let pair = (p.source(), p.destination());

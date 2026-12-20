@@ -225,6 +225,7 @@ enum Number {
     CapLen,
     PayloadLen,
     Vlan,
+    InterfaceIndex,
     Stream,
     TcpFlags,
     Seq,
@@ -245,7 +246,8 @@ impl Number {
             Self::WireLen => p.frame.original_len.into(),
             Self::CapLen => p.frame.data.len() as u64,
             Self::PayloadLen => p.payload().len() as u64,
-            Self::Vlan => d.vlan?.into(),
+            Self::Vlan => return None, // multi-valued; matched separately
+            Self::InterfaceIndex => d.if_index?.into(),
             Self::Stream => return (p.analysis.session != 0).then_some(p.analysis.session),
             Self::TcpFlags => d.tcp_flags()?.into(),
             Self::Seq => d.tcp_seq()?.into(),
@@ -320,6 +322,18 @@ enum Test {
     Text(Text, Op, String),
 }
 
+// Like address/port comparisons, inequality requires at least one value and
+// rejects the packet if *any* of its occurrences equals the operand.
+fn any_number(mut values: impl Iterator<Item = u64>, cmp: Option<(Op, u64)>) -> bool {
+    match cmp {
+        None => values.next().is_some(),
+        Some((Op::Ne, value)) => {
+            values.next().is_some_and(|n| n != value) && values.all(|n| n != value)
+        }
+        Some((op, value)) => values.any(|n| op.number(n, value)),
+    }
+}
+
 impl Test {
     fn matches(&self, p: &Packet) -> bool {
         let d = &p.parsed;
@@ -331,6 +345,9 @@ impl Test {
             Self::Port(side, op, port) => side.matches(d.src_port, d.dst_port, op, |v| {
                 op.number(v.into(), port.into())
             }),
+            Self::Number(Number::Vlan, cmp) => {
+                any_number(d.vlans.ids().iter().copied().map(u64::from), cmp)
+            }
             Self::Number(field, cmp) => field
                 .get(p)
                 .is_some_and(|v| cmp.is_none_or(|(op, value)| op.number(v, value))),

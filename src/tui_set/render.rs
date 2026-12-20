@@ -515,7 +515,10 @@ fn cell(
     match c {
         No => f.id.to_string(),
         Time => time_mode.format(f.timestamp(), origin),
-        Iface => f.iface.to_string(),
+        Iface => match d.if_index {
+            Some(i) => format!("{}#{i}", f.iface),
+            None => f.iface.to_string(),
+        },
         Proto => d.label().to_string(),
         Len => f.original_len.to_string(),
         Caplen => f.data.len().to_string(),
@@ -525,7 +528,7 @@ fn cell(
         Info => d.info.clone(),
         Sport => d.src_port.map(|p| p.to_string()).unwrap_or_default(),
         Dport => d.dst_port.map(|p| p.to_string()).unwrap_or_default(),
-        Vlan => d.vlan.map(|v| v.to_string()).unwrap_or_default(),
+        Vlan => d.vlans.to_string(),
         Stream => {
             if p.analysis.session == 0 {
                 String::new()

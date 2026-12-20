@@ -288,8 +288,10 @@ impl<'a> Parser<'a> {
     }
 
     fn number(&mut self, name: &str, field: Number) -> Result<Test, String> {
-        if matches!(field, Number::Rtt | Number::DnsTime | Number::Vlan)
-            && !matches!(self.next, Token::Compare(_))
+        if matches!(
+            field,
+            Number::Rtt | Number::DnsTime | Number::Vlan | Number::InterfaceIndex
+        ) && !matches!(self.next, Token::Compare(_))
             && !matches!(self.next, Token::Word(s) if s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')))
         {
             return Ok(Test::Number(field, None));
@@ -353,6 +355,7 @@ fn number_field(name: &str) -> Option<Number> {
         "frame.cap_len" | "caplen" => Number::CapLen,
         "payload.len" => Number::PayloadLen,
         "vlan" | "vlan.id" => Number::Vlan,
+        "sll.ifindex" | "sll2.ifindex" => Number::InterfaceIndex,
         "stream" | "tcp.stream" | "udp.stream" => Number::Stream,
         "tcp.flags" => Number::TcpFlags,
         "tcp.seq" => Number::Seq,

@@ -404,7 +404,7 @@ pub struct Analyzer {
     counters: Counters,
     flows: Table<FlowKey, Flow>,
     endpoints: Table<IpAddr, Activity>,
-    interfaces: Table<Arc<str>, InterfaceStats>,
+    interfaces: Table<(Arc<str>, Option<u32>), InterfaceStats>,
     finding_capacity: usize,
     findings: VecDeque<Finding>,
     seconds: [Bin; HISTORY],
@@ -454,7 +454,10 @@ impl Analyzer {
             Bin::record(&mut self.seconds, now / SECOND, bytes);
             Bin::record(&mut self.slices, now / (SECOND / RATE_SLICES as u64), bytes);
         }
-        if let Some(iface) = self.interfaces.touch(&p.frame.iface) {
+        if let Some(iface) = self
+            .interfaces
+            .touch(&(p.frame.iface.clone(), p.parsed.if_index))
+        {
             iface.total.add(bytes);
             iface.directions.add(direction, bytes);
             iface.last_id = p.frame.id;
@@ -557,7 +560,15 @@ impl Analyzer {
             interfaces: self.interfaces.top(
                 limit,
                 |i| i.total.bytes,
-                |name, stats| (name.clone(), *stats),
+                |(name, index), stats| {
+                    (
+                        match index {
+                            Some(i) => format!("{name}#{i}").into(),
+                            None => name.clone(),
+                        },
+                        *stats,
+                    )
+                },
             ),
             findings: self.findings.iter().rev().take(limit).copied().collect(),
         }
