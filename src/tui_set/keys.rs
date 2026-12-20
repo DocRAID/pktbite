@@ -331,10 +331,16 @@ impl App {
                     ));
                 }
                 self.session.as_mut().unwrap().clear();
+                // Invalidate even a frozen, partially filtered snapshot before
+                // refreshing. Otherwise the old pending pass can keep it pinned.
+                if let Store::Live(window) = &mut self.store {
+                    *window = Window::default();
+                }
                 self.view.clear();
+                self.detail = Detail::default();
                 self.frozen = false;
                 self.refresh_live()?;
-                self.note("Live clear requested; recordings retained");
+                self.note("Live view cleared; recording files unchanged");
             }
         }
         Ok(())

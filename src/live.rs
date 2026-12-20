@@ -172,10 +172,15 @@ impl Ingest {
     fn clear(&mut self) {
         self.analyzer.reset(MAX_FLOWS);
         self.analyzer.publish_progress();
+        let empty = Arc::default();
         let mut p = self.shared.published.lock().expect("capture publication");
-        p.status.cleared += p.ring.window.len() as u64;
-        p.ring.clear();
-        p.status.stats = Arc::new(Snapshot::default());
+        let removed = p.ring.clear();
+        p.status.cleared += removed.len() as u64;
+        let previous = std::mem::replace(&mut p.status.stats, empty);
+        // A refresh must see either the pending barrier or the cleared state.
+        self.shared.clear.store(false, Ordering::Release);
+        drop(p);
+        drop((removed, previous));
     }
 
     fn drain(&mut self, rx: queue::Receiver, recording: bool) {
@@ -185,7 +190,7 @@ impl Ingest {
         let mut last_publish = last_flush;
         let mut dashboard = false;
         while let Some(pressure) = rx.receive(&mut frames) {
-            if self.shared.clear.swap(false, Ordering::AcqRel) {
+            if self.shared.clear.load(Ordering::Acquire) {
                 self.clear();
             }
             if !frames.is_empty() {
@@ -261,6 +266,9 @@ impl Ingest {
             self.drain(rx, recording);
         });
         self.recorder = recorder;
+        if self.shared.clear.load(Ordering::Acquire) {
+            self.clear();
+        }
         self.publish(false);
     }
 }
@@ -377,7 +385,15 @@ impl Session {
 
     pub fn refresh(&self, window: Option<&mut Window>) -> Status {
         let p = self.shared.published.lock().expect("capture publication");
-        let status = p.status.clone();
+        let mut status = p.status.clone();
+        if self.shared.clear.load(Ordering::Acquire) {
+            drop(p);
+            status.stats = Arc::default();
+            if let Some(window) = window {
+                *window = Window::default();
+            }
+            return status;
+        }
         if let Some(window) = window {
             let current = &p.ring.window;
             if window.last_id() != current.last_id() || window.first_id() != current.first_id() {
@@ -408,11 +424,15 @@ impl Session {
     pub fn stop(&mut self) -> io::Result<()> {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            self.idle = Some(
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other("capture worker panicked"))?,
-            );
+            let mut owner = worker
+                .join()
+                .map_err(|_| io::Error::other("capture worker panicked"))?;
+            // A clear can arrive after the last receive, even after the worker
+            // has exited but before the UI has reaped it. Never carry it over.
+            if self.shared.clear.load(Ordering::Acquire) {
+                owner.clear();
+            }
+            self.idle = Some(owner);
         }
         Ok(())
     }

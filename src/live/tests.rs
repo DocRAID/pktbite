@@ -175,6 +175,58 @@ fn failed_rotation_is_reported_and_does_not_overwrite_or_lie_about_count() {
 }
 
 #[test]
+fn clear_at_disconnect_never_republishes_old_frames_or_clears_the_restart() {
+    use crate::extension::{channel, Interests};
+    let dir = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let resumed = tempfile::tempdir().unwrap();
+    let path = dir.path().join("persistent.pcapng");
+    let (tx, rx) = channel(
+        Interests {
+            metadata: true,
+            statistics: true,
+            ..Default::default()
+        },
+        8,
+    );
+    let mut session = Session::from_inputs(
+        options(path.clone()),
+        vec![file_source(dir.path(), 3)],
+        Some(tx),
+    )
+    .unwrap();
+    session.stop().unwrap();
+    let mut view = Window::default();
+    assert_eq!(session.refresh(Some(&mut view)).stats.total.packets, 3);
+    let frozen = view.clone();
+    session.launch(vec![file_source(idle.path(), 0)]).unwrap();
+    session.clear();
+    assert_eq!(session.refresh(Some(&mut view)).stats.total.packets, 0);
+    assert!(view.is_empty());
+    session.stop().unwrap();
+    assert_eq!(session.refresh(Some(&mut view)).cleared, 3);
+    assert!(view.is_empty());
+    assert_eq!(frozen.last_id(), Some(3));
+    assert_eq!(rx.statistics().unwrap().total.packets, 0);
+    session
+        .launch(vec![file_source(resumed.path(), 2)])
+        .unwrap();
+    session.finish().unwrap();
+    let status = session.refresh(Some(&mut view));
+    assert_eq!((view.first_id(), view.last_id()), (Some(4), Some(5)));
+    assert_eq!(
+        (status.cleared, status.stats.total.packets, status.synced),
+        (3, 2, 5)
+    );
+    assert_eq!(rx.statistics().unwrap().total.packets, 2);
+    let mut saved = CaptureReader::new(File::open(path).unwrap()).unwrap();
+    for id in 1..=5 {
+        assert_eq!(rx.try_recv().unwrap().frame_id, id);
+        assert_eq!(saved.next_frame().unwrap().unwrap().0.id, id);
+    }
+    assert!(saved.next_frame().unwrap().is_none());
+}
+#[test]
 fn reopening_capture_keeps_ids_and_recording_without_touching_frozen_view() {
     let dir = tempfile::tempdir().unwrap();
     let more = tempfile::tempdir().unwrap();

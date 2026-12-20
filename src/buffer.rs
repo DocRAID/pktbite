@@ -106,9 +106,10 @@ impl PacketBuffer {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.window = Window::default();
+    /// Transfer the old pages to the caller for disposal outside any shared lock.
+    pub fn clear(&mut self) -> Window {
         self.bytes = 0;
+        std::mem::take(&mut self.window)
     }
 }
 
