@@ -23,6 +23,8 @@ pktbite -r trace.pcapng
 pktbite -r trace.pcap -Y 'tcp.port == 443 or dns' --export selected.pcapng
 pktbite -r trace.pcapng --local-ip 192.0.2.10 -Y 'dns.response' --export responses.csv
 pktbite -r trace.pcapng -Y 'tcp.analysis.retransmission' --export retransmissions.json
+pktbite -r trace.pcapng --analysis deep -Y 'ip.reassembled or tcp.reassembled'
+pktbite -r trace.pcapng --analysis lightweight --time relative
 
 pktbite --list-devices
 pktbite                         # choose an interface and capture preset
@@ -35,6 +37,17 @@ pktbite -i eth0 --filter 'tcp' -w traffic.pcapng --rotate-bytes 268435456 --rota
 `--filter` is **capture BPF**. It runs before packets enter Pktbite. `-Y` / `--display-filter` and `/` control the **display** and filtered exports, not what `-w` records. The dashboard covers all analyzed packets, and Follow Stream looks at the whole retained session, not only visible rows.
 
 Interactive use requires a terminal on stdin and stdout. For a script, combine `--read` and `--export`. The batch path reads once, analyzes both sides before filtering, and skips the interactive file index. A failed read, invalid filter, empty result or existing output path returns a nonzero status without publishing a partial export.
+
+## Analysis levels
+
+Choose `--analysis` for live capture, offline navigation or batch export. Opening packet details still decodes the selected frame on demand. This does not run historical analysis retroactively. Filters and color rules that require a higher level are rejected rather than returning misleading empty results.
+
+| Level | Background analysis |
+| --- | --- |
+| `capture` | Frame metadata, wire traffic and raw frame searches. No network header parsing |
+| `lightweight` | Link, network and transport headers, including available fields from short TCP headers |
+| `standard` (default) | Packet-level applications, transport sessions, TCP/DNS timing, Expert and Follow Stream |
+| `deep` | Also verify checksums, reassemble IP fragments and follow selected application message boundaries across TCP segments |
 
 ## Packet list
 
@@ -49,7 +62,7 @@ Interactive use requires a terminal on stdin and stdout. For a script, combine `
 | `F` or `Ctrl+F`, `n` / `N` | Search the view; next / previous match, wrapping once |
 | `m` or `Space`, `M` | Mark a packet; toggle marked-only view |
 | `a` or `Tab`, `t` | Open the overview or conversations |
-| `K` | View driver and interface drops, source, recorder and overflow counters |
+| `K` | View analysis level, driver and interface drops, queue occupancy, high-water marks, waits and storage counters |
 | `s` | Follow the selected TCP or UDP session |
 | `y` | Copy the packet summary and captured hex bytes |
 | `p` | Freeze / resume the view. Live capture and recording **continue**. Offline indexing pauses |
@@ -57,6 +70,7 @@ Interactive use requires a terminal on stdin and stdout. For a script, combine `
 | `c` | Confirm clearing the live window. This does not erase the recording |
 | `e` | Export matching packets to a new `.pcapng`, `.pcap`, `.csv` or `.json` file |
 | `C`, `R`, `P` | Change columns, add a color rule, save a new profile |
+| `←` / `→`, `T` | Scroll packet columns; cycle UTC, epoch and relative time |
 | `Esc` | Cancel input or an operation; go back; clear conversation focus or marked-only mode |
 | `?` / `F1`, `q`, `Ctrl+C` | Help, quit from the list, quit from any pane |
 
@@ -66,13 +80,13 @@ Packet numbers do not change when a filter is applied or the live window rolls o
 
 Use `↑` / `↓` to select a field and `←` / `→`, `Space` or `Enter` to fold or expand layers. `Tab` switches between fields and bytes. Moving the byte cursor selects the corresponding field; moving through fields highlights the encoded range in both hex and ASCII. `n` / `N` move between packets. `y` copies the selected value or highlighted bytes.
 
-Windows uses the system clipboard. Unix sends an OSC 52 request; over SSH your terminal must permit clipboard writes. Use export for large packets. Copied data, captures, raw streams and saved filter history can contain sensitive information.
+Reassembled and calculated fields have no single span in the captured frame. They do not highlight unrelated bytes. Byte focus copies only the selected bytes. Windows uses the system clipboard. Unix sends an OSC 52 request; over SSH your terminal must permit clipboard writes. Large selections may exceed the clipboard or terminal limit; use export instead. Copied data, captures, raw streams and saved filter history can contain sensitive information.
 
 ### Dashboard and expert findings
 
 `Tab` cycles through overview, conversations, endpoints, interfaces, TCP/DNS timing and expert findings. Select a conversation and press `Enter` to focus the packet list. `Enter` on a finding jumps to the packet if it is still available and visible. `Esc` returns to the list.
 
-Rates are packets per second and **bits** per second. The I/O graphs use one-second bins for the recent minute. Offline rates use the capture clock, not replay speed. The list time is UTC; packet details and structured exports retain the epoch timestamp at nanosecond resolution.
+Overall and per-interface rates use a sliding second of wire traffic, in packets and **bits** per second. The I/O graphs use one-second bins for the recent minute. Offline rates use the capture clock, not replay speed. Untimed pcapng records contribute to totals but not rates or timing samples. A timestamp of zero is a real timestamp. The Interfaces tab separates Linux cooked v2 interface indices; TCP / DNS also shows reassembly and suspect checksum counts in deep mode.
 
 Direction uses capture metadata, cooked link headers or known local IP addresses. Pass `--local-ip` repeatedly for offline files or extra local addresses. Traffic without enough evidence stays `unknown`. Driver counters vary by platform; unavailable counters are not evidence of zero loss. Window evictions and driver drops are reported separately.
 
@@ -95,6 +109,8 @@ ip.src == 192.0.2.1 or ipv6.dst == 2001:db8::1
 (tcp.flags.syn and not tcp.flags.ack) or tcp.analysis.retransmission
 tcp.analysis.ack_rtt > 100ms or dns.time > 250ms
 frame.len > 1500 and vlan.id == 42
+sll.ifindex == 3 and vlan.id == 100 and vlan.id == 10
+dns.rcode == 16 or dns.opcode == 5
 frame.cap_len < 64 or malformed
 iface == "eth0" and tcp.stream == 37
 payload contains "GET "
@@ -102,35 +118,46 @@ payload contains "GET "
 
 Other fields include `host`, `src`, `dst`, `sport`, `dport`, `frame.number`, `tcp.seq`, `tcp.ack`, `tcp.window`, `tcp.len`, `tcp.analysis.duplicate_ack`, `tcp.analysis.out_of_order`, `tcp.analysis.zero_window`, `dns.id`, `dns.rcode`, `info` and `app`. Use explicit `ns`, `us`, `ms` or `s` for time comparisons. The stream number is the first observed packet number of that session.
 
-`F` searches without changing the filter. Enter plain text, `hex:de ad be ef` for raw frame bytes, or `filter:tcp.flags.syn` for a predicate. The search, stream and export commands wait for the initial index and current filter pass to finish. `Esc` cancels a running scan or export.
+`vlan.id` tests the whole tag stack. DNS fields test every decoded message; `!=` requires at least one value and no equal value. In deep mode, `ip.reassembled` and `tcp.reassembled` match the completing frame. `checksum.suspect` is a diagnostic, not proof of corruption: NIC offload can produce an apparent mismatch. Missing data is not a passing checksum.
+
+`F` searches without changing the filter. Enter plain text, `hex:de ad be ef` for raw frame bytes, or `filter:tcp.flags.syn` for a predicate. A raw search can be cancelled even within a large frame; it never joins separate packets. The search, stream and export commands wait for the initial index and current filter pass to finish. `Esc` cancels a running job. During a display filter rebuild, it restores the previous view without adding the cancelled expression to history.
 
 ## Columns, colors and profiles
 
 Use `C` for a comma-separated list of column names, `R` for a `color:filter` rule and `P` to save a new JSON profile. Rules are tried in order, first match wins. `-` clears custom rules. A profile contains column order, colors, preview preference, active display filter and recent successful filters. It does not store packet data or automatically change capture settings.
 
 ```sh
-pktbite -r trace.pcapng --columns no,time,proto,src,dst,rtt,dns_time,info \
+pktbite -r trace.pcapng --time epoch --columns no:10,time:21,proto,src:48,dst:48,rtt,dns_time,info \
   --color-rule 'red:tcp.analysis.retransmission' --color-rule 'yellow:malformed'
 pktbite --profile investigation.json -r trace.pcapng
 ```
 
 Available columns: `no`, `time`, `iface`, `proto`, `len`, `src`, `dst`, `info`, `caplen`, `direction`, `sport`, `dport`, `stream`, `rtt`, `dns_time`, `vlan`, `flags`, `seq`, `ack`, `linktype`, `expert`. Narrow terminals hide lower-priority default columns. Custom columns are laid out in the requested order as space permits.
 
+Use `name:width` (3–256 cells) to override a width. Clipped values end in `…`. Profiles save widths and `--time utc|epoch|relative`. Relative time starts at the first timestamped frame in capture order. Interactive input and recalled expressions must be single-line text of at most 4096 UTF-8 bytes. A rejected paste leaves the original draft intact.
+
 ## Recording and storage
 
 - `-w` / `--write` records accepted live packets to a **new** file. Use `.pcapng` for multiple interfaces, interface names and direction metadata. Classic pcap represents only one interface/link type. Files are never opened for overwrite. Capture or recording failure is reported; a failed writer is not silently restarted.
 - `--rotate-bytes` and `--rotate-seconds` apply to `--write`. The first limit reached starts the next file on a whole-packet boundary, using packet timestamps. `trace.pcapng` is followed by `trace.0002.pcapng`, `trace.0003.pcapng`, etc. A single large packet can exceed the size threshold. Rotation does not delete older recordings.
-- The live window defaults to 10,000 packets (`--buffer-size`, maximum 1,000,000) and also has a 256 MiB captured-byte limit. `--snaplen` defaults to 262,144 bytes and `--kernel-buffer` to 4 MiB per interface. `--promisc` is opt-in.
+- With `-w` the recorder receives frames in capture queue order before analysis. Each queue is limited to 32 MiB. A sustained bottleneck can still cause driver drops. Accepted, flushed and synced counts are distinct: only synced packets have passed a file synchronization checkpoint. Stop drains acquired packets; clearing the live window does not truncate the file or reuse packet IDs.
+- The live window defaults to 10,000 packets (`--buffer-size`, maximum 1,000,000) with a 256 MiB budget for captured bytes, reassembled datagrams and variable analysis data. This is not a process memory limit. `--snaplen` defaults to 262,144 bytes and `--kernel-buffer` to 4 MiB per interface. `--promisc` is opt-in.
 - By default, evictions spill to a private directory under the system temporary directory. `--spill-dir DIR` changes the parent; `--no-spill` disables this without disabling `--write`. Spill is rolling storage, **not a lossless archive**. It uses roughly 8 MiB segments, budgets up to 10% of the volume and prunes oldest segments under space pressure. The UI reports retained, pruned and discarded counts.
-- On exit, keep overflow segments, back them up with the in-memory tail into a new directory (`merged.pcapng`), or delete them. Keeping the segments alone does **not** save the tail. For complete recording, use `--write` from the start. A failed backup does not delete its source segments.
+- On exit, back up retained segments plus the live window into a new directory (`merged.pcapng`), save just the window to a new pcapng file, or explicitly discard it. A failed backup leaves the originals available for retry. If the terminal is lost and recording is unconfirmed, Pktbite attempts to preserve the window as `tail.pcapng` in private spill storage. `--no-spill` forbids automatic recovery; without an interactive save or complete `--write` recording those packets can be lost.
 - Offline files are read sequentially in short indexing steps. Packet bytes are read on demand, and large indexes use temporary disk pages. The live ring limit does not discard earlier packets from an offline file. Do not modify the capture while it is open. Input records above 16 MiB are rejected; a truncated record reports its frame and read offset.
-- JSON is an array and CSV includes a header. Both contain packet metadata, endpoint and protocol fields, flags, timing, summary and findings rather than raw payload. Use pcapng for bytes. Store `timestamp_ns` in a 64-bit integer; floating-point JSON readers may round large values.
+- JSON is an array and CSV includes a header. Both include analysis fields rather than raw payload, including `vlan_stack`, `interface_index`, `dns_messages`, checksum status and reassembly origin frame numbers. The DNS list is JSON-encoded in CSV. Store `timestamp_ns` in a 64-bit integer; untimed records use JSON null or an empty CSV field. Classic pcap cannot preserve a missing timestamp; use pcapng. Raw capture exports contain only selected wire frames, not synthesized packets or automatically added dependencies.
 
 ## Protocol coverage and limits
 
 Pktbite understands Ethernet, stacked VLAN tags, Linux cooked v1/v2, loopback and raw IP, ARP, IPv4, IPv6 extension headers, TCP options, UDP, ICMP and ICMPv6. On-demand dissection includes length checks and checksum diagnostics where enough data is available. Unknown link types remain inspectable as raw bytes.
 
-Application dissection includes DNS, mDNS, LLMNR, DHCP/DHCPv6 and NTP. It also recognizes selected TLS handshakes and SNI, HTTP/1 request or response lines, the HTTP/2 connection preface, QUIC long headers, SSH identification, MQTT and RDP headers. These are bounded, packet-level dissections, not complete application decoders. Follow Stream reassembles TCP payload for inspection; it does not re-run application dissectors across segments. There is no IP fragment reassembly or traffic decryption.
+IEEE 802.3 length bounds separate LLC/SNAP data from padding. Sessions distinguish the capture interface, cooked interface index and ordered VLAN stack. Application dissection includes DNS, mDNS, LLMNR, DHCP/DHCPv6 and NTP. DNS supports multiple length-prefixed TCP messages, extended EDNS response codes and UPDATE sections. Pktbite also recognizes selected TLS handshakes and SNI, HTTP/1 request or response lines, the HTTP/2 connection preface, QUIC long headers, SSH identification, MQTT and RDP headers.
+
+Deep mode can complete IPv4 and IPv6 datagrams, length-prefixed TCP DNS/LLMNR, TLS records and handshakes, and HTTP/1 start lines across frames. It tracks up to 128 fragment sets (256 pieces each) and 128 TCP directions (64 KiB of queued out-of-order bytes per direction). Missing data, overlaps, mid-session starts and state eviction can prevent decoding. These are bounded dissectors, not traffic decryption or complete application transcripts.
+
+## Local analysis consumers
+
+The Rust library offers `extension::channel` with opt-in packet metadata, session activity, protocol results, expert findings and aggregate statistics. Supply the publisher to `Analyzer::with_events`, `Offline::open_with_events` or `Session::start_with_events`. A slow subscriber can lose events; `Subscription::dropped` counts these separately from capture loss. The feed never includes raw packet bytes. Hand off an exact wire range separately with `SelectedBytes::new` or `Detail::selected_bytes`. Metadata may still contain sensitive addresses. Pktbite does not invoke AI services or send data to a remote analyzer.
 
 ## License
 
