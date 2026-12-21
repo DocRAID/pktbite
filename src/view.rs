@@ -76,7 +76,22 @@ struct Selection {
     index: usize,
 }
 
+// A display edit keeps the committed rank index by ownership, not by copying
+// packet IDs or re-reading the file. Subsequent edits share the same checkpoint.
+struct Checkpoint {
+    filter: DisplayFilter,
+    matches: Matches,
+    next: u64,
+    focus: Option<FlowKey>,
+    marked_only: bool,
+    selection: Option<Selection>,
+    restore: Option<u64>,
+    top: usize,
+    follow: bool,
+}
+
 pub struct View {
+    checkpoint: Option<Box<Checkpoint>>,
     first: u64,
     next: u64,
     filter: DisplayFilter,
@@ -94,6 +109,7 @@ pub struct View {
 impl View {
     pub fn new(filter: DisplayFilter, follow: bool) -> Self {
         Self {
+            checkpoint: None,
             first: 1,
             next: 1,
             filter,
@@ -212,6 +228,49 @@ impl View {
             .min(self.len().saturating_sub(self.rows));
         self.top..(self.top + rows).min(self.len())
     }
+    pub fn rebuilding(&self) -> bool {
+        self.checkpoint.is_some()
+    }
+
+    fn begin_change(&mut self, filter: Option<DisplayFilter>) {
+        let old = filter.map(|f| std::mem::replace(&mut self.filter, f));
+        if self.checkpoint.is_none() && self.scanned() != 0 {
+            self.checkpoint = Some(Box::new(Checkpoint {
+                filter: old.unwrap_or_else(|| self.filter.clone()),
+                matches: std::mem::take(&mut self.matches),
+                next: self.next,
+                focus: self.focus.clone(),
+                marked_only: self.marked_only,
+                selection: self.selection,
+                restore: self.restore,
+                top: self.top,
+                follow: self.follow,
+            }));
+        }
+        self.rebuild();
+    }
+
+    pub fn cancel_rebuild(&mut self) -> bool {
+        let Some(saved) = self.checkpoint.take() else {
+            return false;
+        };
+        self.filter = saved.filter;
+        self.focus = saved.focus;
+        self.marked_only = saved.marked_only;
+        self.restore = saved.restore;
+        self.selection = saved.selection;
+        self.follow = saved.follow;
+        self.matches = saved.matches;
+        self.next = saved.next;
+        // Marks can change even while a pass is in progress. Restore their
+        // ranks from the current sparse mark list, never a stale copy of it.
+        if self.marked_only {
+            self.rebuild();
+        }
+        self.top = saved.top;
+        true
+    }
+
     fn rebuild(&mut self) {
         self.next = self.first;
         self.matches = Matches::default();
@@ -222,19 +281,20 @@ impl View {
     pub fn set_filter(&mut self, text: &str, level: AnalysisLevel) -> Result<(), String> {
         let parsed = DisplayFilter::parse(text)?;
         parsed.validate_level(level)?;
-        self.filter = parsed;
-        self.rebuild();
+        if self.filter.raw() != parsed.raw() {
+            self.begin_change(Some(parsed));
+        }
         Ok(())
     }
     pub fn focus_on(&mut self, flow: Option<FlowKey>) {
+        self.begin_change(None);
         self.focus = flow;
         self.follow = false;
-        self.rebuild();
     }
     pub fn toggle_marked_only(&mut self) {
+        self.begin_change(None);
         self.marked_only = !self.marked_only;
         self.follow = false;
-        self.rebuild();
     }
     pub fn toggle_mark(&mut self) -> Option<bool> {
         let selection = self.selection?;
@@ -250,6 +310,7 @@ impl View {
         Some(marked)
     }
     pub fn clear(&mut self) {
+        self.checkpoint = None;
         self.focus = None;
         self.marks = Marks::default();
         self.marked_only = false;
@@ -309,6 +370,9 @@ impl View {
     pub fn sync(&mut self, store: &mut Store, advance_source: bool) -> io::Result<Option<u64>> {
         let range = store.ids();
         let expired = self.selected().filter(|id| !range.contains(id));
+        if self.first != range.start {
+            self.checkpoint = None;
+        }
         if range.is_empty() {
             self.first = range.start;
             self.next = range.start;
@@ -327,6 +391,9 @@ impl View {
         }
         if self.next < range.end {
             self.scan(store, range.end)?;
+        }
+        if self.next == range.end {
+            self.checkpoint = None;
         }
         if advance_source && self.next == range.end {
             if let Store::Offline(file) = store {
@@ -474,6 +541,47 @@ mod tests {
         while view.pending(store) {
             view.sync(store, false).unwrap();
         }
+    }
+
+    #[test]
+    fn cancelling_superseded_passes_recovers_ranks_and_current_marks_without_rescanning() {
+        let mut ring = PacketBuffer::new(64);
+        for id in 1..=64 {
+            append(&mut ring, id);
+        }
+        let mut store = Store::Live(ring.window);
+        let mut v = View::new(DisplayFilter::parse("tcp").unwrap(), false);
+        finish(&mut v, &mut store);
+        v.select_id(49).unwrap();
+        v.toggle_mark();
+        v.viewport(5);
+        let top = v.top;
+        v.set_filter("udp", AnalysisLevel::Standard).unwrap();
+        v.scan(&mut store, 11).unwrap();
+        v.select_id(8).unwrap();
+        v.toggle_mark();
+        v.set_filter("frame.number < 4", AnalysisLevel::Standard)
+            .unwrap();
+        v.scan(&mut store, 7).unwrap();
+        assert!(v.cancel_rebuild());
+        assert!(!v.pending(&store));
+        assert_eq!(
+            (v.filter().raw(), v.len(), v.selected(), v.top),
+            ("tcp", 32, Some(49), top)
+        );
+        assert_eq!(v.id(24).unwrap(), Some(49));
+        assert!(v.marked(49) && v.marked(8));
+        v.toggle_marked_only();
+        finish(&mut v, &mut store);
+        v.set_filter("udp", AnalysisLevel::Standard).unwrap();
+        v.scan(&mut store, 11).unwrap();
+        assert!(v.cancel_rebuild());
+        finish(&mut v, &mut store);
+        assert_eq!(
+            (v.marked_only(), v.len(), v.selected()),
+            (true, 1, Some(49))
+        );
+        assert!(!v.cancel_rebuild());
     }
 
     #[test]

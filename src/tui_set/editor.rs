@@ -8,7 +8,8 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const MAX_INPUT_BYTES: usize = 4096;
+#[cfg(test)]
+use pktbite::profile::MAX_INPUT_BYTES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -108,22 +109,9 @@ impl Editor {
         if txt.is_empty() {
             return;
         }
-        if txt.len() > MAX_INPUT_BYTES.saturating_sub(self.text.len()) {
+        if let Err(e) = pktbite::profile::validate_input(txt, self.text.len()) {
             self.rejected = true;
-            self.error = Some(format!(
-                "Input rejected: {MAX_INPUT_BYTES} byte limit. Edit or Esc to cancel"
-            ));
-            return;
-        }
-        if txt
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
-            self.rejected = true;
-            self.error = Some(
-                "Input rejected: no line breaks or control characters. Edit or Esc to cancel"
-                    .into(),
-            );
+            self.error = Some(e);
             return;
         }
         self.text.insert_str(self.cursor, txt);

@@ -120,6 +120,27 @@ fn invalid_filter_keeps_view_history_and_error_editor_then_marks_export_exact_id
 }
 
 #[test]
+fn escape_restores_previous_filter_without_recording_cancelled_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 6);
+    idle(&mut app);
+    send(&mut app, Down);
+    send(&mut app, Char('m'));
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste("udp");
+    send(&mut app, Enter);
+    send(&mut app, Char('/'));
+    app.editor.as_mut().unwrap().paste(" and frame.number > 4");
+    app.key(Enter.into()).unwrap();
+    assert!(text(&mut app, 110, 22).contains("Esc restore previous view"));
+    send(&mut app, Esc);
+    assert_eq!(app.profile.history(), &["udp"]);
+    assert!(app.view.marked(2));
+    assert_eq!((app.view.len(), app.view.selected()), (6, Some(2)));
+    assert!(text(&mut app, 110, 22).contains("previous view restored"));
+}
+
+#[test]
 fn horizontal_navigation_and_time_modes_do_not_change_the_selected_frame() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 3);

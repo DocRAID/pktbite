@@ -126,7 +126,10 @@ impl Cli {
         filter
             .validate_level(self.analysis)
             .map_err(io::Error::other)?;
-        profile.remember(&filter);
+        if self.export.is_none() {
+            pktbite::profile::validate_input(filter.raw(), 0).map_err(io::Error::other)?;
+            profile.remember(&filter);
+        }
         Ok((profile, filter))
     }
 

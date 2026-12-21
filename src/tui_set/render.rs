@@ -22,6 +22,7 @@ const HELP: &[&str] = &[
     "/               Display expression, Up/Down history, Ctrl+U clear input",
     "                tcp and (port 80 or port 443)  |  dns and not dns.response",
     "x               Clear display filter (does not change BPF or recording)",
+    "Esc             Cancel a filter pass and restore the previous view",
     "ANALYSIS",
     "a or Tab        Dashboard: rates, conversations, endpoints, latency, expert",
     "t               Conversations; Enter focus a flow; Esc unfocus",
@@ -273,13 +274,28 @@ impl App {
                     Color::LightGreen
                 },
             )
+        } else if self.mode == Mode::List && self.view.rebuilding() {
+            let range = self.store.ids();
+            (
+                format!(
+                    "Filtering {} / {}  •  Esc restore previous view",
+                    self.view.scanned(),
+                    range.end - range.start
+                )
+                .into(),
+                Color::Yellow,
+            )
         } else if let Some(s) = status {
             (format!("Spill {}   pruned {}   discarded {}   p freeze   r stop/restart   K capture details",s.spill.retained,s.spill.pruned,s.discarded).into(),if s.discarded+s.spill.pruned>0{Color::Yellow}else{Color::Gray})
         } else {
             (Cow::Borrowed("m mark   M marked only   t conversations   v preview   C columns   R colors   P profile"),Color::Gray)
         };
         let mut lines = vec![];
-        if area.height > 1 || self.job.is_some() || self.message.is_some() {
+        if area.height > 1
+            || self.job.is_some()
+            || self.message.is_some()
+            || (self.mode == Mode::List && self.view.rebuilding())
+        {
             lines.push(Line::styled(
                 format!(" {status}"),
                 Style::default().fg(color),

@@ -199,10 +199,14 @@ impl App {
             }
         } else if self.view.pending(&self.store) || !self.held() {
             let advance_source = !self.held();
+            let rebuilding = self.view.rebuilding();
             if let Some(expired) = self.view.sync(&mut self.store, advance_source)? {
                 if !self.view.follow {
                     self.error(format!("Packet #{expired} expired from the live window"));
                 }
+            }
+            if rebuilding && !self.view.rebuilding() {
+                self.profile.remember(self.view.filter());
             }
         }
         Ok(())

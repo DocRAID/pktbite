@@ -156,6 +156,26 @@ pub struct Profile {
     rules: Vec<(Color, DisplayFilter)>,
 }
 
+pub const MAX_INPUT_BYTES: usize = 4096;
+
+/// History and startup values enter the same single-line editor as pasted input.
+pub fn validate_input(text: &str, used: usize) -> Result<(), String> {
+    if text.len() > MAX_INPUT_BYTES.saturating_sub(used) {
+        return Err(format!(
+            "Input rejected: {MAX_INPUT_BYTES} byte limit. Edit or Esc to cancel"
+        ));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(
+            "Input rejected: no line breaks or control characters. Edit or Esc to cancel".into(),
+        );
+    }
+    Ok(())
+}
+
 const MAX_HISTORY: usize = 64;
 const MAX_PROFILE: u64 = 1024 * 1024;
 
@@ -193,9 +213,12 @@ impl Profile {
         {
             return Err(invalid("invalid profile column width or unknown column"));
         }
-        DisplayFilter::parse(&settings.display_filter).map_err(invalid)?;
         if settings.history.len() > MAX_HISTORY {
             return Err(invalid("too many history entries"));
+        }
+        for input in std::iter::once(&settings.display_filter).chain(&settings.history) {
+            validate_input(input, 0).map_err(invalid)?;
+            DisplayFilter::parse(input).map_err(invalid)?;
         }
         let rules = std::mem::take(&mut settings.colors);
         let mut profile = Self {
@@ -212,6 +235,7 @@ impl Profile {
 
     /// Save-as only. A typo must not replace either a recording or another profile.
     pub fn save(&mut self, path: &Path, active: &DisplayFilter) -> io::Result<()> {
+        validate_input(active.raw(), 0).map_err(invalid)?;
         self.settings.display_filter = active.raw().to_owned();
         let contents = serde_json::to_vec_pretty(&self.settings).map_err(invalid)?;
         if contents.len() as u64 > MAX_PROFILE {
@@ -373,6 +397,27 @@ mod tests {
         assert_eq!(profile.time_mode().format(Some(0), Some(1)), "-0.000000001");
         assert_eq!(TimeMode::Utc.format(Some(0), None), "00:00:00.000000");
         assert_eq!(TimeMode::Epoch.format(None, Some(0)), "unavailable");
+    }
+
+    #[test]
+    fn invalid_or_uneditable_saved_filters_never_reach_the_history_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.json");
+        for value in [
+            "tcp and",
+            "udp\n",
+            "tcp\u{1b}[0m",
+            "udp\u{2028}tcp",
+            &"x".repeat(MAX_INPUT_BYTES + 1),
+        ] {
+            for profile in [
+                serde_json::json!({"history":[value]}),
+                serde_json::json!({"display_filter": value}),
+            ] {
+                std::fs::write(&path, profile.to_string()).unwrap();
+                assert!(Profile::load(&path).is_err());
+            }
+        }
     }
 
     #[test]
