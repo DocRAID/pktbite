@@ -80,6 +80,14 @@ impl fmt::Display for Direction {
     }
 }
 
+/// A section's simple packets implicitly use its first interface.
+#[derive(Debug, Clone)]
+pub struct SourceInterface {
+    pub name: Arc<str>,
+    pub linktype: u32,
+    pub snaplen: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     /// Assigned by the single ingest owner, in recording order, starting at 1.
@@ -90,6 +98,9 @@ pub struct Frame {
     pub iface: Arc<str>,
     /// Portable pcap LINKTYPE, not the platform-specific DLT value.
     pub linktype: u32,
+    /// Snapshot length from the source interface. Zero means unlimited or unspecified.
+    pub snaplen: u32,
+    pub first_iface: Option<Arc<SourceInterface>>,
     pub original_len: u32,
     pub direction: Direction,
     pub data: Arc<[u8]>,

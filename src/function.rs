@@ -194,6 +194,7 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
             let linktype = portable_linktype(handle.get_datalink().0)?;
             let iface: Arc<str> = Arc::from(name);
             let source = iface.clone();
+            let snaplen = config.snaplen as u32;
             let pump: Pump = Box::new(move |stop, tx, kernel| {
                 let mut previous = [0; 3];
                 let mut last_sample = Instant::now();
@@ -234,6 +235,8 @@ pub fn open(config: &CaptureConfig) -> io::Result<Vec<OpenDevice>> {
                                 timestamp_missing: false,
                                 iface: source.clone(),
                                 linktype,
+                                snaplen,
+                                first_iface: None,
                                 original_len: pkt.header.len,
                                 data: Arc::from(pkt.data),
                                 direction: Direction::Unknown,

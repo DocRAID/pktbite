@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Direction, Frame};
+use crate::model::{Direction, Frame, SourceInterface};
 use std::{collections::HashMap, io::Read, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -222,6 +222,8 @@ impl Classic {
             timestamp_missing: false,
             iface: self.name.clone(),
             linktype: self.linktype,
+            snaplen: self.snap,
+            first_iface: None,
             original_len,
             direction: Direction::Unknown,
             data: input.packet(captured)?,
@@ -234,6 +236,7 @@ struct Section {
     order: Order,
     end: Option<u64>,
     interfaces: Vec<Interface>,
+    first_iface: Option<Arc<SourceInterface>>,
 }
 
 impl Section {
@@ -270,6 +273,7 @@ impl Section {
             order,
             end,
             interfaces: Vec::new(),
+            first_iface: None,
         })
     }
 
@@ -317,13 +321,23 @@ impl Section {
         let name = name
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("if{}", self.interfaces.len()).into());
-        self.interfaces.push(Interface {
+        let interface = Interface {
             name: names.unique(name)?,
             linktype: u32::from(order.short(&header)),
             snap: order.word(&header[4..]),
             ticks_per_second,
             offset_seconds,
-        });
+        };
+        // A later SPB must use IDB 0 even if the first exported packet
+        // references a different IDB. Share that descriptor across packets.
+        if self.interfaces.is_empty() {
+            self.first_iface = Some(Arc::new(SourceInterface {
+                name: interface.name.clone(),
+                linktype: interface.linktype,
+                snaplen: interface.snap,
+            }));
+        }
+        self.interfaces.push(interface);
         Ok(())
     }
 
@@ -405,6 +419,8 @@ impl Section {
                 timestamp_missing: simple,
                 iface: iface.name.clone(),
                 linktype: iface.linktype,
+                snaplen: iface.snap,
+                first_iface: self.first_iface.clone(),
                 original_len,
                 direction,
                 data,

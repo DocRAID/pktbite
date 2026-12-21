@@ -3,7 +3,7 @@
 use crate::{
     flow::{Analyzer, Snapshot},
     live::MAX_FLOWS,
-    model::{Analysis, AnalysisLevel, Direction, Frame, Packet},
+    model::{Analysis, AnalysisLevel, Direction, Frame, Packet, SourceInterface},
     parse,
     pcap_io::CaptureReader,
 };
@@ -205,6 +205,11 @@ impl Cache {
     }
 }
 
+struct IndexedInterface {
+    source: SourceInterface,
+    first: Option<Arc<SourceInterface>>,
+}
+
 pub struct Offline {
     input: Option<CaptureReader<BufReader<File>>>,
     data: ReaderAt,
@@ -213,7 +218,7 @@ pub struct Offline {
     index: Index,
     notes: notes::Notes,
     names: HashMap<(Arc<str>, u32), u32>,
-    interfaces: Vec<(Arc<str>, u32)>,
+    interfaces: Vec<IndexedInterface>,
     local: Vec<IpAddr>,
     cache: Cache,
     analyzer: Analyzer,
@@ -313,7 +318,14 @@ impl Offline {
             let identity = (frame.iface.clone(), frame.linktype);
             let interface = *self.names.entry(identity).or_insert_with(|| {
                 let ix = self.interfaces.len() as u32;
-                self.interfaces.push((frame.iface.clone(), frame.linktype));
+                self.interfaces.push(IndexedInterface {
+                    source: SourceInterface {
+                        name: frame.iface.clone(),
+                        linktype: frame.linktype,
+                        snaplen: frame.snaplen,
+                    },
+                    first: frame.first_iface.clone(),
+                });
                 ix
             });
             let p = self.analyzer.process(frame, &self.local);
@@ -340,7 +352,7 @@ impl Offline {
     }
 
     fn read(&mut self, id: u64, loc: Location) -> io::Result<Packet> {
-        let (iface, linktype) = &self.interfaces[loc.interface as usize];
+        let interface = &self.interfaces[loc.interface as usize];
         let mut data: Arc<[u8]> = std::iter::repeat_n(0, loc.captured as usize).collect();
         self.data
             .read(loc.offset, Arc::get_mut(&mut data).unwrap())?;
@@ -349,8 +361,10 @@ impl Offline {
                 id,
                 ts_ns: loc.ts_ns,
                 timestamp_missing: loc.timestamp_missing,
-                iface: iface.clone(),
-                linktype: *linktype,
+                iface: interface.source.name.clone(),
+                linktype: interface.source.linktype,
+                snaplen: interface.source.snaplen,
+                first_iface: interface.first.clone(),
                 original_len: loc.original,
                 direction: loc.direction,
                 data,

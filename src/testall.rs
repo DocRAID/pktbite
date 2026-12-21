@@ -32,6 +32,8 @@ pub fn run() -> io::Result<()> {
         timestamp_missing: false,
         iface: Arc::from("diagnostic"),
         linktype: 1,
+        snaplen: 262_144,
+        first_iface: None,
         original_len: data.len() as u32,
         direction: Direction::Outbound,
         data: Arc::from(data),
