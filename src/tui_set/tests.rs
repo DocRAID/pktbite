@@ -161,6 +161,18 @@ fn horizontal_navigation_and_time_modes_do_not_change_the_selected_frame() {
 }
 
 #[test]
+fn narrow_columns_never_display_a_partial_port_or_address_as_a_complete_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 1);
+    idle(&mut app);
+    app.profile.set_columns("no:3,dport:3,src:9").unwrap();
+    let narrow = text(&mut app, 46, 17);
+    assert!(narrow.contains("20… 10.0.0.1…"));
+    app.profile.set_columns("no:3,dport,src:16").unwrap();
+    let wide = text(&mut app, 46, 17);
+    assert!(wide.contains("2050") && wide.contains("10.0.0.1:2049"));
+}
+#[test]
 fn system_warning_never_masks_user_results_or_rejected_input() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 2);

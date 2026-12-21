@@ -387,11 +387,10 @@ impl App {
                 (false, true) => " *",
                 _ => "  ",
             };
-            let cells = std::iter::once(Cell::from(mark)).chain(
-                layout
-                    .iter()
-                    .map(|(c, _)| Cell::from(cell(*c, &p, time_mode, origin))),
-            );
+            let cells =
+                std::iter::once(Cell::from(mark)).chain(layout.iter().map(|(c, width)| {
+                    Cell::from(fit_cell(cell(*c, &p, time_mode, origin), *width))
+                }));
             let color = self.profile.color(&p);
             let style = if selected {
                 Style::default()
@@ -523,6 +522,31 @@ impl App {
     }
 }
 
+// A clipped number or address must not look like a different valid value.
+fn fit_cell(mut text: String, width: u16) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let width = usize::from(width);
+    if text.len() <= width {
+        return text;
+    }
+    if text.is_ascii() {
+        text.truncate(width - 1);
+    } else if text.width() > width {
+        let mut used = 0;
+        let cut = text.char_indices().find(|(_, c)| {
+            used += c.width().unwrap_or(0);
+            used >= width
+        });
+        if let Some((at, _)) = cut {
+            text.truncate(at);
+        }
+    } else {
+        return text;
+    }
+    text.push('…');
+    text
+}
+
 fn cell(
     c: Column,
     p: &Packet,
@@ -599,7 +623,9 @@ fn columns(profile: &Profile, offset: usize, width: u16, max_id: u64) -> Vec<(Co
             }
             Iface => 12,
             Proto => 8,
-            Len | Caplen | Sport | Dport | Vlan | Flags => 6,
+            Len => 10,
+            Caplen => 8,
+            Sport | Dport | Vlan | Flags => 6,
             Src | Dst => {
                 if width >= 174 {
                     47
@@ -611,7 +637,8 @@ fn columns(profile: &Profile, offset: usize, width: u16, max_id: u64) -> Vec<(Co
             }
             Info | Expert => 16,
             Rtt | DnsTime => 12,
-            Stream | Direction | Linktype => 9,
+            Stream => (max_id.max(1).ilog10() as u16 + 1).max(9),
+            Direction | Linktype => 9,
             Seq | Ack => 10,
         });
         let keep = if defaults && col != Info { 9 } else { 0 };
