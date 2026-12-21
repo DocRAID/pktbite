@@ -174,6 +174,25 @@ fn malformed_filters_are_not_silently_relaxed() {
 }
 
 #[test]
+fn long_overlapping_needles_fold_ascii_only_and_keep_hex_exact() {
+    let mut p = packet();
+    let mut data = [0xff, 0x80].to_vec();
+    data.extend_from_slice(&b"aA".repeat(4096));
+    data.extend_from_slice(b"Bx\x80");
+    p.parsed.payload = 2..data.len();
+    p.frame.data = data.into();
+    let needle = "Aa".repeat(512);
+    let filter = DisplayFilter::parse(&format!("payload contains '{needle}bX'")).unwrap();
+    assert!(filter.matches(&p));
+    assert!(Search::parse(&format!("{needle}bx")).unwrap().matches(&p));
+    assert!(!Search::parse(&format!("{needle}c")).unwrap().matches(&p));
+    assert!(!Search::parse("hex:61 41 62 78 80").unwrap().matches(&p));
+    assert!(Search::parse("hex:61 41 42 78 80").unwrap().matches(&p));
+    p.parsed.payload.end -= 2;
+    assert!(!filter.matches(&p));
+    assert!(matches(&p, "frame contains 'AAAbx'"));
+}
+#[test]
 fn search_scopes_and_invalid_hex() {
     let p = packet();
     for s in [

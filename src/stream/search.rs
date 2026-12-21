@@ -1,84 +1,38 @@
 use super::{Action, Position, StreamJob, StreamView, STEP_BYTES, STEP_RUNS};
-use std::{
-    ops::Range,
-    sync::{Arc, OnceLock},
-};
+use crate::pattern::Pattern;
+use std::{ops::Range, sync::Arc};
 
-// Repeats share the original query. Build each KMP table at most once,
-// without reversing or replacing the active query during a pending search.
-pub(super) struct Pattern {
-    bytes: Vec<u8>,
-    prefix: [OnceLock<Vec<usize>>; 2],
-}
-
-impl Pattern {
-    fn parse(query: &str) -> Result<Self, String> {
-        if query.len() > 64 * 1024 {
-            return Err("Search query exceeds 64 KiB".into());
+fn parse(query: &str) -> Result<Pattern, String> {
+    if query.len() > 64 * 1024 {
+        return Err("Search query exceeds 64 KiB".into());
+    }
+    let bytes = if let Some(hex) = query.strip_prefix("hex:") {
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let mut high = None;
+        for b in hex.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            let digit = (b as char).to_digit(16).ok_or("Invalid hex digit")? as u8;
+            if let Some(value) = high.take() {
+                bytes.push(value | digit);
+            } else {
+                high = Some(digit << 4);
+            }
         }
-        let bytes = if let Some(hex) = query.strip_prefix("hex:") {
-            let mut bytes = Vec::with_capacity(hex.len() / 2);
-            let mut high = None;
-            for b in hex.bytes().filter(|b| !b.is_ascii_whitespace()) {
-                let digit = (b as char).to_digit(16).ok_or("Invalid hex digit")? as u8;
-                if let Some(value) = high.take() {
-                    bytes.push(value | digit);
-                } else {
-                    high = Some(digit << 4);
-                }
-            }
-            if high.is_some() {
-                return Err("Hex search needs complete byte pairs (hex:de ad)".into());
-            }
-            bytes
-        } else {
-            query.as_bytes().to_vec()
-        };
-        if bytes.is_empty() {
-            return Err("Enter text or a hex: query".into());
+        if high.is_some() {
+            return Err("Hex search needs complete byte pairs (hex:de ad)".into());
         }
-        Ok(Self {
-            bytes,
-            prefix: Default::default(),
-        })
+        bytes
+    } else {
+        query.as_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return Err("Enter text or a hex: query".into());
     }
-
-    pub(super) fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    // Return the index of the completing byte in this slice, not the
-    // starting byte: a prefix may already have matched in an earlier step.
-    fn locate(
-        &self,
-        mut bytes: impl Iterator<Item = u8>,
-        reverse: bool,
-        matched: &mut usize,
-    ) -> Option<usize> {
-        let at = |i: usize| self.bytes[if reverse { self.len() - 1 - i } else { i }];
-        let advance = |mut count: usize, b: u8, prefix: &[usize]| {
-            while count > 0 && at(count) != b {
-                count = prefix[count - 1];
-            }
-            count + usize::from(at(count) == b)
-        };
-        let prefix = self.prefix[usize::from(reverse)].get_or_init(|| {
-            let mut table = vec![0; self.len()];
-            for i in 1..self.len() {
-                table[i] = advance(table[i - 1], at(i), &table);
-            }
-            table
-        });
-        bytes.position(|b| {
-            *matched = advance(*matched, b, prefix);
-            *matched == self.len()
-        })
-    }
+    Ok(Pattern::exact(bytes))
 }
 
 impl StreamView {
     pub fn start_search(&mut self, text: &str) -> Result<StreamJob, String> {
-        let pattern = Arc::new(Pattern::parse(text)?);
+        let pattern = Arc::new(parse(text)?);
         Ok(StreamJob::search(Search::new(self, pattern, None, false)))
     }
 

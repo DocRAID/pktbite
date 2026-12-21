@@ -11,6 +11,7 @@ pub mod live;
 pub mod model;
 pub mod offline;
 pub mod parse;
+mod pattern;
 pub mod pcap_io;
 pub mod profile;
 pub mod spill;

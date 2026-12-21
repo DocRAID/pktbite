@@ -433,8 +433,14 @@ impl View {
     }
 }
 
+const SEARCH_BYTES: usize = 128 * 1024;
+
 pub struct Find {
     pub query: Search,
+    scratch: Vec<u8>,
+    offset: usize,
+    captured: usize,
+    prefix: usize,
     next: usize,
     remaining: usize,
     backwards: bool,
@@ -444,6 +450,10 @@ impl Find {
     pub fn new(query: Search, view: &View, backwards: bool) -> Self {
         Self {
             query,
+            scratch: Vec::new(),
+            offset: 0,
+            captured: 0,
+            prefix: 0,
             next: view.current().unwrap_or(0),
             remaining: view.len(),
             backwards,
@@ -452,27 +462,79 @@ impl Find {
     pub fn remaining(&self) -> usize {
         self.remaining
     }
+    pub fn partial_bytes(&self) -> Option<(usize, usize)> {
+        (self.offset != 0).then_some((self.offset, self.captured))
+    }
+
+    fn scan_raw(
+        &mut self,
+        store: &mut Store,
+        id: u64,
+        budget: &mut usize,
+    ) -> io::Result<Option<bool>> {
+        let offset = self.offset;
+        let (piece, len) = match store {
+            Store::Offline(file) => file.raw_piece(id, offset, *budget, &mut self.scratch)?,
+            Store::Live(window) => {
+                let data = &window
+                    .get(id)
+                    .ok_or_else(|| io::Error::other(format!("packet #{id} expired")))?
+                    .frame
+                    .data;
+                (&data[offset..data.len().min(offset + *budget)], data.len())
+            }
+        };
+        *budget -= piece.len();
+        let needle = self.query.raw_pattern().unwrap();
+        let found = if offset == 0 && piece.len() == len {
+            needle.contains(piece)
+        } else {
+            needle
+                .locate(piece.iter().copied(), false, &mut self.prefix)
+                .is_some()
+        };
+        if !found && offset + piece.len() < len {
+            self.offset += piece.len();
+            self.captured = len;
+            return Ok(None);
+        }
+        self.offset = 0;
+        self.prefix = 0;
+        Ok(Some(found))
+    }
+
     /// A search wraps once. The source and membership are held fixed until done.
     pub fn step(&mut self, view: &mut View, store: &mut Store) -> io::Result<Option<bool>> {
         let started = Instant::now();
+        let mut budget = SEARCH_BYTES;
         while self.remaining > 0 {
-            self.next = if self.backwards {
-                self.next.checked_sub(1).unwrap_or(view.len() - 1)
+            if self.offset == 0 {
+                self.next = if self.backwards {
+                    self.next.checked_sub(1).unwrap_or(view.len() - 1)
+                } else {
+                    (self.next + 1) % view.len()
+                };
+            }
+            let row = view.row(self.next)?.unwrap();
+            let matched = if self.query.raw_pattern().is_some() {
+                let Some(found) = self.scan_raw(store, row.id, &mut budget)? else {
+                    return Ok(None);
+                };
+                found
             } else {
-                (self.next + 1) % view.len()
+                let mut found = false;
+                store.visit(row.id, None, |p| {
+                    found = self.query.matches(p);
+                    Ok(())
+                })?;
+                found
             };
             self.remaining -= 1;
-            let row = view.row(self.next)?.unwrap();
-            let mut matched = false;
-            store.visit(row.id, None, |p| {
-                matched = self.query.matches(p);
-                Ok(())
-            })?;
             if matched {
                 view.select(Some(row));
                 return Ok(Some(true));
             }
-            if started.elapsed() >= Duration::from_millis(8) {
+            if budget == 0 || started.elapsed() >= Duration::from_millis(8) {
                 return Ok(None);
             }
         }
@@ -658,6 +720,68 @@ mod tests {
         assert_eq!(view.selected(), Some(26));
         view.move_by(-2).unwrap();
         assert_eq!((view.selected(), view.current()), (Some(22), Some(2)));
+    }
+
+    #[test]
+    fn raw_search_yields_within_a_packet_never_joins_frames_and_resumes_across_the_cut() {
+        use crate::pcap_io::Recording;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.pcapng");
+        let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+        let mut ring = PacketBuffer::new(4);
+        let mut large = vec![0xff; SEARCH_BYTES - 2];
+        large.extend_from_slice(&[0, 0x80, 0x1f, 0xee]);
+        for (i, data) in [vec![0x44, 0xca], vec![0xfe, 0x42], vec![], large]
+            .into_iter()
+            .enumerate()
+        {
+            let f = Frame {
+                id: i as u64 + 1,
+                original_len: data.len() as u32,
+                iface: "capture".into(),
+                linktype: 147,
+                data: data.into(),
+                ..Default::default()
+            };
+            w.write(&f).unwrap();
+            ring.push(
+                Arc::new(Packet {
+                    frame: f,
+                    ..Default::default()
+                }),
+                &mut Vec::new(),
+            );
+        }
+        w.finish().unwrap();
+        let mut file = Offline::open(&path, vec![], AnalysisLevel::Deep).unwrap();
+        while file.loading() {
+            file.step(|_| {}).unwrap();
+        }
+        for mut store in [Store::Offline(Box::new(file)), Store::Live(ring.window)] {
+            let mut view = View::new(DisplayFilter::default(), false);
+            finish(&mut view, &mut store);
+            for backwards in [false, true] {
+                let origin = if backwards { 1 } else { 3 };
+                assert!(view.select_id(origin).unwrap());
+                let query = Search::parse("hex:00 80 1f ee").unwrap();
+                let mut find = Find::new(query.clone(), &view, backwards);
+                assert_eq!(find.step(&mut view, &mut store).unwrap(), None);
+                assert_eq!(find.partial_bytes(), Some((SEARCH_BYTES, SEARCH_BYTES + 2)));
+                drop(find);
+                assert_eq!(view.selected(), Some(origin));
+                let mut find = Find::new(query, &view, backwards);
+                while find.step(&mut view, &mut store).unwrap().is_none() {}
+                assert_eq!(view.selected(), Some(4));
+                let mut miss = Find::new(Search::parse("hex:ca fe").unwrap(), &view, backwards);
+                let result = loop {
+                    if let Some(found) = miss.step(&mut view, &mut store).unwrap() {
+                        break found;
+                    }
+                };
+                assert!(!result);
+                assert_eq!(view.selected(), Some(4));
+            }
+        }
     }
 
     #[test]

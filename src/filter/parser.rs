@@ -137,7 +137,10 @@ impl<'a> Parser<'a> {
                 inner
             }
             Token::Word(word) => self.term(word)?,
-            Token::Quoted(s) => Expr::Term(Scope::Any, Test::Text(Text::Free, Op::Contains, s)),
+            Token::Quoted(s) => Expr::Term(
+                Scope::Any,
+                Test::Text(Text::Free, Op::Contains, Pattern::text(s)),
+            ),
             _ => return Err("Expected a filter term or '('".into()),
         };
         Ok(if negate {
@@ -175,7 +178,11 @@ impl<'a> Parser<'a> {
         if let Some(scope) = protocol(name) {
             let test = if matches!(self.next, Token::Compare(Op::Contains)) {
                 self.bump()?;
-                Test::Text(Text::Summary, Op::Contains, self.value(name)?.into_owned())
+                Test::Text(
+                    Text::Summary,
+                    Op::Contains,
+                    Pattern::text(self.value(name)?.into_owned()),
+                )
             } else {
                 Test::Present
             };
@@ -225,7 +232,7 @@ impl<'a> Parser<'a> {
                             return Err(format!("Unknown field {word}; quote literal text"));
                         }
                     }
-                    Test::Text(Text::Free, Op::Contains, word.to_owned())
+                    Test::Text(Text::Free, Op::Contains, Pattern::text(word.to_owned()))
                 }
             }
         };
@@ -267,7 +274,11 @@ impl<'a> Parser<'a> {
         if !matches!(op, Op::Eq | Op::Ne | Op::Contains) {
             return Err(format!("{name} requires ==, != or contains"));
         }
-        Ok(Test::Text(field, op, self.value(name)?.into_owned()))
+        Ok(Test::Text(
+            field,
+            op,
+            Pattern::text(self.value(name)?.into_owned()),
+        ))
     }
 
     fn flag(&mut self, name: &str, field: Flag) -> Result<Test, String> {

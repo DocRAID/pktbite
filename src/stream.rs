@@ -335,7 +335,7 @@ pub struct StreamView {
     page: usize,
     top: usize,
     rows: usize,
-    search: Option<Arc<search::Pattern>>,
+    search: Option<Arc<crate::pattern::Pattern>>,
     hit: Option<Position>,
 }
 

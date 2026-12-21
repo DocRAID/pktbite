@@ -372,6 +372,30 @@ impl Offline {
         Ok(packet)
     }
 
+    /// Raw hex searches don't need dissection, a full-frame allocation, or any
+    /// replay notes. A scratch buffer belongs to the cancellable search job.
+    pub(crate) fn raw_piece<'a>(
+        &'a mut self,
+        id: u64,
+        offset: usize,
+        limit: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> io::Result<(&'a [u8], usize)> {
+        if let Some(p) = self.cache.entries.get(&id) {
+            let data = &p.frame.data;
+            return Ok((&data[offset..data.len().min(offset + limit)], data.len()));
+        }
+        let loc = self.index.location(id)?;
+        let len = loc.captured as usize;
+        let count = (len - offset).min(limit);
+        if scratch.len() < count {
+            scratch.resize(count, 0);
+        }
+        let piece = &mut scratch[..count];
+        self.data.read(loc.offset + offset as u64, piece)?;
+        Ok((piece, len))
+    }
+
     /// For stream reconstruction, reject other sessions using only index metadata.
     pub fn visit(
         &mut self,

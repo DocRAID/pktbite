@@ -248,11 +248,18 @@ impl App {
         let status = self.live_status.as_ref();
         let (status, color): (Cow<'_, str>, Color) = if let Some(job) = &self.job {
             let name = match job {
-                Job::Search(search) => format!(
-                    "Searching {} / {}",
-                    self.view.len() - search.remaining(),
-                    self.view.len()
-                ),
+                Job::Search(search) => {
+                    let mut msg = format!(
+                        "Searching {} / {}",
+                        self.view.len() - search.remaining(),
+                        self.view.len()
+                    );
+                    if let Some((offset, len)) = search.partial_bytes() {
+                        use std::fmt::Write;
+                        let _ = write!(msg, "    frame {offset}/{len} B");
+                    }
+                    msg
+                }
                 Job::StreamWork(work) => work.progress(),
                 Job::Stream { next, .. } => {
                     let range = self.store.ids();

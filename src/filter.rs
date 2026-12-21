@@ -1,7 +1,8 @@
 //! Capture presets are BPF; display filters and searches only inspect decoded packets.
-use crate::model::*;
+use crate::{model::*, pattern::Pattern};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 mod parser;
 #[cfg(test)]
@@ -187,11 +188,11 @@ impl Op {
         }
     }
 
-    fn text(self, value: &[u8], needle: &str) -> bool {
+    fn text(self, value: &[u8], needle: &Pattern) -> bool {
         match self {
-            Self::Contains => contains(value, needle),
-            Self::Eq => value.eq_ignore_ascii_case(needle.as_bytes()),
-            Self::Ne => !value.eq_ignore_ascii_case(needle.as_bytes()),
+            Self::Contains => needle.contains(value),
+            Self::Eq => value.eq_ignore_ascii_case(needle.bytes()),
+            Self::Ne => !value.eq_ignore_ascii_case(needle.bytes()),
             _ => unreachable!("ordering requires a numeric field"),
         }
     }
@@ -348,7 +349,7 @@ enum Test {
     Port(Side, Op, u16),
     Number(Number, Option<(Op, u64)>),
     Flag(Flag, Op, bool),
-    Text(Text, Op, String),
+    Text(Text, Op, Arc<Pattern>),
 }
 
 // Like address/port comparisons, inequality requires at least one value and
@@ -383,22 +384,11 @@ impl Test {
                 Text::Protocol => op.text(d.protocol.name().as_bytes(), s),
                 Text::Payload => op.text(p.payload(), s),
                 Text::Frame => op.text(&p.frame.data, s),
-                Text::Summary => contains(d.info.as_bytes(), s) || contains(p.payload(), s),
-                Text::Free => {
-                    contains(d.info.as_bytes(), s) || contains(p.frame.iface.as_bytes(), s)
-                }
+                Text::Summary => s.contains(d.info.as_bytes()) || s.contains(p.payload()),
+                Text::Free => s.contains(d.info.as_bytes()) || s.contains(p.frame.iface.as_bytes()),
             },
         }
     }
-}
-
-// Needles are nonempty at construction. Compare bytes so invalid UTF-8 payloads
-// need neither lossy conversion nor an allocation for case folding.
-fn contains(bytes: &[u8], needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    bytes
-        .windows(needle.len())
-        .any(|w| w[0].eq_ignore_ascii_case(&needle[0]) && w.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Clone, Debug)]
@@ -406,8 +396,11 @@ pub struct Search(Query);
 
 #[derive(Clone, Debug)]
 enum Query {
-    Text(String),
-    Hex(Vec<u8>),
+    Text {
+        pattern: Arc<Pattern>,
+        numeric: bool,
+    },
+    Hex(Arc<Pattern>),
     Filter(DisplayFilter),
 }
 
@@ -433,39 +426,48 @@ impl Search {
                 return Ok(Self(Query::Filter(filter)));
             }
             if prefix.eq_ignore_ascii_case("hex") {
-                return parser::hex_bytes(value).map(|bytes| Self(Query::Hex(bytes)));
+                return parser::hex_bytes(value)
+                    .map(|bytes| Self(Query::Hex(Arc::new(Pattern::exact(bytes)))));
             }
         }
-        Ok(Self(Query::Text(text.to_owned())))
+        let numeric = text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b".:[]".contains(&b));
+        Ok(Self(Query::Text {
+            pattern: Pattern::text(text.to_owned()),
+            numeric,
+        }))
+    }
+
+    pub(crate) fn raw_pattern(&self) -> Option<&Pattern> {
+        match &self.0 {
+            Query::Hex(p) => Some(p),
+            _ => None,
+        }
     }
 
     pub fn matches(&self, p: &Packet) -> bool {
         match &self.0 {
             Query::Filter(filter) => filter.matches(p),
-            Query::Hex(bytes) => p.frame.data.windows(bytes.len()).any(|w| w == bytes),
-            Query::Text(s) => {
+            Query::Hex(pattern) => pattern.contains(&p.frame.data),
+            Query::Text { pattern, numeric } => {
                 let d = &p.parsed;
-                contains(d.info.as_bytes(), s)
-                    || contains(p.frame.iface.as_bytes(), s)
-                    || contains(d.protocol.name().as_bytes(), s)
-                    || d.application.is_some_and(|app| contains(app.as_bytes(), s))
+                pattern.contains(d.info.as_bytes())
+                    || pattern.contains(p.frame.iface.as_bytes())
+                    || pattern.contains(d.protocol.name().as_bytes())
+                    || d.application
+                        .is_some_and(|app| pattern.contains(app.as_bytes()))
                     || d.problem
                         .as_ref()
-                        .is_some_and(|issue| contains(issue.as_bytes(), s))
-                    || contains(p.payload(), s)
-                    || numeric_metadata(p, s)
+                        .is_some_and(|issue| pattern.contains(issue.as_bytes()))
+                    || pattern.contains(p.payload())
+                    || (*numeric && numeric_metadata(p, pattern))
             }
         }
     }
 }
 
-fn numeric_metadata(p: &Packet, needle: &str) -> bool {
-    if !needle
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() || b".:[]".contains(&b))
-    {
-        return false;
-    }
+fn numeric_metadata(p: &Packet, needle: &Pattern) -> bool {
     // Format one endpoint at a time, including brackets for IPv6 with a port.
     let mut buf = [0; 64];
     let d = &p.parsed;
@@ -479,7 +481,7 @@ fn numeric_metadata(p: &Packet, needle: &str) -> bool {
         }
         .expect("a socket address fits in 64 bytes");
         let remaining = out.len();
-        if contains(&buf[..buf.len() - remaining], needle) {
+        if needle.contains(&buf[..buf.len() - remaining]) {
             return true;
         }
     }
