@@ -283,6 +283,49 @@ fn rates_slide_across_second_boundaries_and_clear_after_gaps() {
 }
 
 #[test]
+fn interface_rates_use_global_capture_clock_exclude_untimed_and_expire_independently() {
+    let mut a = Analyzer::new(3, AnalysisLevel::Lightweight);
+    for (id, index, time, missing) in [
+        (1, 1, 0, false),
+        (2, 2, SECOND / 2, false),
+        (3, 2, 2 * SECOND, true),
+        (4, 1, SECOND, false),
+        (5, 1, 0, false),
+    ] {
+        let mut p = packet(id, time, false, Protocol::Udp);
+        p.parsed.if_index = Some(index);
+        p.frame.timestamp_missing = missing;
+        p.frame.original_len = 100 * index;
+        a.observe(&mut p);
+    }
+    let s = a.snapshot(0, 3);
+    assert_eq!((s.total.packets, s.pps, s.bps), (5, 2, 2400));
+    let row = |s: &Snapshot, index| {
+        s.interfaces
+            .iter()
+            .find(|(_, i)| i.if_index == Some(index))
+            .unwrap()
+            .1
+    };
+    let first = row(&s, 1);
+    let second = row(&s, 2);
+    assert_eq!(
+        (first.pps, first.bps, first.untimed, first.total.bytes),
+        (1, 800, 0, 300)
+    );
+    assert_eq!(
+        (second.pps, second.bps, second.untimed, second.total.bytes),
+        (1, 1600, 1, 400)
+    );
+    let s = a.snapshot(SECOND + SECOND / 2, 3);
+    assert_eq!((row(&s, 1).pps, row(&s, 2).pps), (1, 0));
+    assert!(a
+        .snapshot(2 * SECOND, 3)
+        .interfaces
+        .iter()
+        .all(|(_, stats)| stats.bps == 0));
+}
+#[test]
 fn ranking_eviction_and_direction_totals_use_wire_lengths() {
     let mut a = Analyzer::new(2, AnalysisLevel::Standard);
     for (i, tag) in [1, 2, 1, 3].into_iter().enumerate() {

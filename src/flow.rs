@@ -272,13 +272,39 @@ pub struct Endpoint {
 
 #[derive(Clone, Copy, Default)]
 pub struct InterfaceStats {
+    pub if_index: Option<u32>,
+    pub pps: u64,
+    pub bps: u64,
+    pub untimed: u64,
     pub total: Traffic,
     pub directions: Directions,
     pub last_id: u64,
 }
 
+#[derive(Default)]
+struct Interface {
+    stats: InterfaceStats,
+    slices: Option<Box<[Bin; RATE_SLICES]>>,
+}
+
+impl Interface {
+    fn snapshot(&self, if_index: Option<u32>, tick: u64) -> InterfaceStats {
+        let rate = self
+            .slices
+            .as_deref()
+            .map_or_else(Traffic::default, |bins| Bin::rate(bins, tick));
+        InterfaceStats {
+            if_index,
+            pps: rate.packets,
+            bps: rate.bytes.saturating_mul(8),
+            ..self.stats
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub level: AnalysisLevel,
     pub first_timestamp: Option<u64>,
     pub pps: u64,
     pub bps: u64,
@@ -306,6 +332,17 @@ struct Bin {
 }
 
 impl Bin {
+    fn rate(bins: &[Bin; RATE_SLICES], tick: u64) -> Traffic {
+        let mut rate = Traffic::default();
+        for bin in bins {
+            if tick - bin.tick < RATE_SLICES as u64 {
+                rate.packets += bin.traffic.packets;
+                rate.bytes = rate.bytes.saturating_add(bin.traffic.bytes);
+            }
+        }
+        rate
+    }
+
     fn record(bins: &mut [Bin], tick: u64, bytes: u64) {
         let index = (tick % bins.len() as u64) as usize;
         let slot = &mut bins[index];
@@ -435,7 +472,7 @@ pub struct Analyzer {
     fragments: fragments::Fragments,
     applications: Option<applications::Applications>,
     endpoints: Table<IpAddr, Activity>,
-    interfaces: Table<(Arc<str>, Option<u32>), InterfaceStats>,
+    interfaces: Table<(Arc<str>, Option<u32>), Interface>,
     finding_capacity: usize,
     findings: VecDeque<Finding>,
     seconds: [Bin; HISTORY],
@@ -502,19 +539,29 @@ impl Analyzer {
         let bytes = u64::from(p.frame.original_len).max(p.frame.data.len() as u64);
         self.total.add(bytes);
         self.directions.add(direction, bytes);
-        if let Some(now) = p.frame.timestamp() {
+        let tick = p.frame.timestamp().map(|now| {
             self.first_timestamp.get_or_insert(now);
             self.latest = self.latest.max(now);
             Bin::record(&mut self.seconds, now / SECOND, bytes);
-            Bin::record(&mut self.slices, now / (SECOND / RATE_SLICES as u64), bytes);
-        }
+            let tick = now / (SECOND / RATE_SLICES as u64);
+            Bin::record(&mut self.slices, tick, bytes);
+            tick
+        });
         if let Some(iface) = self
             .interfaces
             .touch(&(p.frame.iface.clone(), p.parsed.if_index))
         {
-            iface.total.add(bytes);
-            iface.directions.add(direction, bytes);
-            iface.last_id = p.frame.id;
+            iface.stats.total.add(bytes);
+            iface.stats.directions.add(direction, bytes);
+            iface.stats.last_id = p.frame.id;
+            if let Some(tick) = tick {
+                let bins = iface
+                    .slices
+                    .get_or_insert_with(|| Box::new([Bin::default(); RATE_SLICES]));
+                Bin::record(&mut bins[..], tick, bytes);
+            } else {
+                iface.stats.untimed += 1;
+            }
         }
 
         if self.level < AnalysisLevel::Standard {
@@ -578,13 +625,7 @@ impl Analyzer {
     pub fn snapshot(&self, now_ns: u64, limit: usize) -> Snapshot {
         let now = now_ns.max(self.latest);
         let tick = now / (SECOND / RATE_SLICES as u64);
-        let mut rate = Traffic::default();
-        for bin in &self.slices {
-            if tick - bin.tick < RATE_SLICES as u64 {
-                rate.packets += bin.traffic.packets;
-                rate.bytes = rate.bytes.saturating_add(bin.traffic.bytes);
-            }
-        }
+        let rate = Bin::rate(&self.slices, tick);
         let history = (0..HISTORY as u64)
             .rev()
             .map(|age| {
@@ -600,6 +641,7 @@ impl Analyzer {
             })
             .collect();
         let result = Snapshot {
+            level: self.level,
             first_timestamp: self.first_timestamp,
             pps: rate.packets,
             bps: rate.bytes.saturating_mul(8),
@@ -632,16 +674,8 @@ impl Analyzer {
             ),
             interfaces: self.interfaces.top(
                 limit,
-                |i| i.total.bytes,
-                |(name, index), stats| {
-                    (
-                        match index {
-                            Some(i) => format!("{name}#{i}").into(),
-                            None => name.clone(),
-                        },
-                        *stats,
-                    )
-                },
+                |i| i.stats.total.bytes,
+                |(name, index), iface| (name.clone(), iface.snapshot(*index, tick)),
             ),
             findings: self.findings.iter().rev().take(limit).copied().collect(),
         };

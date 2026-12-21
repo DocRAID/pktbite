@@ -1,10 +1,11 @@
 use crate::flow::{Activity, Directions, Snapshot, Traffic};
-use crate::model::FlowKey;
+use crate::model::{AnalysisLevel, FlowKey};
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 use ratatui::Frame;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -63,7 +64,7 @@ impl Tab {
 enum Selection {
     Flow(FlowKey),
     Ip(IpAddr),
-    Interface(Arc<str>),
+    Interface(Arc<str>, Option<u32>),
     Finding(u64),
 }
 
@@ -72,7 +73,10 @@ impl Selection {
         Some(match tab {
             Tab::Conversations => Self::Flow(s.flows.get(i)?.key.clone()),
             Tab::Endpoints => Self::Ip(s.endpoints.get(i)?.ip),
-            Tab::Interfaces => Self::Interface(s.interfaces.get(i)?.0.clone()),
+            Tab::Interfaces => {
+                let (name, stats) = s.interfaces.get(i)?;
+                Self::Interface(name.clone(), stats.if_index)
+            }
             Tab::Expert => Self::Finding(s.findings.get(i)?.id),
             _ => return None,
         })
@@ -89,7 +93,9 @@ impl Selection {
         match self {
             Self::Flow(key) => locate(&s.flows, previous, |f| &f.key == key),
             Self::Ip(ip) => locate(&s.endpoints, previous, |e| e.ip == *ip),
-            Self::Interface(name) => locate(&s.interfaces, previous, |(n, _)| n == name),
+            Self::Interface(name, index) => locate(&s.interfaces, previous, |(n, stats)| {
+                n == name && stats.if_index == *index
+            }),
             Self::Finding(id) => locate(&s.findings, previous, |f| f.id == *id),
         }
     }
@@ -191,6 +197,18 @@ impl Dashboard {
         f.render_widget(Clear, area);
         tabs(f, area, self.tab);
         let body = below(area, 1);
+        if snap.level < AnalysisLevel::Standard
+            && !matches!(self.tab, Tab::Overview | Tab::Interfaces)
+        {
+            line(
+                f,
+                body,
+                0,
+                "This section requires --analysis standard or deep",
+                Color::Yellow,
+            );
+            return;
+        }
         match self.tab {
             Tab::Overview => overview(f, body, snap),
             Tab::Latency => latency(f, body, snap),
@@ -299,10 +317,17 @@ fn overview(f: &mut Frame, a: Rect, s: &Snapshot) {
         f,
         a,
         1,
-        format!(
-            "{} sessions   {} retained tuples   {} expert packets   {} untimed",
-            s.counters.sessions, s.flow_count, s.counters.findings, s.counters.untimed
-        ),
+        if s.level < AnalysisLevel::Standard {
+            format!(
+                "{} untimed   |   session analysis and expert findings disabled",
+                s.counters.untimed
+            )
+        } else {
+            format!(
+                "{} sessions   {} retained tuples   {} expert packets   {} untimed",
+                s.counters.sessions, s.flow_count, s.counters.findings, s.counters.untimed
+            )
+        },
         Color::Gray,
     );
     let mut body = below(a, 2);
@@ -485,6 +510,18 @@ fn latency(f: &mut Frame, a: Rect, s: &Snapshot) {
         ),
         Color::Cyan,
     );
+    if s.level == AnalysisLevel::Deep {
+        line(
+            f,
+            a,
+            10,
+            format!(
+                "Reassembled: IP {}    TCP {} frames    Suspect checksums {}",
+                c.ip_reassembled, c.tcp_reassembled, c.suspect_checksums
+            ),
+            Color::Cyan,
+        );
+    }
     line(
         f,
         a,
@@ -506,6 +543,13 @@ fn latency(f: &mut Frame, a: Rect, s: &Snapshot) {
         "Loss, reordering and capture position can affect estimates.",
         Color::Gray,
     );
+}
+
+fn interface_name(name: &str, index: Option<u32>) -> Cow<'_, str> {
+    match index {
+        Some(i) => format!("{name} [ifindex {i}]").into(),
+        None => name.into(),
+    }
 }
 
 fn direction_bytes(d: Directions) -> String {
@@ -613,13 +657,28 @@ fn listing(f: &mut Frame, a: Rect, tab: Tab, s: &Snapshot, c: &mut Cursor) {
                 let (name, iface) = &s.interfaces[i];
                 let d = iface.directions;
                 let mut text = columns.counts(iface.total);
+                if columns.rates {
+                    append_pair(&mut text, iface.pps, iface.bps);
+                }
                 if columns.split {
                     append_pair(&mut text, d.inbound.bytes, d.outbound.bytes);
                 }
                 if columns.extra {
-                    append_pair(&mut text, d.local.bytes, d.unknown.bytes);
+                    let _ = write!(
+                        text,
+                        "{:>10}{:>10}",
+                        compact(d.local.bytes),
+                        compact(d.unknown.bytes)
+                    );
                 }
-                columns.row(f, body, y, name, &text, style);
+                columns.row(
+                    f,
+                    body,
+                    y,
+                    &interface_name(name, iface.if_index),
+                    &text,
+                    style,
+                );
             }
             Tab::Expert => {
                 let finding = s.findings[i];
@@ -642,6 +701,7 @@ fn listing(f: &mut Frame, a: Rect, tab: Tab, s: &Snapshot, c: &mut Cursor) {
 struct Columns {
     name_width: u16,
     counts_visible: bool,
+    rates: bool,
     split: bool,
     extra: bool,
 }
@@ -650,6 +710,8 @@ impl Columns {
     fn new(width: u16, tab: Tab) -> Self {
         let min_name = if tab == Tab::Conversations { 34 } else { 16 };
         let counts_visible = width >= 30;
+        let rates = tab == Tab::Interfaces && width >= min_name + 34;
+        let width = if rates { width - 18 } else { width };
         let split = width >= min_name + 34;
         let extra = width >= min_name + 54;
         let metrics = if extra {
@@ -664,6 +726,7 @@ impl Columns {
         Self {
             name_width: width - metrics,
             counts_visible,
+            rates,
             split,
             extra,
         }
@@ -693,6 +756,9 @@ impl Columns {
 
     fn header(&self, tab: Tab) -> String {
         let mut text = String::from(" Packets   Bytes");
+        if self.rates {
+            let _ = write!(text, "{:>9}{:>9}", "pkt/s", "bit/s");
+        }
         if self.split {
             let (a, b) = match tab {
                 Tab::Interfaces => ("In B", "Out B"),
@@ -761,12 +827,26 @@ fn selected(f: &mut Frame, a: Rect, tab: Tab, s: &Snapshot, i: usize) {
                 a,
                 0,
                 format!(
-                    "{name}   {} packets   {} bytes",
-                    stats.total.packets, stats.total.bytes
+                    "{}   {} packets   {} bytes",
+                    interface_name(name, stats.if_index),
+                    stats.total.packets,
+                    stats.total.bytes
                 ),
                 Color::Cyan,
             );
-            line(f, a, 1, direction_bytes(stats.directions), Color::Gray);
+            line(
+                f,
+                a,
+                1,
+                format!(
+                    "{} pkt/s   {} bit/s   {} untimed   last #{}",
+                    stats.pps, stats.bps, stats.untimed, stats.last_id
+                ),
+                Color::Green,
+            );
+            if a.height >= 3 {
+                line(f, a, 2, direction_bytes(stats.directions), Color::Gray);
+            }
             return;
         }
         _ => unreachable!(),
@@ -843,6 +923,30 @@ mod tests {
         assert!(matches!(d.key(KeyCode::Enter, &s), Action::Focus(k) if k.a.port() == 100));
         s.flows.clear();
         assert!(matches!(d.key(KeyCode::Enter, &s), Action::None));
+    }
+
+    #[test]
+    fn interface_cursor_tracks_the_cooked_index_when_ranks_change() {
+        let mut d = Dashboard {
+            tab: Tab::Interfaces,
+            ..Default::default()
+        };
+        let mut a = Analyzer::new(5, AnalysisLevel::Lightweight);
+        let mut p = Packet::default();
+        p.frame.iface = "any".into();
+        for id in [1, 2] {
+            p.frame.id = id;
+            p.frame.original_len = 42;
+            p.parsed.if_index = Some(id as u32);
+            a.observe(&mut p);
+        }
+        d.key(KeyCode::Down, &a.snapshot(0, 5));
+        p.frame.id = 3;
+        a.observe(&mut p);
+        assert!(matches!(
+            d.key(KeyCode::Enter, &a.snapshot(0, 5)),
+            Action::Goto(3)
+        ));
     }
 
     #[test]
