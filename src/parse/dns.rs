@@ -373,7 +373,17 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             };
             let _ = write!(self.p.info, "{action} 0x{id:04x}");
             if response {
-                let _ = write!(self.p.info, " {} ({})", rcode_name(rcode), u16be(b, 6));
+                let count = if opcode == 5 {
+                    "prerequisites"
+                } else {
+                    "answers"
+                };
+                let _ = write!(
+                    self.p.info,
+                    " {} (RCODE {rcode}) {count}={}",
+                    rcode_name(rcode),
+                    u16be(b, 6)
+                );
             }
             if let Some((kind, name)) = summary {
                 let _ = write!(self.p.info, " {kind} {name}");

@@ -90,6 +90,8 @@ fn opt_extension_is_twelve_bits_and_malformed_options_never_mean_success() {
             .unwrap()
             .matches(&p));
         assert!(!p.parsed.info.contains("NOERROR"));
+        assert!(p.parsed.info.contains(&format!("RCODE {code}")));
+        assert!(p.parsed.info.contains("answers=0"));
     }
     let mut duplicate = message(5, true, 16);
     duplicate[11] = 2;
