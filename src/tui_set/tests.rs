@@ -287,6 +287,40 @@ fn follow_stream_counts_from_session_start_not_capture_or_selection() {
 }
 
 #[test]
+fn busy_panes_cancel_on_escape_and_go_back_on_q() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 2);
+    idle(&mut app);
+    send(&mut app, Enter);
+    app.key(Char('s').into()).unwrap();
+    send(&mut app, Esc);
+    assert!(app.mode == Mode::Detail && app.job.is_none() && !app.exit);
+    send(&mut app, Char('s'));
+    idle(&mut app);
+    let path = dir.path().join("cancelled.bin");
+    submit_path(&mut app, 'w', &path);
+    send(&mut app, Esc);
+    assert!(app.mode == Mode::Stream && app.job.is_none() && !app.exit);
+    submit_path(&mut app, 'w', &path);
+    assert!(app.job.is_some());
+    send(&mut app, Char('q'));
+    assert!(app.mode == Mode::Detail && app.job.is_none() && !app.exit);
+    assert!(!path.exists());
+    app.key(Char('s').into()).unwrap();
+    send(&mut app, Char('q'));
+    assert!(app.mode == Mode::List && app.job.is_none() && !app.exit);
+
+    send(&mut app, Enter);
+    app.key(Char('s').into()).unwrap();
+    app.key(crossterm::event::KeyEvent::new(
+        Char('c'),
+        KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+    assert!(app.exit);
+}
+
+#[test]
 fn follow_stream_reads_whole_session_not_just_marked_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 4);

@@ -350,9 +350,7 @@ pub fn run(app: &mut App) -> io::Result<()> {
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 dirty = true;
-                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    app.exit = true;
-                } else if let Err(e) = app.key(key) {
+                if let Err(e) = app.key(key) {
                     app.error(e);
                 }
             }

@@ -5,6 +5,10 @@ impl App {
     pub(super) fn key(&mut self, key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
         let code = key.code;
+        if code == Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.exit = true;
+            return Ok(());
+        }
         self.message = None;
         if self.job.is_some() {
             match code {
@@ -13,11 +17,12 @@ impl App {
                         self.last_find = Some(cancelled.query);
                     }
                     self.note("Cancelled");
+                    return Ok(());
                 }
-                Char('q') => self.exit = true,
-                _ => {}
+                // Drop pending work, then let the pane handle its normal back key.
+                Char('q') => self.job = None,
+                _ => return Ok(()),
             }
-            return Ok(());
         }
         if let Some(mut edit) = self.editor.take() {
             match code {
