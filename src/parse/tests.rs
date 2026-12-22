@@ -639,6 +639,29 @@ fn tls_probes_restart_at_the_next_piece_and_confirmed_headers_report_bad_lengths
 }
 
 #[test]
+fn queued_dns_prefix_only_contributes_when_its_own_message_finishes() {
+    let mut dns = (DNS.len() as u16).to_be_bytes().to_vec();
+    dns.extend_from_slice(DNS);
+    let mut next = dns.clone();
+    next[2..4].copy_from_slice(&0x5678u16.to_be_bytes());
+    let seq = 100 + dns.len() as u32;
+    let filter = crate::filter::DisplayFilter::parse("tcp.reassembled").unwrap();
+    for cut in [1, 2, next.len() - 1] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        a.process(stream_syn(53), &[]);
+        a.process(stream_segment(53, seq, 2, &next[..cut]), &[]);
+        let first = a.process(stream_segment(53, 100, 3, &dns), &[]);
+        assert_eq!(first.parsed.dns[0].id, 0x1234);
+        assert!(!filter.matches(&first));
+        assert_eq!(field(&first, "Question").range, 54..71);
+        let second = a.process(stream_segment(53, seq + cut as u32, 4, &next[cut..]), &[]);
+        assert_eq!(second.parsed.dns[0].id, 0x5678);
+        assert!(filter.matches(&second));
+        assert_eq!(second.tcp_reassembled_from(), Some(2));
+    }
+}
+
+#[test]
 fn dns_hole_repair_then_retry_preserves_replay_and_does_not_double_count() {
     use crate::{filter::DisplayFilter, offline::Offline, pcap_io::Recording};
     let mut bytes = (DNS.len() as u16).to_be_bytes().to_vec();

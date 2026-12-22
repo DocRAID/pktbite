@@ -20,22 +20,26 @@ pub(crate) struct Decoder {
 #[derive(Default)]
 pub(crate) struct Messages {
     parsed: Parsed,
-    first: Option<u64>,
+    completed: Option<(MessageKind, u64)>,
+    pending: Option<(MessageKind, u64)>,
     count: usize,
-    kind: Option<MessageKind>,
 }
 
 impl Messages {
-    fn include(&mut self, kind: MessageKind, first: u64) {
-        self.kind = Some(kind);
-        self.first = Some(self.first.map_or(first, |id| first.min(id)));
+    fn complete(&mut self, kind: MessageKind, first: u64) {
+        let origin = self.completed.map_or(first, |(_, id)| first.min(id));
+        self.completed = Some((kind, origin));
+        self.count += 1;
     }
 
     pub(crate) fn apply(mut self, p: &mut Packet) {
-        let Some(kind) = self.kind else { return };
-        let first = self.first.unwrap();
+        // An older queued piece may start the *next* message. It only
+        // contributes to this frame's provenance if that message completes.
+        let Some((kind, first)) = self.completed.or(self.pending) else {
+            return;
+        };
         let d = &mut p.parsed;
-        let complete = self.count != 0;
+        let complete = self.completed.is_some();
         // Standalone messages already have their precise wire-backed fields.
         if first == p.frame.id
             && complete
@@ -268,7 +272,7 @@ impl Decoder {
                     continue;
                 }
             }
-            out.include(kind, self.hello_start.unwrap_or(self.start));
+            out.pending = Some((kind, self.hello_start.unwrap_or(self.start)));
             break;
         }
         Ok(())
@@ -276,7 +280,6 @@ impl Decoder {
 
     fn decode(&mut self, kind: MessageKind, bytes: &[u8], out: &mut Messages) {
         let first = self.hello_start.map_or(self.start, |id| id.min(self.start));
-        out.include(kind, first);
         let mut parser = Parser::<false> {
             data: bytes,
             p: std::mem::take(&mut out.parsed),
@@ -287,12 +290,14 @@ impl Decoder {
         if kind == MessageKind::Tls {
             parser.tls_records(0, bytes.len(), &mut self.handshakes);
             self.hello_start = self.handshakes.partial().then_some(first);
-            if self.hello_start.is_none() {
-                out.count += 1;
+            if self.hello_start.is_some() {
+                out.pending = Some((kind, first));
+            } else {
+                out.complete(kind, first);
             }
         } else {
             parser.dns(kind.label().unwrap(), true);
-            out.count += 1;
+            out.complete(kind, first);
         }
         out.parsed = parser.p;
     }
@@ -314,9 +319,8 @@ impl Decoder {
                 level: AnalysisLevel::Deep,
             };
             if parser.http(0, bytes) {
-                out.include(MessageKind::Http, self.start);
+                out.complete(MessageKind::Http, self.start);
                 out.parsed = parser.p;
-                out.count += 1;
             }
         } else if line.len() < available {
             self.pending.extend_from_slice(line);
