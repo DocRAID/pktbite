@@ -163,7 +163,9 @@ impl Editor {
                     }
                     self.history = Some(self.history.map_or(0, |n| (n + 1).min(history.len() - 1)));
                 } else if let Some(n) = self.history {
-                    self.history = n.checked_sub(1);
+                    // A background filter pass can finish and deduplicate the
+                    // history while this prompt is still open.
+                    self.history = n.min(history.len() - 1).checked_sub(1);
                 } else {
                     return;
                 }
@@ -280,6 +282,20 @@ mod tests {
         assert!(edit.can_submit());
         assert!(edit.error.is_none());
     }
+    #[test]
+    fn down_restores_draft_when_filter_completion_collapses_history() {
+        let history = ["tcp".into(), "tcp".into(), "tcp".into()];
+        let mut edit = Editor::new(Input::Filter, "udp".into());
+        for _ in 0..3 {
+            edit.key(KeyCode::Up.into(), &history);
+        }
+        assert_eq!(edit.text, "tcp");
+        edit.key(KeyCode::Down.into(), &history[..1]);
+        assert_eq!(edit.text, "udp");
+        edit.key(KeyCode::Up.into(), &history[..1]);
+        assert_eq!(edit.text, "tcp");
+    }
+
     #[test]
     fn unicode_edits_and_history_roundtrip_the_unsubmitted_draft() {
         let history = ["tcp or dns".into(), "arp".into()];
