@@ -311,7 +311,7 @@ pub fn run(app: &mut App) -> io::Result<()> {
     let mut tick = Instant::now();
     let mut dirty = true;
     let mut was_busy = false;
-    while !app.exit {
+    while !app.exit && !crate::shutdown::requested() {
         let due = Instant::now() >= tick;
         if due && app.session.is_some() {
             app.refresh_live()?;
@@ -334,12 +334,15 @@ pub fn run(app: &mut App) -> io::Result<()> {
         }
         let wait = if was_busy {
             Duration::ZERO
-        } else if app.session.is_some() {
-            tick.saturating_duration_since(Instant::now())
         } else {
-            Duration::from_secs(1)
+            // An idle file view still needs to observe external shutdown.
+            tick.saturating_duration_since(Instant::now())
         };
-        if !event::poll(wait)? {
+        let ready = event::poll(wait);
+        if crate::shutdown::requested() {
+            break;
+        }
+        if !ready? {
             continue;
         }
         match event::read()? {
