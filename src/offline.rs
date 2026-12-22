@@ -116,6 +116,16 @@ impl ReaderAt {
             pos: Some(0),
         }
     }
+    fn append(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        // Reaching EOF does not invalidate a BufReader's consumed prefix.
+        // A relative seek after writing must never rewind into that old prefix.
+        self.pos = None;
+        self.input.seek(SeekFrom::Start(offset))?;
+        self.input.get_mut().write_all(bytes)?;
+        self.pos = Some(offset + bytes.len() as u64);
+        Ok(())
+    }
+
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         // A short read or failed seek can advance the underlying cursor. Only
         // restore a cached position after the entire operation succeeds.
@@ -147,13 +157,10 @@ impl Index {
             if self.disk.is_none() {
                 self.disk = Some(ReaderAt::new(tempfile::tempfile()?));
             }
-            let disk = self.disk.as_mut().unwrap();
-            disk.pos = None;
-            let start = disk
-                .input
-                .seek(SeekFrom::Start(self.saved * INDEX_SIZE as u64))?;
-            disk.input.get_mut().write_all(self.tail.as_flattened())?;
-            disk.pos = Some(start + self.tail.as_flattened().len() as u64);
+            self.disk
+                .as_mut()
+                .unwrap()
+                .append(self.saved * INDEX_SIZE as u64, self.tail.as_flattened())?;
             self.saved += self.tail.len() as u64;
             self.tail.clear();
         }

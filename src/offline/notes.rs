@@ -6,15 +6,17 @@ use crate::{
     model::{DnsMeta, StreamInfo},
     parse,
 };
-use std::{
-    io::{self, Seek, SeekFrom, Write},
-    sync::Arc,
-};
+use std::{io, sync::Arc};
+
+const BATCH: usize = 128 * 1024;
+const HEADER: usize = 6;
+const MAX_CONTEXT: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Notes {
     disk: Option<ReaderAt>,
-    next: u64,
+    flushed: u64,
+    pending: Vec<u8>,
     buffer: Vec<u8>,
 }
 
@@ -37,29 +39,44 @@ impl Notes {
         {
             return Ok(None);
         }
-        self.buffer.clear();
+        let start = self.pending.len();
+        let offset = self.flushed + start as u64;
+        self.pending.resize(start + HEADER, 0);
         let context = ip.map(|ip| (ip.first, d.fragment.as_ref().unwrap().pseudo_known));
         serde_json::to_writer(
-            &mut self.buffer,
+            &mut self.pending,
             &(&d.dns, context, d.stream, &d.info, &d.problem),
         )?;
+        let len = self.pending.len() - start - HEADER;
+        let bytes = ip.map_or(&[][..], |ip| &ip.bytes[..]);
+        if len > MAX_CONTEXT || bytes.len() > u16::MAX as usize {
+            self.pending.truncate(start);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "analysis note exceeds storage limit",
+            ));
+        }
+        self.pending[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        self.pending[start + 4..start + HEADER]
+            .copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= BATCH {
+            self.flush()?;
+        }
+        Ok(Some(offset))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         if self.disk.is_none() {
             self.disk = Some(ReaderAt::new(tempfile::tempfile()?));
         }
-        let disk = self.disk.as_mut().unwrap();
-        let offset = self.next;
-        if disk.pos.take() != Some(offset) {
-            disk.input.seek(SeekFrom::Start(offset))?;
-        }
-        let dest = disk.input.get_mut();
-        let bytes = ip.map_or(&[][..], |ip| &ip.bytes[..]);
-        dest.write_all(&(self.buffer.len() as u32).to_le_bytes())?;
-        dest.write_all(&(bytes.len() as u16).to_le_bytes())?;
-        dest.write_all(&self.buffer)?;
-        dest.write_all(bytes)?;
-        self.next += 6 + self.buffer.len() as u64 + bytes.len() as u64;
-        disk.pos = Some(self.next);
-        Ok(Some(offset))
+        self.disk
+            .as_mut()
+            .unwrap()
+            .append(self.flushed, &self.pending)?;
+        self.flushed += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
     }
 
     pub(super) fn restore(&mut self, offset: Option<u64>, packet: &mut Packet) -> io::Result<()> {
@@ -69,23 +86,27 @@ impl Notes {
             }
             return Ok(());
         };
+        if offset >= self.flushed {
+            self.flush()?;
+        }
         let disk = self.disk.as_mut().expect("indexed note");
-        let mut header = [0; 6];
+        let mut header = [0; HEADER];
         disk.read(offset, &mut header)?;
         let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let count = u16::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-        if (len + count) as u64 > self.next.saturating_sub(offset + 6) || len > 1024 * 1024 {
+        let payload = offset + HEADER as u64;
+        if (len + count) as u64 > self.flushed.saturating_sub(payload) || len > MAX_CONTEXT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid analysis note size",
             ));
         }
         self.buffer.resize(len, 0);
-        disk.read(offset + 6, &mut self.buffer)?;
+        disk.read(payload, &mut self.buffer)?;
         let (dns, context, stream, info, problem): Note = serde_json::from_slice(&self.buffer)?;
         if let Some((first, pseudo_known)) = context {
             let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, count).collect();
-            disk.read(offset + 6 + len as u64, Arc::get_mut(&mut bytes).unwrap())?;
+            disk.read(payload + len as u64, Arc::get_mut(&mut bytes).unwrap())?;
             parse::attach_datagram(packet, first, bytes, pseudo_known);
         }
         if let Some(s) = stream {
@@ -97,5 +118,47 @@ impl Notes {
         packet.analysis.dns_ns = dns.iter().find_map(|d| d.response_ns);
         packet.parsed.dns = dns;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_reads_and_appends_keep_each_frames_dns_and_summary() {
+        let mut notes = Notes::default();
+        let mut offsets = Vec::new();
+        for id in 1..=3000 {
+            let mut p = Packet::default();
+            p.parsed.info = format!("query {id}");
+            p.parsed.dns = vec![
+                DnsMeta {
+                    id,
+                    ..Default::default()
+                },
+                DnsMeta {
+                    id: id + 1,
+                    response_ns: Some(id as u64),
+                    ..Default::default()
+                },
+            ];
+            p.analysis.dns_ns = Some(id as u64);
+            let offset = notes.store(&p).unwrap();
+            offsets.push(offset);
+            if id <= 12 || id % 500 == 0 {
+                let mut read = Packet::default();
+                notes.restore(offset, &mut read).unwrap();
+                assert_eq!(read.parsed.info, p.parsed.info);
+                assert_eq!(read.parsed.dns, p.parsed.dns);
+                assert_eq!(read.analysis.dns_ns, p.analysis.dns_ns);
+            }
+        }
+        for (i, offset) in offsets.into_iter().enumerate().rev() {
+            let mut p = Packet::default();
+            notes.restore(offset, &mut p).unwrap();
+            assert_eq!(p.parsed.dns[0].id, i as u16 + 1);
+            assert_eq!(p.analysis.dns_ns, Some(i as u64 + 1));
+        }
     }
 }
