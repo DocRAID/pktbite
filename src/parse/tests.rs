@@ -590,6 +590,55 @@ fn every_tcp_cut_in_dns_tls_and_http_uses_only_contiguous_payload() {
 }
 
 #[test]
+fn tentative_tls_body_bytes_do_not_consume_the_next_http_response() {
+    let headers = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
+    let next = b"HTTP/1.1 204 No Content\r\n\r\n";
+    for cut in [0, 1, 8] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        a.process(stream_segment(80, 100, 1, headers), &[]);
+        let seq = 100 + headers.len() as u32;
+        let body = a.process(stream_segment(80, seq, 2, &[22]), &[]);
+        assert!(body.parsed.application.is_none());
+        if cut != 0 {
+            a.process(stream_segment(80, seq + 1, 3, &next[..cut]), &[]);
+        }
+        let p = a.process(
+            stream_segment(80, seq + 1 + cut as u32, 4, &next[cut..]),
+            &[],
+        );
+        assert_eq!(p.parsed.application, Some("HTTP"));
+        assert_eq!(p.parsed.info, "HTTP/1.1 204");
+        assert!(p.parsed.problem.is_none());
+        assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(3));
+        if cut == 0 {
+            assert_eq!(field(&p, "Status").value, "204");
+        }
+    }
+}
+
+#[test]
+fn tls_probes_restart_at_the_next_piece_and_confirmed_headers_report_bad_lengths() {
+    let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+    a.process(stream_segment(443, 100, 1, &[22, 3]), &[]);
+    let hello = hello();
+    for i in 0..5 {
+        a.process(
+            stream_segment(443, 102 + i as u32, 2 + i as u64, &hello[40 + i..41 + i]),
+            &[],
+        );
+    }
+    let p = a.process(stream_segment(443, 107, 7, &hello[45..]), &[]);
+    assert_eq!(p.parsed.info, "ClientHello SNI=example.org");
+    assert_eq!(p.tcp_reassembled_from(), Some(2));
+    let seq = 102 + (hello.len() - 40) as u32;
+    let p = a.process(stream_segment(443, seq, 8, &[22, 3, 3, 0xff, 0xff]), &[]);
+    assert_eq!(
+        p.parsed.problem.as_deref(),
+        Some("Invalid TLS record length")
+    );
+}
+
+#[test]
 fn dns_hole_repair_then_retry_preserves_replay_and_does_not_double_count() {
     use crate::{filter::DisplayFilter, offline::Offline, pcap_io::Recording};
     let mut bytes = (DNS.len() as u16).to_be_bytes().to_vec();

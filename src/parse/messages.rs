@@ -204,7 +204,9 @@ impl Decoder {
                 Some(kind) => kind,
                 None if ports.contains(&53) => MessageKind::Dns,
                 None if ports.contains(&5355) => MessageKind::Llmnr,
-                None if tls_prefix(data) => MessageKind::Tls,
+                // A short TLS candidate is the only pending prefix without
+                // a confirmed kind. Validate it before consuming this piece.
+                None if !self.pending.is_empty() || tls_prefix(data) => MessageKind::Tls,
                 None if http_prefix(data) => MessageKind::Http,
                 None => return Ok(()),
             };
@@ -218,6 +220,27 @@ impl Decoder {
                 return Ok(());
             }
             let header = if kind == MessageKind::Tls { 5 } else { 2 };
+            if kind == MessageKind::Tls
+                && self.kind.is_none()
+                && (!self.pending.is_empty() || data.len() < header)
+            {
+                let n = data.len().min(header - self.pending.len());
+                self.pending.extend_from_slice(&data[..n]);
+                if !tls_prefix(&self.pending)
+                    || (self.pending.len() == header
+                        && packet_size(kind, &self.pending).is_err()
+                        && (http_prefix(data) || tls_prefix(data)))
+                {
+                    // Discard only the old probe. The next packet may itself
+                    // start a new message (including another split header).
+                    self.pending.clear();
+                    continue;
+                }
+                if self.pending.len() < header {
+                    return Ok(());
+                }
+                data = &data[n..];
+            }
             self.kind = Some(kind);
             if self.pending.is_empty() && data.len() >= header {
                 let n = packet_size(kind, data)?;
