@@ -270,14 +270,11 @@ impl App {
                     msg
                 }
                 Job::StreamWork(work) => work.progress(),
-                Job::Stream { next, .. } => {
-                    let range = self.store.ids();
-                    format!(
-                        "Reassembling {} / {}",
-                        next.saturating_sub(range.start),
-                        range.end - range.start
-                    )
-                }
+                Job::Stream { start, next, .. } => format!(
+                    "Reassembling {} / {}",
+                    next - start,
+                    self.store.ids().end - start
+                ),
                 Job::Export(w) => format!("Exporting {} / {}", w.count(), self.view.len()),
             };
             (format!("{name}  •  Esc cancel").into(), Color::Yellow)

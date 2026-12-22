@@ -57,6 +57,7 @@ enum Job {
     Stream {
         builder: Box<StreamBuilder>,
         session: u64,
+        start: u64,
         next: u64,
     },
 }
@@ -256,6 +257,7 @@ impl App {
                 builder,
                 session,
                 next,
+                ..
             } => {
                 let end = self.store.ids().end;
                 while *next < end {

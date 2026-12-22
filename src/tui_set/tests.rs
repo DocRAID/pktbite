@@ -9,7 +9,7 @@ fn submit_path(app: &mut App, key: char, path: &Path) {
     app.key(Enter.into()).unwrap();
 }
 
-fn capture(dir: &Path, count: u64) -> PathBuf {
+fn capture(dir: &Path, count: u64, session_start: u64) -> PathBuf {
     let path = dir.join("ui.pcapng");
     let mut w = Recording::create(&path, &[], 0, 0).unwrap();
     let mut data = vec![0; 14];
@@ -18,6 +18,8 @@ fn capture(dir: &Path, count: u64) -> PathBuf {
         0x45, 0, 0, 30, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 8, 1, 8, 2, 0, 10, 0, 0,
     ]);
     for id in 1..=count {
+        // Put preceding packets on a different UDP destination port.
+        data[37] = if id < session_start { 3 } else { 2 };
         data.truncate(42);
         data.extend((id as u16).to_be_bytes());
         w.write(&Frame {
@@ -36,7 +38,7 @@ fn capture(dir: &Path, count: u64) -> PathBuf {
 }
 
 fn trace(dir: &Path, count: u64) -> App {
-    open_trace(&capture(dir, count))
+    open_trace(&capture(dir, count, 1))
 }
 
 fn open_trace(path: &Path) -> App {
@@ -183,7 +185,7 @@ fn narrow_columns_never_display_a_partial_port_or_address_as_a_complete_value() 
 #[test]
 fn damaged_tail_keeps_warning_visible_through_prefix_export() {
     let dir = tempfile::tempdir().unwrap();
-    let path = capture(dir.path(), 3);
+    let path = capture(dir.path(), 3, 1);
     let len = std::fs::metadata(&path).unwrap().len();
     std::fs::OpenOptions::new()
         .write(true)
@@ -266,6 +268,22 @@ fn copy_uses_captured_bytes_and_never_includes_adjacent_field_data() {
     assert!(matches!(detail.key(Char('y'),&p),detail::Action::Copy(s) if s=="08 00"));
     detail.key(Tab, &p);
     assert!(matches!(detail.key(Char('y'),&p),detail::Action::Copy(s) if s=="0x0800"));
+}
+
+#[test]
+fn follow_stream_counts_from_session_start_not_capture_or_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_trace(&capture(dir.path(), 5, 4));
+    idle(&mut app);
+    send(&mut app, End);
+    app.key(Char('s').into()).unwrap();
+    assert!(matches!(app.job, Some(Job::Stream { next: 4, .. })));
+    assert!(text(&mut app, 100, 20).contains("Reassembling 0 / 2"));
+    idle(&mut app);
+    let path = dir.path().join("later.bin");
+    submit_path(&mut app, 'w', &path);
+    idle(&mut app);
+    assert_eq!(std::fs::read(path).unwrap(), [0, 4, 0, 5]);
 }
 
 #[test]

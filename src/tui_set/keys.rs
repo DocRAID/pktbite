@@ -264,10 +264,14 @@ impl App {
         self.require_complete()?;
         let p = self.current()?;
         let builder = StreamBuilder::new(&p).map_err(io::Error::other)?;
+        // Session IDs are the first frame numbers, possibly already evicted.
+        let session = p.analysis.session;
+        let start = self.store.ids().start.max(session);
         self.job = Some(Job::Stream {
             builder: Box::new(builder),
-            session: p.analysis.session,
-            next: self.store.ids().start,
+            session,
+            start,
+            next: start,
         });
         Ok(())
     }
