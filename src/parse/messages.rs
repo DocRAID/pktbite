@@ -64,7 +64,10 @@ impl Messages {
         let kind = match p.parsed.application {
             Some("DNS") => MessageKind::Dns,
             Some("LLMNR") => MessageKind::Llmnr,
-            _ => MessageKind::Unknown,
+            Some("HTTP" | "TLS") | None => MessageKind::Unknown,
+            // The ordered decoder cannot recreate packet-only dissections
+            // such as SSH or MQTT when the gap eventually closes.
+            Some(_) => return,
         };
         p.parsed.replace_application(
             StreamInfo {

@@ -485,6 +485,56 @@ fn stream_segment(port: u16, seq: u32, id: u64, bytes: &[u8]) -> Frame {
     }
 }
 
+fn stream_syn(port: u16) -> Frame {
+    let mut syn = stream_segment(port, 99, 1, b"");
+    std::sync::Arc::make_mut(&mut syn.data)[33] = 2;
+    syn
+}
+
+#[test]
+fn queued_segments_keep_packet_only_dissections() {
+    for (port, bytes, app, key, value) in [
+        (
+            1883,
+            b"\xc0\0".as_slice(),
+            "MQTT",
+            "Control packet",
+            "PINGREQ",
+        ),
+        (
+            22,
+            b"SSH-2.0-test\r\n",
+            "SSH",
+            "Identification",
+            "SSH-2.0-test",
+        ),
+        (
+            3389,
+            b"\x03\0\0\x07\x02\xf0\x80",
+            "RDP",
+            "TPDU type",
+            "Data",
+        ),
+        (
+            8080,
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            "HTTP/2",
+            "Preface",
+            "PRI * HTTP/2.0",
+        ),
+    ] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        a.process(stream_syn(port), &[]);
+        let queued = a.process(stream_segment(port, 101, 2, bytes), &[]);
+        assert_eq!(queued.parsed.application, Some(app));
+        let detail = field(&queued, key);
+        assert_eq!(detail.value, value);
+        assert!(!detail.range.is_empty());
+        let gap = a.process(stream_segment(port, 100, 3, &[0]), &[]);
+        assert!(gap.parsed.application.is_none());
+    }
+}
+
 #[test]
 fn every_tcp_cut_in_dns_tls_and_http_uses_only_contiguous_payload() {
     use crate::{filter::DisplayFilter, flow::Analyzer};
