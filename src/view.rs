@@ -275,7 +275,10 @@ impl View {
         self.next = self.first;
         self.matches = Matches::default();
         self.marks.reset();
-        self.restore = self.selection.take().map(|s| s.id).or(self.restore);
+        // Until a pass reaches the requested ID, row zero is only provisional.
+        // Explicit navigation clears restore in select().
+        self.restore = self.restore.or(self.selected());
+        self.selection = None;
         self.top = 0;
     }
     pub fn set_filter(&mut self, text: &str, level: AnalysisLevel) -> Result<(), String> {
@@ -644,6 +647,42 @@ mod tests {
             (true, 1, Some(49))
         );
         assert!(!v.cancel_rebuild());
+    }
+
+    #[test]
+    fn replacement_and_cancel_keep_the_original_target_past_provisional_rows() {
+        let mut ring = PacketBuffer::new(8);
+        for id in 1..=8 {
+            append(&mut ring, id);
+        }
+        let mut store = Store::Live(ring.window);
+        let mut v = View::new(DisplayFilter::default(), false);
+        finish(&mut v, &mut store);
+        for id in [1, 7] {
+            v.select_id(id).unwrap();
+            v.toggle_mark();
+        }
+        v.set_filter("tcp", AnalysisLevel::Standard).unwrap();
+        // Stop before #7, as sync does when a filtering quantum runs out.
+        v.scan(&mut store, 4).unwrap();
+        v.selection = v.row(0).unwrap();
+        assert_eq!(v.selected(), Some(1));
+        v.set_filter("frame.number < 8", AnalysisLevel::Standard)
+            .unwrap();
+        finish(&mut v, &mut store);
+        assert_eq!(v.selected(), Some(7));
+
+        // Restoring marks-only also requires a pass over the current marks.
+        v.toggle_marked_only();
+        finish(&mut v, &mut store);
+        v.set_filter("udp", AnalysisLevel::Standard).unwrap();
+        assert!(v.cancel_rebuild());
+        v.scan(&mut store, 4).unwrap();
+        v.selection = v.row(0).unwrap();
+        v.set_filter("tcp", AnalysisLevel::Standard).unwrap();
+        assert!(v.cancel_rebuild());
+        finish(&mut v, &mut store);
+        assert_eq!((v.selected(), v.current()), (Some(7), Some(1)));
     }
 
     #[test]
