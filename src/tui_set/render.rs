@@ -34,6 +34,7 @@ const HELP: &[&str] = &[
     "r               Stop and drain live capture / restart same interfaces",
     "c               Clear live window after confirmation, never the capture file",
     "e               Export displayed packets: .pcapng .pcap .csv .json",
+    "                After a read error, e exports matches from the intact prefix",
     "C / R / P       Edit columns / add color rule / save new JSON profile",
     "Left / Right    Scroll columns; C sets widths, e.g. no:10,time,src:48,info",
     "T               Toggle UTC, epoch seconds and capture-relative time",
@@ -57,7 +58,11 @@ impl App {
         let alert = self
             .live_status
             .as_ref()
-            .and_then(|s| s.fatal.as_deref().or(s.warning.as_deref()));
+            .and_then(|s| s.fatal.as_deref().or(s.warning.as_deref()))
+            .or_else(|| match &self.store {
+                Store::Offline(file) => file.warning(),
+                Store::Live(_) => None,
+            });
         let alarm_lines = u16::from(alert.is_some());
         let footer = if self.editor.is_some() {
             2
@@ -110,6 +115,7 @@ impl App {
             (Some(s), _) if s.running => "LIVE".into(),
             (Some(_), _) => "STOPPED".into(),
             (_, Store::Offline(file)) if file.loading() => format!("INDEX {}%", file.percent()),
+            (_, Store::Offline(file)) if file.warning().is_some() => "PARTIAL".into(),
             _ => "FILE".into(),
         };
         let hold = if self.frozen {
@@ -123,6 +129,9 @@ impl App {
         };
         let tone = match &self.live_status {
             Some(s) if s.fatal.is_some() => Color::LightRed,
+            _ if matches!(&self.store, Store::Offline(file) if file.warning().is_some()) => {
+                Color::LightRed
+            }
             _ if self.held() => Color::Yellow,
             _ => Color::LightGreen,
         };

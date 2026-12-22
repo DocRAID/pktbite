@@ -9,7 +9,7 @@ fn submit_path(app: &mut App, key: char, path: &Path) {
     app.key(Enter.into()).unwrap();
 }
 
-fn trace(dir: &Path, count: u64) -> App {
+fn capture(dir: &Path, count: u64) -> PathBuf {
     let path = dir.join("ui.pcapng");
     let mut w = Recording::create(&path, &[], 0, 0).unwrap();
     let mut data = vec![0; 14];
@@ -32,7 +32,15 @@ fn trace(dir: &Path, count: u64) -> App {
         .unwrap();
     }
     w.finish().unwrap();
-    let file = Offline::open(&path, vec![], AnalysisLevel::Standard).unwrap();
+    path
+}
+
+fn trace(dir: &Path, count: u64) -> App {
+    open_trace(&capture(dir, count))
+}
+
+fn open_trace(path: &Path) -> App {
+    let file = Offline::open(path, vec![], AnalysisLevel::Standard).unwrap();
     App::file(
         file,
         "fixture".into(),
@@ -172,6 +180,42 @@ fn narrow_columns_never_display_a_partial_port_or_address_as_a_complete_value() 
     let wide = text(&mut app, 46, 17);
     assert!(wide.contains("2050") && wide.contains("10.0.0.1:2049"));
 }
+#[test]
+fn damaged_tail_keeps_warning_visible_through_prefix_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = capture(dir.path(), 3);
+    let len = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len - 2)
+        .unwrap();
+    let mut app = open_trace(&path);
+    idle(&mut app);
+    assert_eq!(app.view.len(), 2);
+    let Store::Offline(file) = &app.store else {
+        unreachable!()
+    };
+    let warning = file.warning().unwrap().chars().take(40).collect::<String>();
+    assert!(!warning.is_empty());
+    send(&mut app, Char('?'));
+    let help = text(&mut app, 110, 45);
+    assert!(help.contains("intact prefix") && help.contains(&warning));
+    send(&mut app, Esc);
+    let out = dir.path().join("prefix.json");
+    submit_path(&mut app, 'e', &out);
+    let progress = text(&mut app, 110, 20);
+    assert!(progress.contains("Exporting") && progress.contains(&warning));
+    idle(&mut app);
+    let done = text(&mut app, 110, 20);
+    assert!(done.contains("PARTIAL") && done.contains(&warning));
+    assert!(done.contains("Exported 2 packets"));
+    let rows: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(out).unwrap()).unwrap();
+    assert_eq!(rows[1]["number"], 2);
+}
+
 #[test]
 fn system_warning_never_masks_user_results_or_rejected_input() {
     let dir = tempfile::tempdir().unwrap();
