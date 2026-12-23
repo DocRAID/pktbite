@@ -226,6 +226,40 @@ fn clear_at_disconnect_never_republishes_old_frames_or_clears_the_restart() {
     }
     assert!(saved.next_frame().unwrap().is_none());
 }
+#[cfg(all(target_pointer_width = "64", any(windows, target_os = "linux")))]
+#[test]
+fn failed_restart_allocation_keeps_recording_spill_and_next_id() {
+    let base = tempfile::tempdir().unwrap();
+    let resumed = tempfile::tempdir().unwrap();
+    let path = base.path().join("kept.pcapng");
+    let mut opts = options(path.clone());
+    opts.spill_dir = Some(base.path().into());
+    let mut session = Session::from_inputs(opts, vec![file_source(base.path(), 6)], None).unwrap();
+    session.stop().unwrap();
+    // A single stack larger than the user address space forces an OS spawn
+    // error without consuming a process-wide resource or racing other tests.
+    let impossible = thread::Builder::new().stack_size(1usize << 60);
+    assert!(session.launch_on(impossible, vec![]).is_err());
+    let stopped = session.refresh(None);
+    assert!(!stopped.running && stopped.fatal.is_none());
+    assert_eq!((stopped.synced, stopped.spill.retained), (6, 3));
+    session
+        .launch(vec![file_source(resumed.path(), 1)])
+        .unwrap();
+    let spill = session.finish().unwrap().unwrap();
+    let mut window = Window::default();
+    let status = session.refresh(Some(&mut window));
+    assert_eq!(
+        (window.last_id(), status.synced, spill.stats().synced),
+        (Some(7), 7, 4)
+    );
+    let mut reader = CaptureReader::new(File::open(path).unwrap()).unwrap();
+    for id in 1..=7 {
+        assert_eq!(reader.next_frame().unwrap().unwrap().0.id, id);
+    }
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
 #[test]
 fn reopening_capture_keeps_ids_and_recording_without_touching_frozen_view() {
     let dir = tempfile::tempdir().unwrap();

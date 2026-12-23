@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -350,29 +350,28 @@ impl Session {
     }
 
     fn launch(&mut self, inputs: Vec<OpenDevice>) -> io::Result<()> {
-        let mut ingest = self
+        self.launch_on(thread::Builder::new().name("pktbite-ingest".into()), inputs)
+    }
+
+    fn launch_on(&mut self, builder: thread::Builder, inputs: Vec<OpenDevice>) -> io::Result<()> {
+        let owner = self
             .idle
-            .take()
+            .as_ref()
             .ok_or_else(|| io::Error::other("capture owner unavailable"))?;
+        // Spawn consumes its closure even on failure. Keep the recording, spill
+        // and analyzer here until the OS has actually created the new worker.
+        let (send, receive) = mpsc::sync_channel::<Box<Ingest>>(1);
+        let worker = builder.spawn(move || {
+            let mut ingest = receive.recv().expect("session startup handoff");
+            ingest.run(inputs);
+            ingest
+        })?;
         self.shared.stop.store(false, Ordering::Release);
-        ingest.publish(true);
-        let result = thread::Builder::new()
-            .name("pktbite-ingest".into())
-            .spawn(move || {
-                ingest.run(inputs);
-                ingest
-            });
-        match result {
-            Ok(worker) => {
-                self.worker = Some(worker);
-                Ok(())
-            }
-            Err(e) => {
-                self.shared.fail(format!("start ingest: {e}"));
-                self.shared.published.lock().unwrap().status.running = false;
-                Err(e)
-            }
-        }
+        owner.publish(true);
+        send.send(self.idle.take().unwrap())
+            .expect("worker waiting for ingest");
+        self.worker = Some(worker);
+        Ok(())
     }
 
     pub fn level(&self) -> AnalysisLevel {
