@@ -31,8 +31,12 @@ pub struct Traffic {
 
 impl Traffic {
     fn add(&mut self, bytes: u64) {
-        self.packets += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
+        self.merge(Self { packets: 1, bytes });
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.packets += other.packets;
+        self.bytes = self.bytes.saturating_add(other.bytes);
     }
 }
 
@@ -115,7 +119,8 @@ impl Counters {
         let a = p.analysis;
         self.untimed += u64::from(p.frame.timestamp_missing);
         self.sessions += u64::from(a.session != 0 && a.session == p.frame.id);
-        self.tcp_packets += u64::from(p.parsed.protocol == Protocol::Tcp);
+        self.tcp_packets +=
+            u64::from(p.parsed.protocol == Protocol::Tcp && fragments::transport_ready(p));
         self.retransmissions += u64::from(a.retransmission);
         self.out_of_order += u64::from(a.out_of_order);
         self.duplicate_acks += u64::from(a.duplicate_ack);
@@ -164,7 +169,8 @@ impl Finding {
             problem: p.parsed.problem.is_some(),
             truncated: p.frame.data.len() < p.frame.original_len as usize,
             checksum: p.parsed.suspect_checksum(),
-            reset: p.parsed.tcp_flags().is_some_and(|flags| flags & 4 != 0),
+            reset: fragments::transport_ready(p)
+                && p.parsed.tcp_flags().is_some_and(|flags| flags & 4 != 0),
             retransmission: p.analysis.retransmission,
             out_of_order: p.analysis.out_of_order,
             duplicate_ack: p.analysis.duplicate_ack,
@@ -240,19 +246,19 @@ pub struct Activity {
 }
 
 impl Activity {
-    fn add(&mut self, p: &Packet, bytes: u64, tx: bool, rx: bool, warning: bool) {
-        self.total.add(bytes);
+    fn add(&mut self, p: &Packet, traffic: Traffic, tx: bool, rx: bool, findings: u64) {
+        self.total.merge(traffic);
         if tx {
-            self.tx.add(bytes);
+            self.tx.merge(traffic);
         }
         if rx {
-            self.rx.add(bytes);
+            self.rx.merge(traffic);
         }
         self.rtt.add(p.analysis.rtt_ns);
         for dns in &p.parsed.dns {
             self.dns_latency.add(dns.response_ns);
         }
-        self.findings += u64::from(warning);
+        self.findings += findings;
         self.last_id = p.frame.id;
     }
 }
@@ -575,12 +581,18 @@ impl Analyzer {
             }
             return;
         }
-        let ready = self.level != AnalysisLevel::Deep || self.fragments.accept(p);
-        let current = ready.then(|| p.flow_key()).flatten().and_then(|key| {
+        let frame = Traffic { packets: 1, bytes };
+        let ready = if self.level == AnalysisLevel::Deep && p.parsed.fragment.is_some() {
+            self.fragments.accept(p, bytes)
+        } else {
+            Some((frame, 0))
+        };
+        let current = ready.and_then(|(traffic, prior_findings)| {
+            let key = p.flow_key()?;
             let side = usize::from(p.parsed.source() != Some(key.a));
             let flow = self.flows.touch(&key)?;
             flow.analyze(p, side, self.applications.as_mut());
-            Some((flow, side))
+            Some((flow, side, traffic, prior_findings))
         });
         let finding = Finding::new(p);
         let warning = finding.any();
@@ -592,11 +604,12 @@ impl Analyzer {
             self.findings.push_back(finding);
         }
         let mut session = None;
-        if let Some((flow, side)) = current {
-            flow.activity.add(p, bytes, side == 0, side == 1, warning);
+        if let Some((flow, side, traffic, prior_findings)) = current {
+            let findings = prior_findings + u64::from(warning);
+            flow.activity.add(p, traffic, side == 0, side == 1, findings);
             if p.analysis.session != 0 && self.events.as_ref().is_some_and(Publisher::sessions) {
                 let activity = flow.session_activity.get_or_insert_with(Box::default);
-                activity.add(p, bytes, side == 0, side == 1, warning);
+                activity.add(p, traffic, side == 0, side == 1, findings);
                 session = flow.session_activity.as_deref();
             }
         }
@@ -605,11 +618,11 @@ impl Analyzer {
         }
         let (src, dst) = (p.parsed.src, p.parsed.dst);
         if let Some(a) = src.and_then(|ip| self.endpoints.touch(&ip)) {
-            a.add(p, bytes, true, src == dst, warning);
+            a.add(p, frame, true, src == dst, u64::from(warning));
         }
         if src != dst {
             if let Some(b) = dst.and_then(|ip| self.endpoints.touch(&ip)) {
-                b.add(p, bytes, false, true, warning);
+                b.add(p, frame, false, true, u64::from(warning));
             }
         }
     }

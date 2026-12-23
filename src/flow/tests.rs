@@ -49,6 +49,146 @@ fn segment(
     p.analysis
 }
 
+fn tcp_bytes(reverse: bool, seq: u32, ack: u32, flags: u8) -> [u8; 32] {
+    let mut tcp = [0; 32];
+    let (src, dst) = if reverse {
+        (5000u16, 4000u16)
+    } else {
+        (4000, 5000)
+    };
+    tcp[..2].copy_from_slice(&src.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = flags;
+    tcp[14] = 16;
+    tcp
+}
+
+fn ip_frame(id: u64, v6: bool, reverse: bool, offset: u16, more: bool, part: &[u8]) -> Frame {
+    let (src, dst) = if reverse { (2, 1) } else { (1, 2) };
+    let mut bytes = if v6 {
+        let mut ip = vec![0; 48];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(8 + part.len() as u16).to_be_bytes());
+        ip[6] = 44;
+        ip[23] = src;
+        ip[39] = dst;
+        ip[40] = 6;
+        ip[42..44].copy_from_slice(&(offset | u16::from(more)).to_be_bytes());
+        ip
+    } else {
+        let mut ip = vec![0; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(20 + part.len() as u16).to_be_bytes());
+        ip[6..8].copy_from_slice(&((offset / 8) | (u16::from(more) << 13)).to_be_bytes());
+        ip[9] = 6;
+        ip[15] = src;
+        ip[19] = dst;
+        ip
+    };
+    bytes.extend_from_slice(part);
+    Frame {
+        id,
+        ts_ns: id * 10,
+        linktype: 101,
+        original_len: bytes.len() as u32,
+        data: bytes.into(),
+        ..Frame::default()
+    }
+}
+
+#[test]
+fn reassembly_charges_every_wire_frame_to_one_transport_observation() {
+    use crate::extension::{channel, Interests};
+    let cases: &[(bool, &[u16])] = &[
+        (false, &[0, 24]),
+        (false, &[24, 0]),
+        (false, &[0, 0, 24]),
+        (false, &[24, 24, 0]),
+        (true, &[0, 24]),
+        (true, &[24, 0]),
+    ];
+    for &(v6, order) in cases {
+        let (tx, rx) = channel(
+            Interests {
+                sessions: true,
+                ..Default::default()
+            },
+            2,
+        );
+        let mut a = Analyzer::with_events(8, AnalysisLevel::Deep, tx);
+        let opener = ip_frame(1, v6, false, 0, false, &tcp_bytes(false, 10, 0, 2));
+        let sent = u64::from(opener.original_len);
+        a.process(opener, &[]);
+        assert_eq!(
+            rx.try_recv()
+                .unwrap()
+                .session
+                .unwrap()
+                .activity
+                .total
+                .packets,
+            1
+        );
+
+        let rst = tcp_bytes(true, 50, 23, 20);
+        let mut received = 0;
+        for (i, &offset) in order.iter().enumerate() {
+            let head = offset == 0;
+            let part = if head { &rst[..24] } else { &rst[24..] };
+            let mut f = ip_frame(i as u64 + 2, v6, true, offset, head, part);
+            // A complete IP fragment can still have uncaptured link bytes.
+            f.original_len = if head { 100 } else { 80 };
+            received += u64::from(f.original_len);
+            let p = a.process(f, &[]);
+            let complete = i + 1 == order.len();
+            assert_eq!(p.analysis.session, u64::from(complete));
+            let issue = expert(&p).unwrap();
+            assert!(issue.contains("Capture truncated"));
+            assert_eq!(issue.contains("TCP reset"), complete);
+        }
+        let s = a.snapshot(0, 8);
+        let n = order.len() as u64;
+        assert_eq!((s.counters.truncated, s.counters.ip_reassembled), (n, 1));
+        assert_eq!((s.counters.tcp_packets, s.counters.resets), (2, 1));
+        assert_eq!(s.counters.sessions, 1);
+        assert_eq!((s.total.packets, s.total.bytes), (n + 1, sent + received));
+        assert_eq!(s.flows.len(), 1);
+        let event = rx.try_recv().unwrap().session.unwrap();
+        assert_eq!(event.id, 1);
+        for activity in [s.flows[0].activity, event.activity] {
+            assert_eq!((activity.tx.packets, activity.tx.bytes), (1, sent));
+            assert_eq!((activity.rx.packets, activity.rx.bytes), (n, received));
+            assert_eq!(activity.total.packets, s.total.packets);
+            assert_eq!(activity.total.bytes, s.total.bytes);
+            assert_eq!(activity.findings, s.counters.findings);
+        }
+        assert_eq!(s.endpoints.len(), 2);
+        for endpoint in s.endpoints {
+            assert_eq!(endpoint.activity.total.packets, s.total.packets);
+            assert_eq!(endpoint.activity.total.bytes, s.total.bytes);
+            assert_eq!(endpoint.activity.findings, s.counters.findings);
+        }
+    }
+}
+
+#[test]
+fn duplicate_ipv6_fragment_rejects_transport_but_keeps_frame_problems() {
+    let mut a = Analyzer::new(8, AnalysisLevel::Deep);
+    let rst = tcp_bytes(false, 10, 0, 4);
+    for id in 1..=2 {
+        a.process(ip_frame(id, true, false, 0, true, &rst[..24]), &[]);
+    }
+    a.process(ip_frame(3, true, false, 24, false, &rst[24..]), &[]);
+    let s = a.snapshot(0, 8);
+    assert_eq!((s.total.packets, s.counters.problems), (3, 2));
+    assert_eq!((s.counters.tcp_packets, s.counters.resets), (0, 0));
+    assert_eq!(s.flow_count, 0);
+    assert_eq!(s.endpoints[0].activity.total.packets, 3);
+}
+
 #[test]
 fn session_feed_resets_on_reuse_and_can_disconnect_without_losing_analysis() {
     use crate::extension::{channel, Interests};

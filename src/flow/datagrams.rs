@@ -1,9 +1,13 @@
+use super::Traffic;
+
 const TIMEOUT: u64 = 60 * super::SECOND;
 const MAX_FRAME_DISTANCE: u64 = 65_536;
 const MAX_FRAGMENTS: usize = 256;
 
 pub(super) struct Part<'a> {
     pub(super) frame: u64,
+    pub(super) wire_len: u64,
+    pub(super) warning: bool,
     pub(super) timestamp: Option<u64>,
     pub(super) ipv6: bool,
     pub(super) offset: usize,
@@ -14,6 +18,8 @@ pub(super) struct Part<'a> {
 
 pub(super) struct Completed {
     pub(super) first: u64,
+    pub(super) traffic: Traffic,
+    pub(super) prior_findings: u64,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -66,20 +72,27 @@ impl Datagram {
             });
         }
         let fragments = self.fragments.as_mut().ok_or("Discarded IP fragment set")?;
+        // Exact IPv4 duplicates contribute traffic but not payload coverage.
+        fragments.traffic.add(part.wire_len);
+        let warning = part.warning;
         match fragments.insert(part) {
             Err(reason) => {
                 self.fragments = None;
                 Err(reason)
             }
-            Ok(false) => Ok(None),
+            Ok(false) => {
+                fragments.prior_findings += u64::from(warning);
+                Ok(None)
+            }
             Ok(true) => {
                 let first = self.window.take().expect("active fragment window").first;
-                let bytes = self
-                    .fragments
-                    .take()
-                    .expect("complete fragments")
-                    .assemble();
-                Ok(Some(Completed { first, bytes }))
+                let fragments = self.fragments.take().expect("complete fragments");
+                Ok(Some(Completed {
+                    first,
+                    traffic: fragments.traffic,
+                    prior_findings: fragments.prior_findings,
+                    bytes: fragments.assemble(),
+                }))
             }
         }
     }
@@ -87,6 +100,8 @@ impl Datagram {
 
 #[derive(Default)]
 struct Fragments {
+    traffic: Traffic,
+    prior_findings: u64,
     ipv6: bool,
     final_end: Option<usize>,
     // Sorted and disjoint. Keep original boundaries to distinguish an exact
@@ -210,6 +225,8 @@ mod tests {
     fn part(frame: u64, offset: usize, more: bool, bytes: &[u8]) -> Part<'_> {
         Part {
             frame,
+            wire_len: 20 + bytes.len() as u64,
+            warning: false,
             timestamp: None,
             ipv6: false,
             offset,
@@ -246,6 +263,7 @@ mod tests {
         }
         let done = d.push(part(5, 8, true, b"ijklmnop")).unwrap().unwrap();
         assert_eq!(done.first, 1);
+        assert_eq!((done.traffic.packets, done.traffic.bytes), (5, 126));
         assert_eq!(done.bytes, b"abcdefghijklmnopq");
     }
 
@@ -361,6 +379,7 @@ mod tests {
             let new = timed(TIMEOUT + 1, part(4, 0, true, b"fresh fresh data"));
             let done = d.push(new).unwrap().unwrap();
             assert_eq!(done.first, 3);
+            assert_eq!((done.traffic.packets, done.traffic.bytes), (2, 59));
             assert_eq!(done.bytes, b"fresh fresh dataend");
         }
     }

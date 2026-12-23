@@ -1,6 +1,7 @@
 use super::{
     datagrams::{Datagram, Part},
     table::Table,
+    Finding, Traffic,
 };
 use crate::{
     model::{Packet, VlanStack},
@@ -32,21 +33,23 @@ struct Set {
 
 pub(super) struct Fragments(Table<Key, Set>);
 
+// Deep dissection exposes fields from the opening fragment for inspection,
+// but only the completed datagram represents a transport observation.
+pub(super) fn transport_ready(p: &Packet) -> bool {
+    p.parsed.fragment.is_none() || p.parsed.datagram().is_some()
+}
+
 impl Fragments {
     pub(super) fn new(capacity: usize) -> Self {
         Self(Table::new(capacity.min(ACTIVE)))
     }
 
-    /// Count each captured frame, but feed transport state exactly once, on
-    /// completion. Never present a fragment's length as the TCP sequence span.
-    pub(super) fn accept(&mut self, p: &mut Packet) -> bool {
+    /// On completion, attribute all wire traffic and earlier frame findings
+    /// to the decoded tuple. Analyze the current frame's findings afterwards.
+    pub(super) fn accept(&mut self, p: &mut Packet, wire_len: u64) -> Option<(Traffic, u64)> {
         let parsed = &p.parsed;
-        let Some(f) = &parsed.fragment else {
-            return true;
-        };
-        let (Some(src), Some(dst)) = (parsed.src, parsed.dst) else {
-            return false;
-        };
+        let f = parsed.fragment.as_ref()?;
+        let (src, dst) = (parsed.src?, parsed.dst?);
         let key = Key {
             iface: p.frame.iface.clone(),
             linktype: p.frame.linktype,
@@ -57,15 +60,15 @@ impl Fragments {
             id: f.id,
             next: f.next,
         };
-        let Some(set) = self.0.touch(&key) else {
-            return false;
-        };
+        let set = self.0.touch(&key)?;
         if f.offset == 0 {
             set.prefix_len = f.prefix_len;
             set.pseudo_known = f.pseudo_known;
         }
         let result = set.payload.push(Part {
             frame: p.frame.id,
+            wire_len,
+            warning: Finding::for_packet(p).is_some(),
             timestamp: p.frame.timestamp(),
             ipv6: src.is_ipv6(),
             offset: f.offset,
@@ -74,15 +77,15 @@ impl Fragments {
             bytes: &p.frame.data[f.bytes.clone()],
         });
         let problem = match result {
-            Ok(None) => return false,
+            Ok(None) => return None,
             Ok(Some(done)) if done.bytes.len() + set.prefix_len <= usize::from(u16::MAX) => {
                 parse::attach_datagram(p, done.first, done.bytes.into(), set.pseudo_known);
-                return true;
+                return Some((done.traffic, done.prior_findings));
             }
             Ok(Some(_)) => "Reassembled IP datagram exceeds maximum length",
             Err(reason) => reason,
         };
         p.parsed.problem.get_or_insert_with(|| problem.into());
-        false
+        None
     }
 }
