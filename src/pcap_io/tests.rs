@@ -43,6 +43,7 @@ fn classic_byte_order_precision_fcs_bits_and_unaligned_second_record() {
         let mut reader = CaptureReader::new(BufReader::new(bytes.as_slice())).unwrap();
         let (a, offset) = next(&mut reader);
         assert_eq!((a.id, offset, a.linktype, a.original_len), (1, 40, 101, 99));
+        assert_eq!(a.snaplen, 65_535);
         assert_eq!(a.ts_ns, 2 * SECOND + 123456 * scale);
         assert_eq!(&*a.data, &bytes[40..43]);
         let (b, offset) = next(&mut reader);
@@ -228,6 +229,132 @@ fn simple_packets_round_trip_between_timed_interfaces_and_sections() {
     assert!(reader.next_frame().unwrap().is_none());
 }
 
+// A raw-IP DNS exchange around an unrelated SPB. The first packet can
+// reference a later IDB, but the SPB always uses the 51-byte limit on IDB 0.
+fn mixed_dns(second_idb: bool) -> Vec<u8> {
+    let mut bytes = hex(SHB);
+    bytes.extend(hex("01000000 14000000 65000000 33000000 14000000"));
+    if second_idb {
+        bytes.extend(hex(IDB));
+    }
+    for reply in [false, true] {
+        bytes.extend(hex("06000000 50000000"));
+        bytes.extend(u32::from(second_idb).to_le_bytes());
+        bytes.extend(hex("00000000"));
+        let ticks: u32 = if reply { 5 } else { 1 };
+        bytes.extend(ticks.to_le_bytes());
+        bytes.extend(hex("2f000000 2f000000 4500002f 00000000 40110000"));
+        bytes.extend(hex(if reply {
+            "c0000202 c0000201 003504d2 001b0000 12348180"
+        } else {
+            "c0000201 c0000202 04d20035 001b0000 12340100"
+        }));
+        bytes.extend(hex("00010000 00000000 016100 00010001 00 50000000"));
+        if !reply {
+            bytes.extend(hex("03000000 44000000 80000000"));
+            bytes.extend([0; 52]);
+            bytes.extend(hex("44000000"));
+        }
+    }
+    bytes
+}
+
+#[test]
+fn export_preserves_dns_timing_across_a_snapshot_truncated_simple_packet() {
+    use crate::{flow::Analyzer, model::AnalysisLevel};
+
+    for second_idb in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dns.pcapng");
+        let mut source = CaptureReader::new(Cursor::new(mixed_dns(second_idb))).unwrap();
+        let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+        while let Some((packet, _)) = source.next_frame().unwrap() {
+            out.write(&packet).unwrap();
+        }
+        out.finish().unwrap();
+        let mut reader = CaptureReader::new(fs::File::open(path).unwrap()).unwrap();
+        let mut analyzer = Analyzer::new(8, AnalysisLevel::Standard);
+        let query = analyzer.process(next(&mut reader).0, &[]);
+        let other = analyzer.process(next(&mut reader).0, &[]);
+        let reply = analyzer.process(next(&mut reader).0, &[]);
+        assert_eq!(query.frame.snaplen, if second_idb { 0 } else { 51 });
+        assert_eq!(reply.frame.snaplen, query.frame.snaplen);
+        assert!(Arc::ptr_eq(&query.frame.iface, &reply.frame.iface));
+        assert_eq!(query.frame.iface != other.frame.iface, second_idb);
+        assert_eq!(&*other.frame.iface, "if0");
+        assert_eq!(other.frame.timestamp(), None);
+        assert_eq!(
+            (
+                other.frame.snaplen,
+                other.frame.data.len(),
+                other.frame.original_len
+            ),
+            (51, 51, 128)
+        );
+        assert_eq!(reply.analysis.dns_ns, Some(4_000));
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn source_sections_stay_distinct_and_rotation_repeats_the_original_first_idb() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sections.pcapng");
+    let mut source = CaptureReader::new(Cursor::new(mixed_dns(true).repeat(2))).unwrap();
+    let mut out = Recording::create(&path, &[], 0, 0).unwrap();
+    let mut rotated = Recording::create(&dir.path().join("split.pcapng"), &[], 1, 0).unwrap();
+    let classic = dir.path().join("one.pcap");
+    let mut selected = Recording::create(&classic, &[], 0, 0).unwrap();
+    while let Some((packet, _)) = source.next_frame().unwrap() {
+        if packet.id == 1 {
+            selected.write(&packet).unwrap();
+        }
+        rotated.write(&packet).unwrap();
+        out.write(&packet).unwrap();
+    }
+    out.finish().unwrap();
+    rotated.finish().unwrap();
+    selected.finish().unwrap();
+    let mut reader = CaptureReader::new(fs::File::open(path).unwrap()).unwrap();
+    for (first, second) in [("if0", "if1"), ("if0#2", "if1#2")] {
+        for expected in [second, first, second] {
+            let packet = next(&mut reader).0;
+            assert_eq!(&*packet.iface, expected);
+            assert_eq!(&*packet.first_iface.unwrap().name, first);
+        }
+    }
+    let second = dir.path().join("split.0002.pcapng");
+    let mut reader = CaptureReader::new(fs::File::open(second).unwrap()).unwrap();
+    let simple = next(&mut reader).0;
+    assert_eq!(
+        (&*simple.iface, simple.snaplen, simple.data.len()),
+        ("if0", 51, 51)
+    );
+    let mut reader = CaptureReader::new(fs::File::open(classic).unwrap()).unwrap();
+    let packet = next(&mut reader).0;
+    assert_eq!((packet.linktype, packet.data.len()), (101, 47));
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn invalid_snapshot_lengths_cannot_rotate_or_corrupt_a_recording() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snapshot.pcapng");
+    let mut out = Recording::create(&path, &[], 1, 0).unwrap();
+    let mut packet = frame("raw", 101, 0, Direction::Unknown);
+    packet.snaplen = 32;
+    out.write(&packet).unwrap();
+    packet.timestamp_missing = true;
+    assert!(out.write(&packet).is_err());
+    packet.snaplen = 2;
+    assert!(out.write(&packet).is_err());
+    out.finish().unwrap();
+    assert_eq!((out.files(), out.count()), (1, 1));
+    let mut reader = CaptureReader::new(fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(next(&mut reader).0.snaplen, 32);
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
 #[test]
 fn classic_rejects_missing_time_but_accepts_the_epoch() {
     let dir = tempdir().unwrap();
@@ -322,7 +449,8 @@ fn classic_rotation_exact_size_no_mixed_names_or_overwrite() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("capture.pcap");
     let mut out = Recording::create(&path, &[], 24 + 2 * 19, 0).unwrap();
-    let one = frame("one", 276, 9_123_456_789, Direction::Unknown);
+    let mut one = frame("one", 276, 9_123_456_789, Direction::Unknown);
+    one.snaplen = 64;
     out.write(&one).unwrap();
     out.write(&one).unwrap();
     assert_eq!((out.files(), out.bytes()), (1, 62));
@@ -345,6 +473,7 @@ fn classic_rotation_exact_size_no_mixed_names_or_overwrite() {
         (offset, f.ts_ns, f.linktype, f.original_len),
         (40, one.ts_ns, 276, 92)
     );
+    assert_eq!(f.snaplen, 64);
     assert!(reader.next_frame().unwrap().is_none());
     assert_eq!(
         create_new(&path).unwrap_err().kind(),

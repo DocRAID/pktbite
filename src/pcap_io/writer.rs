@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Direction, Frame};
+use crate::model::{Direction, Frame, SourceInterface};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -172,15 +172,18 @@ impl Interfaces {
         name: &str,
         linktype: u32,
         new_section: bool,
+        prepend: Option<&SourceInterface>,
     ) -> io::Result<()> {
         if !ng && !self.list.is_empty() {
             return Err(bad_input("classic pcap supports one interface and LINKTYPE; use .pcapng for mixed interfaces"));
         }
-        if linktype > u16::MAX as u32 {
+        if linktype > u16::MAX as u32 || prepend.is_some_and(|idb| idb.linktype > u16::MAX as u32) {
             return Err(bad_input("LINKTYPE does not fit the 16-bit capture field"));
         }
+        // A leading IDB is only added to an empty section.
         if ng
             && (name.len() > u16::MAX as usize
+                || prepend.is_some_and(|idb| idb.name.len() > u16::MAX as usize)
                 || (!new_section
                     && (self.list.len() >= MAX_INTERFACES
                         || self.name_bytes + name.len() > MAX_NAME_BYTES)))
@@ -285,8 +288,8 @@ impl Recording {
         let mut table = Interfaces::default();
         for (name, link) in interfaces {
             if table.index(name, *link).is_none() {
-                table.validate_new(ng, name, *link, false)?;
-                table.add(name, *link, MAX_PACKET);
+                table.validate_new(ng, name, *link, false, None)?;
+                table.add(name, *link, if ng { 0 } else { MAX_PACKET });
             }
         }
         let segment = Segment::open(path, ng, &table)?;
@@ -324,6 +327,12 @@ impl Recording {
         Ok(())
     }
 
+    fn add_interface(&mut self, name: &Arc<str>, linktype: u32, snap: u32) -> io::Result<u32> {
+        let bytes = write_interface(&mut self.segment.out, self.ng, name, linktype, snap)?;
+        self.segment.bytes += u64::from(bytes);
+        Ok(self.interfaces.add(name, linktype, snap))
+    }
+
     pub fn write(&mut self, frame: &Frame) -> io::Result<()> {
         if self.finished || self.failed {
             return Err(io::Error::new(
@@ -334,7 +343,7 @@ impl Recording {
         // Validate before rotation or emitting even part of a record.
         let captured =
             u32::try_from(frame.data.len()).map_err(|_| bad_input("packet too large"))?;
-        check_lengths(captured, frame.original_len, MAX_PACKET)?;
+        check_lengths(captured, frame.original_len, frame.snaplen)?;
         if !self.ng {
             let ts = frame.timestamp().ok_or_else(|| {
                 bad_input("classic pcap requires a timestamp for every packet; use .pcapng")
@@ -345,37 +354,68 @@ impl Recording {
                 ));
             }
         }
-        // SPBs imply interface 0 and min(wire length, snaplen) bytes. A
-        // snaplen of zero means unlimited, not a zero-byte truncation.
-        let snap = if frame.timestamp_missing && captured < frame.original_len {
-            if captured == 0 {
+        // Only infer a limit for synthetic SPBs without source metadata.
+        // In pcapng a zero snap length means unlimited, unlike classic pcap.
+        let mut snap = frame.snaplen;
+        if !self.ng && snap == 0 {
+            snap = MAX_PACKET;
+        }
+        if frame.timestamp_missing && captured < frame.original_len {
+            if captured == 0 || (snap != 0 && snap != captured) {
                 return Err(bad_input(
-                    "pcapng cannot encode a simple packet truncated to zero bytes",
+                    "simple packet length cannot be encoded with this snapshot length",
                 ));
             }
-            captured
-        } else {
-            MAX_PACKET
-        };
+            snap = captured;
+        }
+
+        // SPBs always refer to IDB 0. Preserve that slot even when filtering
+        // or packet order makes a different IDB appear first in the export.
+        let first = frame.first_iface.as_deref().filter(|_| self.ng);
+        let primary =
+            first.is_some_and(|idb| idb.name == frame.iface && idb.linktype == frame.linktype);
+        if let Some(idb) = first {
+            if (primary && snap != idb.snaplen) || (!primary && frame.timestamp_missing) {
+                return Err(bad_input("packet contradicts the source pcapng interface"));
+            }
+        }
         let mut index = self.interfaces.index(&frame.iface, frame.linktype);
+        let incompatible = index.is_some_and(|i| {
+            let limit = self.interfaces.list[i as usize].2;
+            (limit != 0 && captured > limit)
+                || (frame.timestamp_missing && captured < frame.original_len && limit != captured)
+                || (self.ng && frame.snaplen != 0 && frame.snaplen != limit)
+        });
+        if !self.ng && incompatible {
+            return Err(bad_input("packet exceeds the classic pcap snapshot length"));
+        }
         let new_section = self
             .interfaces
             .list
             .first()
-            .is_some_and(|&(_, _, first_snap)| {
-                if frame.timestamp_missing {
-                    index != Some(0) || frame.original_len.min(first_snap) != captured
-                } else {
-                    index == Some(0) && captured > first_snap
-                }
+            .is_some_and(|(name, link, limit)| {
+                incompatible
+                    || (frame.timestamp_missing && index != Some(0))
+                    || first.is_some_and(|idb| {
+                        idb.name != *name || idb.linktype != *link || idb.snaplen != *limit
+                    })
             });
         if new_section {
             index = None;
         }
+        let prepend =
+            first.filter(|_| !primary && (new_section || self.interfaces.list.is_empty()));
         let header = if index.is_none() {
-            self.interfaces
-                .validate_new(self.ng, &frame.iface, frame.linktype, new_section)?;
-            interface_size(self.ng, &frame.iface) + if new_section { SECTION_SIZE } else { 0 }
+            self.interfaces.validate_new(
+                self.ng,
+                &frame.iface,
+                frame.linktype,
+                new_section,
+                prepend,
+            )?;
+            interface_size(self.ng, &frame.iface)
+                + prepend.map_or(0, |idb| interface_size(true, &idb.name))
+                + if new_section { SECTION_SIZE } else { 0 }
         } else {
             0
         };
@@ -406,19 +446,12 @@ impl Recording {
         if new_section && !rotate {
             self.segment.start_section()?;
         }
+        if let Some(idb) = prepend {
+            self.add_interface(&idb.name, idb.linktype, idb.snaplen)?;
+        }
         let index = match index {
             Some(index) => index,
-            None => {
-                let bytes = write_interface(
-                    &mut self.segment.out,
-                    self.ng,
-                    &frame.iface,
-                    frame.linktype,
-                    snap,
-                )?;
-                self.segment.bytes += u64::from(bytes);
-                self.interfaces.add(&frame.iface, frame.linktype, snap)
-            }
+            None => self.add_interface(&frame.iface, frame.linktype, snap)?,
         };
         write_packet(&mut self.segment.out, self.ng, index, frame, captured, len)?;
         self.segment.bytes += u64::from(len);
