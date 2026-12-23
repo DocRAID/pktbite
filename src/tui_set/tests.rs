@@ -219,6 +219,32 @@ fn damaged_tail_keeps_warning_visible_through_prefix_export() {
 }
 
 #[test]
+fn header_distinguishes_interface_loss_from_kernel_loss_and_unknowns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 1);
+    idle(&mut app);
+    app.live_status = Some(Status::default());
+    assert!(text(&mut app, 100, 20).contains("drop kernel ?  iface ?"));
+    app.kernel.push((
+        "en0".into(),
+        KernelStats {
+            available: true,
+            interface_dropped: 7,
+            ..KernelStats::default()
+        },
+    ));
+    assert!(text(&mut app, 100, 20).contains("drop kernel 0  iface 7"));
+    app.kernel.push(("en1".into(), KernelStats::default()));
+    assert!(text(&mut app, 100, 20).contains("drop kernel ?  iface 7+?"));
+    app.kernel[1].1.available = true;
+    app.kernel[1].1.dropped = 3;
+    app.kernel[1].1.interface_dropped = 5;
+    assert!(text(&mut app, 100, 20).contains("drop kernel 3  iface 12"));
+    app.kernel[0].1.error = Some("counter unavailable".into());
+    assert!(text(&mut app, 100, 20).contains("drop kernel 3+?  iface 12+?"));
+}
+
+#[test]
 fn system_warning_never_masks_user_results_or_rejected_input() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 2);

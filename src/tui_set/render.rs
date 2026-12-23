@@ -152,20 +152,25 @@ impl App {
             )),
         ];
         if let Some(status) = &self.live_status {
-            let (drops, unknown) = self.drops();
-            let lost = if unknown {
-                format!("{drops}+?")
-            } else {
-                drops.to_string()
-            };
-            spans.push(Span::styled(
-                format!("drop {lost}  "),
-                Style::default().fg(if drops > 0 {
-                    Color::LightRed
-                } else {
-                    Color::Gray
-                }),
-            ));
+            let (kernel, interface, unknown) = self.drops();
+            spans.push(Span::raw("drop "));
+            for (label, count) in [("kernel", kernel), ("iface", interface)] {
+                let text = match (count, unknown) {
+                    (0, true) => format!("{label} ?  "),
+                    (_, true) => format!("{label} {count}+?  "),
+                    (_, false) => format!("{label} {count}  "),
+                };
+                spans.push(Span::styled(
+                    text,
+                    Style::default().fg(if count > 0 {
+                        Color::LightRed
+                    } else if unknown {
+                        Color::Yellow
+                    } else {
+                        Color::Gray
+                    }),
+                ));
+            }
             if self.recording.is_some() {
                 spans.push(Span::styled(
                     format!("REC {} flushed  ", status.written),
@@ -235,17 +240,18 @@ impl App {
         }
         f.render_widget(Paragraph::new(rows), area);
     }
-    fn drops(&self) -> (u64, bool) {
-        let lost = self
-            .kernel
-            .iter()
-            .fold(0u64, |n, (_, s)| n.saturating_add(s.dropped));
-        let unknown = self.kernel.is_empty()
-            || self
-                .kernel
-                .iter()
-                .any(|(_, s)| !s.available || s.error.is_some());
-        (lost, unknown)
+    fn drops(&self) -> (u64, u64, bool) {
+        let mut kernel = 0u64;
+        let mut interface = 0u64;
+        let mut unknown = self.kernel.is_empty();
+        for (_, s) in &self.kernel {
+            unknown |= !s.available || s.error.is_some();
+            if s.available {
+                kernel = kernel.saturating_add(s.dropped);
+                interface = interface.saturating_add(s.interface_dropped);
+            }
+        }
+        (kernel, interface, unknown)
     }
     fn footer(&self, f: &mut Frame, area: Rect) {
         let hint=match self.mode {
