@@ -171,6 +171,24 @@ fn horizontal_navigation_and_time_modes_do_not_change_the_selected_frame() {
 }
 
 #[test]
+fn dark_gray_rule_keeps_selected_packet_legible_without_recoloring_other_rows() {
+    use ratatui::style::Color;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 2);
+    idle(&mut app);
+    app.profile
+        .add_rule("darkgray:udp", AnalysisLevel::Standard)
+        .unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| app.render(f).unwrap()).unwrap();
+    let buf = term.backend().buffer();
+    let selected = &buf[(3, 4)];
+    assert_eq!(selected.symbol(), "1");
+    assert_ne!(selected.fg, selected.bg);
+    assert_eq!(buf[(3, 5)].fg, Color::DarkGray);
+}
+
+#[test]
 fn narrow_columns_never_display_a_partial_port_or_address_as_a_complete_value() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 1);

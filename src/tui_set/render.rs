@@ -407,10 +407,9 @@ impl App {
             let style = if selected {
                 Style::default()
                     .bg(Color::DarkGray)
-                    .fg(if color == Color::Reset {
-                        Color::White
-                    } else {
-                        color
+                    .fg(match color {
+                        Color::Reset | Color::DarkGray | Color::Indexed(8) => Color::White,
+                        _ => color,
                     })
                     .add_modifier(Modifier::BOLD)
             } else {
