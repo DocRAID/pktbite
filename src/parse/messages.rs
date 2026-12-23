@@ -202,7 +202,16 @@ impl Decoder {
     ) -> Result<(), &'static str> {
         while !data.is_empty() {
             if out.count >= MAX_MESSAGES {
-                return Err("Application message analysis limit reached");
+                // Exhausting this frame's budget is not a framing failure.
+                // Keep the same decoded prefix and warning as the wire walker.
+                let reason = match self.kind {
+                    Some(MessageKind::Dns | MessageKind::Llmnr) => {
+                        "DNS message analysis limit reached"
+                    }
+                    _ => "Application message analysis limit reached",
+                };
+                out.parsed.problem.get_or_insert_with(|| reason.into());
+                return Ok(());
             }
             let kind = match self.kind {
                 Some(kind) => kind,

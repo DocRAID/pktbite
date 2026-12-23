@@ -662,6 +662,34 @@ fn queued_dns_prefix_only_contributes_when_its_own_message_finishes() {
 }
 
 #[test]
+fn deep_dns_limit_preserves_the_same_valid_prefix_as_standard() {
+    let mut bytes = Vec::new();
+    for id in 0..=256u16 {
+        bytes.extend_from_slice(&(DNS.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(&DNS[2..]);
+    }
+    let standard = frame(101, &tcp(53, &bytes));
+    let last = crate::filter::DisplayFilter::parse("dns.id == 255 && dns.id != 256").unwrap();
+    for cut in [0, 1] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        if cut > 0 {
+            a.process(stream_segment(53, 100, 1, &bytes[..cut]), &[]);
+        }
+        let p = a.process(stream_segment(53, 100 + cut as u32, 2, &bytes[cut..]), &[]);
+        assert_eq!(p.parsed.dns.len(), 256);
+        assert_eq!(p.parsed.dns, standard.parsed.dns);
+        assert_eq!(p.parsed.info, standard.parsed.info);
+        assert_eq!(
+            p.parsed.problem.as_deref(),
+            Some("DNS message analysis limit reached")
+        );
+        assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(1));
+        assert!(last.matches(&p));
+    }
+}
+
+#[test]
 fn dns_hole_repair_then_retry_preserves_replay_and_does_not_double_count() {
     use crate::{filter::DisplayFilter, offline::Offline, pcap_io::Recording};
     let mut bytes = (DNS.len() as u16).to_be_bytes().to_vec();
