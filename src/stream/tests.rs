@@ -117,6 +117,79 @@ fn tcp_first_seen_wins_across_wrap_and_reused_tuple() {
 }
 
 #[test]
+fn probes_at_the_syn_position_are_neither_bytes_nor_gaps() {
+    for isn in [100u32, u32::MAX] {
+        for reordered in [false, true] {
+            let mut short = tcp(3, isn, 16, b"");
+            short.parsed.tcp.as_mut().unwrap().payload_len = 1;
+            let mut packets = [
+                tcp(1, isn, 2, b""),
+                tcp(2, isn, 16, b"!"),
+                short,
+                tcp(4, isn.wrapping_add(3), 16, b"cd"),
+                tcp(5, isn.wrapping_add(1), 16, b"ab"),
+            ];
+            if reordered {
+                packets.swap(0, 1);
+            }
+            let mut view = follow(&packets);
+            assert_eq!(view.data.missing[0], 0);
+            assert_eq!(view.data.captured[0], 4);
+            assert_eq!(exported(&mut view), b"abcd");
+            assert!(!search(&mut view, "!"));
+            assert!(search(&mut view, "abcd"));
+        }
+    }
+}
+
+#[test]
+fn late_syn_clips_only_the_probe_byte_and_preserves_data_and_snaplen_holes() {
+    let mut short = tcp(3, 4, 16, b"ef");
+    short.parsed.tcp.as_mut().unwrap().payload_len = 4;
+    let mut view = follow(&[
+        tcp(1, u32::MAX, 16, b"!ab"),
+        tcp(2, u32::MAX, 2, b"XYcd"),
+        short,
+        tcp(4, 8, 16, b"g"),
+    ]);
+    assert_eq!(view.data.missing[0], 2);
+    assert_eq!(exported(&mut view), b"abcdefg");
+    assert!(search(&mut view, "abcdef"));
+    assert!(!search(&mut view, "!"));
+    assert!(!search(&mut view, "fg"));
+}
+
+#[test]
+fn truncated_syn_anchors_the_payload_without_fabricating_a_segment() {
+    let mut syn = tcp(1, u32::MAX, 2, b"");
+    syn.parsed.tcp = None;
+    syn.parsed.tcp_prefix = Some(Box::new(TcpPrefix {
+        seq: Some(u32::MAX),
+        flags: Some(2),
+        ..TcpPrefix::default()
+    }));
+    let mut view = follow(&[syn, tcp(2, u32::MAX, 16, b"!"), tcp(3, 0, 16, b"ok")]);
+    assert_eq!(view.data.skipped[0], 1);
+    assert_eq!(view.data.missing[0], 0);
+    assert_eq!(exported(&mut view), b"ok");
+    assert!(!search(&mut view, "!"));
+}
+
+#[test]
+fn a_later_sequence_epoch_can_carry_data_at_the_raw_isn() {
+    let mut view = follow(&[
+        tcp(1, 0, 2, b""),
+        tcp(2, 0x4000_0000, 16, b""),
+        tcp(3, 0x8000_0000, 16, b""),
+        tcp(4, 0xc000_0000, 16, b""),
+        tcp(5, 0, 16, b"Z"),
+    ]);
+    assert_eq!(view.data.missing[0], u64::from(u32::MAX));
+    assert_eq!(exported(&mut view), b"Z");
+    assert!(search(&mut view, "Z"));
+}
+
+#[test]
 fn identical_inner_vlan_cannot_mix_streams_between_outer_tags_or_devices() {
     let row = |id, seq, index, outer, data: &[u8]| {
         let mut p = tcp(id, seq, 0, data);

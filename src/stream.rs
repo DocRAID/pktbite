@@ -76,13 +76,28 @@ struct Half {
     // payload span excludes SYN and FIN; the receive edge consumes both.
     edge: Option<i64>,
     span: Option<Range<i64>>,
-    syn: bool,
+    // The SYN consumes one sequence number. No byte before this unwrapped
+    // boundary is stream data, even when a probe was captured before the SYN.
+    first_data: Option<i64>,
     // A missing header separates capture epochs. Even adjacent sequence
     // numbers across that uncertainty must not produce a cross-epoch hit.
     chunks: BTreeMap<i64, (u64, Chunk)>,
 }
 
 impl Half {
+    fn sequence(&self, raw: u32) -> i64 {
+        self.edge
+            .or(self.first_data)
+            .map_or(i64::from(raw), |edge| {
+                edge + i64::from(raw.wrapping_sub(edge as u32) as i32)
+            })
+    }
+
+    fn opening(&mut self, raw: u32) -> i64 {
+        let first = self.sequence(raw) + 1;
+        *self.first_data.get_or_insert(first)
+    }
+
     fn push(
         &mut self,
         p: &Packet,
@@ -94,10 +109,11 @@ impl Half {
         if tcp.rst() {
             return Ok(());
         }
-        let seq = self.edge.map_or(i64::from(tcp.seq), |edge| {
-            edge + i64::from(tcp.seq.wrapping_sub(edge as u32) as i32)
-        });
-        let start = seq + i64::from(tcp.syn());
+        let start = if tcp.syn() {
+            self.opening(tcp.seq)
+        } else {
+            self.sequence(tcp.seq)
+        };
         let end = start + i64::from(tcp.payload_len);
         let edge = end + i64::from(tcp.fin());
         self.edge = Some(self.edge.map_or(edge, |old| old.max(edge)));
@@ -106,7 +122,6 @@ impl Half {
         if tcp.payload_len == 0 && !tcp.syn() && !tcp.fin() {
             return Ok(());
         }
-        self.syn |= tcp.syn();
         let span = self.span.get_or_insert(start..end);
         span.start = span.start.min(start);
         span.end = span.end.max(end);
@@ -115,8 +130,11 @@ impl Half {
         // snaplen hole, but cannot change any already observed byte.
         let captured = p.payload().len().min(tcp.payload_len as usize);
         let limit = start + captured as i64;
-        let mut cursor = start;
-        if let Some((&pos, (_, prev))) = self.chunks.range(..=start).next_back() {
+        let mut cursor = self.first_data.map_or(start, |first| first.max(start));
+        if cursor >= limit {
+            return Ok(());
+        }
+        if let Some((&pos, (_, prev))) = self.chunks.range(..=cursor).next_back() {
             cursor = cursor.max(pos + prev.payload.len() as i64);
         }
         let mut charge = p.payload_storage().0.len();
@@ -140,12 +158,27 @@ impl Half {
     }
 
     fn finish(self, side: usize, data: &mut Data) {
-        let Some(span) = self.span else { return };
-        data.partial[side] = !self.syn;
+        let Some(mut span) = self.span else { return };
+        data.partial[side] = self.first_data.is_none();
+        if let Some(first) = self.first_data {
+            span.start = first;
+            if span.end <= first {
+                return;
+            }
+        }
         let mut cursor = span.start;
         let mut run = Run::new(side, 0, data.chunks.len());
         let mut previous = None;
-        for (pos, (epoch, chunk)) in self.chunks {
+        for (mut pos, (epoch, mut chunk)) in self.chunks {
+            // A late SYN can also cut through a chunk already retained.
+            if pos < span.start {
+                let skip = span.start - pos;
+                if skip >= chunk.payload.len() as i64 {
+                    continue;
+                }
+                chunk.payload.start += skip as usize;
+                pos = span.start;
+            }
             if pos > cursor || previous.is_some_and(|old| old != epoch) {
                 run.gap = (pos - cursor) as u64;
                 data.push(run);
@@ -293,6 +326,13 @@ impl StreamBuilder {
             if let Some(tcp) = p.parsed.tcp {
                 self.halves[side].push(p, tcp, self.data.skipped[side], &mut self.budget)?;
             } else {
+                // A short header can still locate SYN, without telling us
+                // whether it carried any data. Keep the uncertainty barrier.
+                if let (Some(seq), Some(flags)) = (p.parsed.tcp_seq(), p.parsed.tcp_flags()) {
+                    if flags & (2 | 4) == 2 {
+                        self.halves[side].opening(seq);
+                    }
+                }
                 self.data.skipped[side] += 1;
             }
         } else if p.payload_storage().1.start < 8 {
