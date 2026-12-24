@@ -4,6 +4,7 @@ mod reader;
 mod writer;
 
 pub use reader::CaptureReader;
+pub(crate) use reader::ReadStep;
 pub use writer::{create_new, Recording};
 
 use std::io;

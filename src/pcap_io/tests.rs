@@ -97,6 +97,149 @@ fn section_switch_binary_resolution_negative_offset_and_legacy_blocks() {
     assert!(reader.next_frame().unwrap().is_none());
 }
 
+fn push_block(bytes: &mut Vec<u8>, kind: u32, body: &[u8]) {
+    let len = 12 + body.len() as u32;
+    bytes.extend(kind.to_le_bytes());
+    bytes.extend(len.to_le_bytes());
+    bytes.extend(body);
+    bytes.extend(len.to_le_bytes());
+}
+
+fn pending(reader: &mut CaptureReader<impl Read>) -> u64 {
+    match reader.step().unwrap() {
+        ReadStep::Pending(offset) => offset,
+        other => panic!("expected partial progress, got {other:?}"),
+    }
+}
+
+#[test]
+fn metadata_runs_and_tail_yield_at_block_boundaries_without_consuming_ids() {
+    let mut bytes = hex(SHB);
+    bytes.extend(hex(IDB));
+    for _ in 0..16 {
+        push_block(&mut bytes, 0xBAD, &[0; 4]);
+    }
+    let offset = bytes.len() as u64 + 12;
+    push_block(&mut bytes, SIMPLE, &hex("03000000 01020300"));
+    push_block(&mut bytes, 0xBAD, &[0; 4]);
+    push_block(&mut bytes, 0xBAD, &[0; 4]);
+    let mut reader = CaptureReader::new(BufReader::new(bytes.as_slice())).unwrap();
+    for n in 0..=16 {
+        assert_eq!(pending(&mut reader), 48 + n * 16);
+    }
+    let ReadStep::Frame(packet, pos) = reader.step().unwrap() else {
+        panic!("expected a simple packet");
+    };
+    assert_eq!((packet.id, pos), (1, offset));
+    assert_eq!(pending(&mut reader), bytes.len() as u64 - 16);
+    assert_eq!(pending(&mut reader), bytes.len() as u64);
+    assert!(matches!(reader.step().unwrap(), ReadStep::Eof));
+}
+
+#[test]
+fn custom_block_progress_is_bounded_and_its_trailer_is_mandatory() {
+    let mut bytes = hex(SHB);
+    bytes.extend(hex(IDB));
+    push_block(&mut bytes, SIMPLE, &hex("00000000"));
+    push_block(&mut bytes, 0xBAD, &vec![0; 384 * 1024]);
+    let mut reader = CaptureReader::new(bytes.as_slice()).unwrap();
+    assert_eq!(next(&mut reader).0.id, 1);
+    let mut pos = 64;
+    while pos < bytes.len() as u64 {
+        let progress = pending(&mut reader);
+        assert!((1..=128 * 1024).contains(&(progress - pos)));
+        pos = progress;
+    }
+    assert_eq!(pos, bytes.len() as u64);
+    assert!(matches!(reader.step().unwrap(), ReadStep::Eof));
+
+    *bytes.last_mut().unwrap() ^= 1;
+    for (missing, kind) in [
+        (0, io::ErrorKind::InvalidData),
+        (8, io::ErrorKind::UnexpectedEof),
+    ] {
+        let mut reader = CaptureReader::new(&bytes[..bytes.len() - missing]).unwrap();
+        assert_eq!(next(&mut reader).0.id, 1);
+        assert!(pending(&mut reader) < bytes.len() as u64);
+        let error = reader.next_frame().unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains("#2"));
+    }
+}
+
+#[test]
+fn section_and_interface_options_resume_before_the_declared_section_end() {
+    let mut idb = hex("65000000 00000000 02000300 77616e00");
+    idb.extend([42, 0, 0, 0].repeat(1500));
+    idb.extend(hex("09000100 09000000"));
+    let mut contents = Vec::new();
+    push_block(&mut contents, INTERFACE, &idb);
+    push_block(
+        &mut contents,
+        ENHANCED,
+        &hex("00000000 00000000 07000000 00000000 00000000"),
+    );
+    let mut shb = hex("4d3c2b1a 01000000");
+    shb.extend((contents.len() as i64).to_le_bytes());
+    // End-of-options: all remaining bytes must be skipped, not parsed.
+    shb.extend([0; 4]);
+    shb.resize(300 * 1024, 0xff);
+    let mut bytes = Vec::new();
+    push_block(&mut bytes, SECTION, &shb);
+    let idb_start = bytes.len() as u64;
+    bytes.extend(contents);
+    bytes.extend(hex(SHB));
+    let mut reader = CaptureReader::new(bytes.as_slice()).unwrap();
+    assert!(pending(&mut reader) < idb_start);
+    assert_eq!(pending(&mut reader), idb_start);
+    assert!(pending(&mut reader) < idb_start + idb.len() as u64);
+    let (frame, _) = next(&mut reader);
+    assert_eq!((&*frame.iface, frame.ts_ns, frame.id), ("wan", 7, 1));
+    assert_eq!(pending(&mut reader), bytes.len() as u64);
+    assert!(matches!(reader.step().unwrap(), ReadStep::Eof));
+
+    // A known section size cannot be crossed, even after yielding.
+    bytes[16..24].copy_from_slice(&((idb.len() + 12) as i64).to_le_bytes());
+    let mut reader = CaptureReader::new(bytes.as_slice()).unwrap();
+    assert_eq!(
+        reader.next_frame().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn packet_payload_and_options_resume_without_publishing_a_partial_frame() {
+    let mut bytes = hex(SHB);
+    bytes.extend(hex(IDB));
+    let mut body = hex("00000000 00000000 01000000 01000200 01000200");
+    body.resize(20 + 131_073, 0x77);
+    body.extend([0; 3]);
+    body.extend([42, 0, 0, 0].repeat(1500));
+    body.extend(hex("02000400 02000000"));
+    push_block(&mut bytes, ENHANCED, &body);
+    let mut reader = CaptureReader::new(bytes.as_slice()).unwrap();
+    assert_eq!(pending(&mut reader), 48);
+    let before_options = pending(&mut reader);
+    assert!(before_options < 76 + 131_073);
+    assert!(pending(&mut reader) > 76 + 131_073);
+    let (packet, offset) = next(&mut reader);
+    assert_eq!(
+        (packet.id, offset, packet.direction),
+        (1, 76, Direction::Outbound)
+    );
+    assert_eq!(packet.data.len(), 131_073);
+    assert!(packet.data.iter().all(|&b| b == 0x77));
+    assert!(reader.next_frame().unwrap().is_none());
+
+    // An option length that crosses the trailer is still checked on resume.
+    let end = bytes.len();
+    bytes[end - 10] = 8;
+    let mut reader = CaptureReader::new(bytes.as_slice()).unwrap();
+    let error = reader.next_frame().unwrap_err();
+    assert!(error.to_string().contains("option extends beyond"));
+    assert!(error.to_string().contains("#1"));
+}
+
 #[test]
 fn truncated_payload_reports_the_record_and_absolute_offset_after_buffering() {
     let bytes = hex("d4c3b2a1 02000400 00000000 00000000 ffff0000 01000000

@@ -1,5 +1,8 @@
+mod block;
+
 use super::*;
 use crate::model::{Direction, Frame, SourceInterface};
+use block::{Block, Content};
 use std::{collections::HashMap, io::Read, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -100,50 +103,20 @@ impl<R: Read> Input<R> {
         Ok(())
     }
 
-    fn packet(&mut self, len: u32) -> io::Result<Arc<[u8]>> {
-        if len == 0 {
-            return Ok(Arc::default());
-        }
-        // Collect directly into the shared slice; Vec -> Arc would recopy it.
-        let mut data: Arc<[u8]> = std::iter::repeat_n(0, len as usize).collect();
-        self.exact(Arc::get_mut(&mut data).unwrap())?;
-        Ok(data)
-    }
-
-    fn options(
-        &mut self,
-        order: Order,
-        mut left: u32,
-        mut visit: impl FnMut(&mut Self, u16, u32) -> io::Result<()>,
-    ) -> io::Result<()> {
-        // The enclosing block and every option are 32-bit aligned.
-        while left != 0 {
-            let header = self.bytes::<4>()?;
-            let code = order.short(&header);
-            let len = u32::from(order.short(&header[2..]));
-            left -= 4;
-            if aligned(len) > left {
-                return Err(invalid("pcapng option extends beyond its block"));
-            }
-            if code == 0 {
-                if len != 0 {
-                    return Err(invalid("invalid pcapng end-of-options length"));
-                }
-                return self.skip(left);
-            }
-            visit(self, code, len)?;
-            self.skip(aligned(len) - len)?;
-            left -= aligned(len);
-        }
-        Ok(())
-    }
-
     fn trailer(&mut self, order: Order, len: u32) -> io::Result<()> {
         if order.word(&self.bytes::<4>()?) != len {
             return Err(invalid("pcapng block length trailer mismatch"));
         }
         Ok(())
     }
+}
+
+fn packet_data(len: u32) -> Arc<[u8]> {
+    if len == 0 {
+        return Arc::default();
+    }
+    // Collect directly into the shared slice; Vec -> Arc would recopy it.
+    std::iter::repeat_n(0, len as usize).collect()
 }
 
 struct Interface {
@@ -201,9 +174,9 @@ impl Classic {
         })
     }
 
-    fn next(&self, input: &mut Input<impl Read>) -> io::Result<Option<(Frame, u64)>> {
+    fn step(&self, input: &mut Input<impl Read>) -> io::Result<ReadStep> {
         let Some(prefix) = input.prefix()? else {
-            return Ok(None);
+            return Ok(ReadStep::Eof);
         };
         let header = input.bytes::<12>()?;
         let seconds = self.order.word(&prefix);
@@ -216,6 +189,10 @@ impl Classic {
         let original_len = self.order.word(&header[8..]);
         check_lengths(captured, original_len, self.snap)?;
         let offset = input.offset;
+        let mut data = packet_data(captured);
+        if captured != 0 {
+            input.exact(Arc::get_mut(&mut data).unwrap())?;
+        }
         let frame = Frame {
             id: 0,
             ts_ns: seconds as u64 * SECOND + ns,
@@ -226,9 +203,9 @@ impl Classic {
             first_iface: None,
             original_len,
             direction: Direction::Unknown,
-            data: input.packet(captured)?,
+            data,
         };
-        Ok(Some((frame, offset)))
+        Ok(ReadStep::Frame(frame, offset))
     }
 }
 
@@ -237,6 +214,7 @@ struct Section {
     end: Option<u64>,
     interfaces: Vec<Interface>,
     first_iface: Option<Arc<SourceInterface>>,
+    pending: Option<Block>,
 }
 
 impl Section {
@@ -257,14 +235,16 @@ impl Section {
             return Err(invalid("unsupported pcapng section version (expected 1.0)"));
         }
         let declared = order.signed(input.bytes()?);
-        input.options(order, len - 28, |src, _, n| src.skip(n))?;
-        input.trailer(order, len)?;
+        // The declared size starts after the entire SHB, even if parsing
+        // its options and trailer takes several steps.
+        let mut header = Block::section(len);
         let end = match declared {
             -1 => None,
             n if n >= 0 && n % 4 == 0 => Some(
                 input
                     .offset
-                    .checked_add(n as u64)
+                    .checked_add(u64::from(len - 24))
+                    .and_then(|start| start.checked_add(n as u64))
                     .ok_or_else(|| invalid("pcapng section length overflow"))?,
             ),
             _ => return Err(invalid("invalid pcapng section length")),
@@ -274,60 +254,19 @@ impl Section {
             end,
             interfaces: Vec::new(),
             first_iface: None,
+            pending: if header.advance(input, order)? {
+                None
+            } else {
+                Some(header)
+            },
         })
     }
 
-    fn interface(
-        &mut self,
-        input: &mut Input<impl Read>,
-        body: u32,
-        names: &mut Names,
-    ) -> io::Result<()> {
-        if body < 8 {
-            return Err(invalid("short pcapng interface description"));
+    fn add_interface(&mut self, mut interface: Interface, names: &mut Names) -> io::Result<()> {
+        if interface.name.is_empty() {
+            interface.name = format!("if{}", self.interfaces.len()).into();
         }
-        let order = self.order;
-        let header = input.bytes::<8>()?;
-        let mut name = None;
-        let mut ticks_per_second = 1_000_000;
-        let mut offset_seconds = 0;
-        input.options(order, body - 8, |src, code, len| {
-            match (code, len) {
-                (2, n) if n != 0 => {
-                    let mut bytes = vec![0; n as usize];
-                    src.exact(&mut bytes)?;
-                    name = Some(Arc::<str>::from(
-                        String::from_utf8_lossy(&bytes).trim_end_matches('\0'),
-                    ));
-                }
-                (9, 1) => {
-                    let [resolution] = src.bytes()?;
-                    // Saturation is exact here: at such a resolution even
-                    // u64::MAX ticks represent less than one nanosecond.
-                    ticks_per_second = if resolution & 0x80 == 0 {
-                        10u128.saturating_pow(resolution as u32)
-                    } else {
-                        1u128 << (resolution & 0x7f)
-                    };
-                }
-                (14, 8) => offset_seconds = order.signed(src.bytes()?),
-                (9 | 14, _) => {
-                    return Err(invalid("invalid pcapng interface timestamp option length"))
-                }
-                _ => src.skip(len)?,
-            }
-            Ok(())
-        })?;
-        let name = name
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("if{}", self.interfaces.len()).into());
-        let interface = Interface {
-            name: names.unique(name)?,
-            linktype: u32::from(order.short(&header)),
-            snap: order.word(&header[4..]),
-            ticks_per_second,
-            offset_seconds,
-        };
+        interface.name = names.unique(interface.name)?;
         // A later SPB must use IDB 0 even if the first exported packet
         // references a different IDB. Share that descriptor across packets.
         if self.interfaces.is_empty() {
@@ -341,100 +280,10 @@ impl Section {
         Ok(())
     }
 
-    fn packet(
-        &self,
-        input: &mut Input<impl Read>,
-        kind: u32,
-        body: u32,
-    ) -> io::Result<(Frame, u64)> {
-        let order = self.order;
-        let simple = kind == SIMPLE;
-        let header_len = if simple { 4 } else { 20 };
-        if body < header_len {
-            return Err(invalid("short pcapng packet block"));
-        }
-        let mut header = [0; 20];
-        input.exact(&mut header[..header_len as usize])?;
-        let index = match kind {
-            SIMPLE => 0,
-            OBSOLETE => u32::from(order.short(&header)),
-            _ => order.word(&header),
-        };
-        let iface = self
-            .interfaces
-            .get(index as usize)
-            .ok_or_else(|| invalid("pcapng packet references an undefined interface"))?;
-        let (ts_ns, captured, original_len) = if simple {
-            let wire = order.word(&header);
-            let cap = if iface.snap == 0 {
-                wire
-            } else {
-                wire.min(iface.snap)
-            };
-            (0, cap, wire)
+    fn step(&mut self, input: &mut Input<impl Read>, names: &mut Names) -> io::Result<ReadStep> {
+        let mut block = if let Some(block) = self.pending.take() {
+            block
         } else {
-            let ticks =
-                (u64::from(order.word(&header[4..])) << 32) | u64::from(order.word(&header[8..]));
-            (
-                iface.timestamp(ticks)?,
-                order.word(&header[12..]),
-                order.word(&header[16..]),
-            )
-        };
-        check_lengths(captured, original_len, iface.snap)?;
-        let opts = (body - header_len)
-            .checked_sub(aligned(captured))
-            .ok_or_else(|| invalid("pcapng packet data extends beyond its block"))?;
-        if simple && opts != 0 {
-            return Err(invalid("invalid pcapng simple packet length"));
-        }
-        let offset = input.offset;
-        let data = input.packet(captured)?;
-        input.skip(aligned(captured) - captured)?;
-        let mut direction = Direction::Unknown;
-        input.options(order, opts, |src, code, len| {
-            match (code, len) {
-                (2, 4) => {
-                    direction = match order.word(&src.bytes::<4>()?) & 3 {
-                        1 => Direction::Inbound,
-                        2 => Direction::Outbound,
-                        _ => direction,
-                    }
-                }
-                (2, _) => return Err(invalid("invalid pcapng packet flags length")),
-                (1, n) if n as usize == LOCAL_COMMENT.len() => {
-                    let comment = src.bytes::<{ LOCAL_COMMENT.len() }>()?;
-                    if comment.as_slice() == LOCAL_COMMENT && direction == Direction::Unknown {
-                        direction = Direction::Local;
-                    }
-                }
-                _ => src.skip(len)?,
-            }
-            Ok(())
-        })?;
-        Ok((
-            Frame {
-                id: 0,
-                ts_ns,
-                timestamp_missing: simple,
-                iface: iface.name.clone(),
-                linktype: iface.linktype,
-                snaplen: iface.snap,
-                first_iface: self.first_iface.clone(),
-                original_len,
-                direction,
-                data,
-            },
-            offset,
-        ))
-    }
-
-    fn next(
-        &mut self,
-        input: &mut Input<impl Read>,
-        names: &mut Names,
-    ) -> io::Result<Option<(Frame, u64)>> {
-        loop {
             let start = input.offset;
             let prefix = input.prefix()?;
             let section = prefix == Some(SECTION.to_le_bytes());
@@ -442,11 +291,11 @@ impl Section {
                 return Err(invalid("pcapng section length mismatch"));
             }
             let Some(prefix) = prefix else {
-                return Ok(None);
+                return Ok(ReadStep::Eof);
             };
             if section {
                 *self = Self::header(input)?;
-                continue;
+                return Ok(ReadStep::Pending(input.offset));
             }
             let kind = self.order.word(&prefix);
             let len = self.order.word(&input.bytes::<4>()?);
@@ -458,18 +307,18 @@ impl Section {
             {
                 return Err(invalid("invalid pcapng block length"));
             }
-            let body = len - 12;
-            let mut packet = None;
-            match kind {
-                INTERFACE => self.interface(input, body, names)?,
-                ENHANCED | SIMPLE | OBSOLETE => packet = Some(self.packet(input, kind, body)?),
-                _ => input.skip(body)?,
-            }
-            input.trailer(self.order, len)?;
-            if packet.is_some() {
-                return Ok(packet);
+            Block::begin(input, self, kind, len)?
+        };
+        if !block.advance(input, self.order)? {
+            self.pending = Some(block);
+        } else {
+            match block.content {
+                Content::Packet(frame, offset) => return Ok(ReadStep::Frame(frame, offset)),
+                Content::Interface(interface) => self.add_interface(interface, names)?,
+                Content::Metadata => (),
             }
         }
+        Ok(ReadStep::Pending(input.offset))
     }
 }
 
@@ -505,6 +354,15 @@ enum Format {
     Pcapng(Section, Names),
 }
 
+#[derive(Debug)]
+pub(crate) enum ReadStep {
+    /// Packet plus the absolute file offset of its first captured byte.
+    Frame(Frame, u64),
+    /// Absolute bytes consumed, excluding any reader lookahead.
+    Pending(u64),
+    Eof,
+}
+
 /// Reads one complete packet at a time. Supply a buffered reader for files.
 pub struct CaptureReader<R: Read> {
     input: Input<R>,
@@ -533,18 +391,28 @@ impl<R: Read> CaptureReader<R> {
     /// The offset is the absolute byte position of the first captured byte,
     /// excluding block headers, padding, flags and other options.
     pub fn next_frame(&mut self) -> io::Result<Option<(Frame, u64)>> {
-        let next = match &mut self.format {
-            Format::Pcap(pcap) => pcap.next(&mut self.input),
-            Format::Pcapng(section, names) => section.next(&mut self.input, names),
+        loop {
+            match self.step()? {
+                ReadStep::Frame(frame, offset) => return Ok(Some((frame, offset))),
+                ReadStep::Pending(_) => continue,
+                ReadStep::Eof => return Ok(None),
+            }
+        }
+    }
+
+    /// Consume one classic record or at most one bounded slice of a pcapng block.
+    pub(crate) fn step(&mut self) -> io::Result<ReadStep> {
+        let mut next = match &mut self.format {
+            Format::Pcap(pcap) => pcap.step(&mut self.input),
+            Format::Pcapng(section, names) => section.step(&mut self.input, names),
         }
         .map_err(|err| {
             io::Error::new(err.kind(), format!("reading frame #{}: {err}", self.id + 1))
         })?;
-        let Some((mut frame, offset)) = next else {
-            return Ok(None);
-        };
-        self.id += 1;
-        frame.id = self.id;
-        Ok(Some((frame, offset)))
+        if let ReadStep::Frame(frame, _) = &mut next {
+            self.id += 1;
+            frame.id = self.id;
+        }
+        Ok(next)
     }
 }
