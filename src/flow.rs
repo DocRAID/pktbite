@@ -399,6 +399,7 @@ impl Flow {
             _ => return,
         };
         let now = p.frame.timestamp();
+        let header = tcp::Header::from_parsed(parsed);
         if self.session == 0
             || now
                 .zip(self.last_ts)
@@ -406,7 +407,7 @@ impl Flow {
             || self
                 .tcp
                 .as_ref()
-                .zip(parsed.tcp)
+                .zip(header)
                 .is_some_and(|(conn, t)| conn.reused(side, t))
         {
             self.session = p.frame.id;
@@ -417,10 +418,10 @@ impl Flow {
         }
         self.last_ts = self.last_ts.max(now);
         p.analysis.session = self.session;
-        if let Some(t) = parsed.tcp {
+        if let Some(header) = header {
             self.tcp
                 .get_or_insert_with(Box::default)
-                .observe(side, t, now, &mut p.analysis);
+                .observe(side, header, now, &mut p.analysis);
             if let Some(applications) = applications {
                 applications.observe(p, side);
             }

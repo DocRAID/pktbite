@@ -354,6 +354,84 @@ fn retried_syn_and_reused_tuple_have_different_histories() {
 }
 
 #[test]
+fn delayed_syn_keeps_established_history_until_close_or_a_different_isn() {
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+    segment(&mut a, 1, false, u32::MAX, 0, 0, 2);
+    segment(&mut a, 2, true, 50, 0, 0, 18);
+    segment(&mut a, 3, false, 0, 0, 51, 16);
+    segment(&mut a, 4, false, 0, 5, 51, 16);
+    let late = segment(&mut a, 5, false, u32::MAX, 0, 0, 2);
+    assert!(late.session == 1 && late.retransmission);
+    assert!(segment(&mut a, 6, false, 0, 5, 51, 16).retransmission);
+    segment(&mut a, 7, true, 51, 0, 5, 17);
+    assert_eq!(segment(&mut a, 8, false, u32::MAX, 0, 0, 2).session, 8);
+    assert_eq!(segment(&mut a, 9, false, 100, 0, 0, 2).session, 9);
+}
+
+#[test]
+fn late_first_syn_ack_must_match_the_opening_exchange_not_later_acks() {
+    for (final_seq, server_seq, server_ack, expected) in [
+        (101, u32::MAX, 101, 1),
+        (101, u32::MAX, 102, 5),
+        (101, 0, 101, 5),
+        (102, u32::MAX, 102, 5),
+    ] {
+        let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+        segment(&mut a, 1, false, 100, 0, 0, 2);
+        segment(&mut a, 2, false, final_seq, 0, 0, 16);
+        segment(&mut a, 3, true, 0, 5, 101, 16);
+        segment(&mut a, 4, false, 101, 0, 5, 16);
+        let reply = segment(&mut a, 5, true, server_seq, 0, server_ack, 18);
+        assert_eq!(reply.session, expected);
+        assert_eq!(segment(&mut a, 6, true, 77, 0, 101, 18).session, 6);
+    }
+
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+    segment(&mut a, 1, false, 100, 3, 0, 2);
+    segment(&mut a, 2, false, 104, 0, 55, 16);
+    assert_eq!(segment(&mut a, 3, true, 50, 4, 104, 18).session, 1);
+}
+
+#[test]
+fn truncated_control_headers_identify_sessions_without_inventing_segments() {
+    for captured in [14, 15] {
+        for close in [1, 4] {
+            let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+            let mut send = |id, reverse, seq, ack, flags, short| {
+                let tcp = tcp_bytes(reverse, seq, ack, flags);
+                let mut frame = ip_frame(id, false, reverse, 0, false, &tcp[..20]);
+                if short {
+                    frame.data = Arc::from(&frame.data[..20 + captured]);
+                }
+                let p = a.process(frame, &[]);
+                if short {
+                    assert!(p.parsed.tcp.is_none());
+                    assert_eq!(p.parsed.tcp_flags(), Some(u16::from(flags)));
+                    let analysis = p.analysis;
+                    assert!(!analysis.zero_window && !analysis.duplicate_ack);
+                    assert!(!analysis.retransmission && !analysis.out_of_order);
+                    assert!(analysis.rtt_ns.is_none());
+                }
+                p.analysis.session
+            };
+            assert_eq!(send(1, false, 100, 0, 2, true), 1);
+            assert_eq!(send(2, false, 200, 0, 2, false), 2);
+            assert_eq!(send(3, false, 201, 51, 16, true), 2);
+            assert_eq!(send(4, true, 50, 201, 18, true), 2);
+            assert_eq!(send(5, true, 50, 201, 18, false), 2);
+            assert_eq!(send(6, false, 200, 0, 2, true), 2);
+            assert_eq!(send(7, true, 51, 201, close, true), 2);
+            assert_eq!(send(8, false, 200, 0, 2, false), 8);
+            assert_eq!(send(9, false, 300, 0, 2, true), 9);
+            assert_eq!(send(10, false, 300, 0, 2, false), 9);
+            let s = a.snapshot(0, 1);
+            assert_eq!(s.counters.sessions, 4);
+            assert_eq!(s.counters.resets, u64::from(close == 4));
+        }
+    }
+}
+
+#[test]
 fn window_changes_are_not_duplicate_acks_and_findings_are_actionable() {
     let mut a = Analyzer::new(8, AnalysisLevel::Standard);
     segment(&mut a, 1, false, 55, 0, 10, 16);

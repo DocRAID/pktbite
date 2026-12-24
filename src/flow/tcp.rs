@@ -5,37 +5,96 @@ use std::ops::Range;
 const MAX_RANGES: usize = 16;
 const MAX_PROBES: usize = 32;
 
+// Sequence and flags are available two bytes before the complete window.
+// A prefix can identify a connection but cannot supply a segment extent.
+#[derive(Clone, Copy)]
+pub(super) struct Header<'a> {
+    seq: u32,
+    ack: Option<u32>,
+    syn: bool,
+    closes: bool,
+    segment: Option<&'a TcpMeta>,
+}
+
+impl<'a> Header<'a> {
+    pub(super) fn from_parsed(parsed: &'a Parsed) -> Option<Self> {
+        let flags = parsed.tcp_flags()?;
+        Some(Self {
+            seq: parsed.tcp_seq()?,
+            ack: parsed.tcp_ack().filter(|_| flags & 16 != 0),
+            syn: flags & 2 != 0,
+            closes: flags & (1 | 4) != 0,
+            segment: parsed.tcp.as_ref(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Connection {
     half: [Sender; 2],
     established: bool,
     closing: bool,
+    // The initiator's (SEQ, ACK) when the final ACK preceded the SYN+ACK.
+    // Later data ACKs must not replace this handshake evidence.
+    final_ack: Option<(u32, u32)>,
 }
 
 impl Connection {
-    pub fn reused(&self, side: usize, tcp: TcpMeta) -> bool {
-        if !tcp.syn() {
+    pub fn reused(&self, side: usize, header: Header<'_>) -> bool {
+        if !header.syn {
             return false;
         }
-        if self.closing || (self.established && !tcp.has_ack()) {
+        if self.closing {
             return true;
         }
-        match self.half[side].isn {
-            Some(isn) => isn != tcp.seq,
-            // A first SYN+ACK, simultaneous open or reordered opening SYN
-            // belongs to the handshake already in progress.
-            None => self.established,
+        if let Some(isn) = self.half[side].isn {
+            return isn != header.seq;
         }
+        if !self.established {
+            return false;
+        }
+        // Accept a late first SYN+ACK only when it matches both sides of
+        // the final ACK, including any acknowledged data carried on the SYN.
+        let Some((seq, ack)) = self.final_ack else {
+            return true;
+        };
+        let first = header.seq.wrapping_add(1);
+        let matches_ack = ack == first
+            || header
+                .segment
+                .is_some_and(|tcp| ack == first.wrapping_add(tcp.payload_len));
+        header.ack != Some(seq) || !matches_ack
     }
 
-    pub fn observe(&mut self, side: usize, tcp: TcpMeta, now: Option<u64>, out: &mut Analysis) {
-        if tcp.syn() {
-            self.half[side].isn = Some(tcp.seq);
-        } else {
+    pub fn observe(
+        &mut self,
+        side: usize,
+        header: Header<'_>,
+        now: Option<u64>,
+        out: &mut Analysis,
+    ) {
+        if header.syn {
+            self.half[side].isn = Some(header.seq);
+        } else if !self.established {
             self.established = true;
+            let sender = &self.half[side];
+            if let (Some(isn), None, Some(ack)) = (sender.isn, self.half[1 - side].isn, header.ack)
+            {
+                // Before the first non-SYN the sender's only possible
+                // sequence extent is the opening SYN and its optional data.
+                if header.seq == isn.wrapping_add(1)
+                    || sender.reference.is_some_and(|end| header.seq == end as u32)
+                {
+                    self.final_ack = Some((header.seq, ack));
+                }
+            }
         }
-        self.closing |= tcp.fin() || tcp.rst();
-        let control = tcp.syn() || tcp.fin() || tcp.rst();
+        self.closing |= header.closes;
+        let Some(&tcp) = header.segment else {
+            self.half[side].previous_ack = None;
+            return;
+        };
+        let control = header.syn || header.closes;
         out.zero_window = tcp.window == 0 && !control;
         if tcp.has_ack() && !tcp.rst() {
             out.rtt_ns = self.half[1 - side].acknowledge(tcp.ack, now);
