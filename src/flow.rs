@@ -367,6 +367,8 @@ impl Bin {
 
 struct Query {
     id: u16,
+    opcode: u8,
+    question_key: Option<std::num::NonZeroU64>,
     side: usize,
     ts: u64,
     repeated: bool,
@@ -438,10 +440,11 @@ impl Flow {
             self.queries
                 .retain(|q| t.saturating_sub(q.ts) <= DNS_TIMEOUT);
         }
-        let index = self
-            .queries
-            .iter()
-            .position(|q| q.id == d.id && q.side == sender);
+        // A late duplicate must not consume a newer question that reused the
+        // transaction ID. Questionless traffic only matches its own cohort.
+        let index = self.queries.iter().position(|q| {
+            q.id == d.id && q.side == sender && q.opcode == d.opcode && q.question_key == d.question_key
+        });
         // An untimed reply consumes the outstanding query. An untimed retry
         // also invalidates it; neither establishes a new timing reference.
         if d.response || now.is_none() {
@@ -459,6 +462,8 @@ impl Flow {
         }
         self.queries.push_back(Query {
             id: d.id,
+            opcode: d.opcode,
+            question_key: d.question_key,
             side,
             ts: now,
             repeated: index.is_some(),

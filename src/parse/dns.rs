@@ -1,4 +1,11 @@
 use super::*;
+use std::{
+    hash::{BuildHasher, Hasher, RandomState},
+    num::NonZeroU64,
+    sync::LazyLock,
+};
+
+static QUESTION_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 #[cfg(test)]
 mod tests;
 
@@ -228,6 +235,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         let mut summary = None;
         let mut i = 12;
         let mut remaining = 512;
+        let mut questions = (u16be(b, 4) != 0).then(|| QUESTION_KEYS.build_hasher());
         let sections = if update {
             ["Zone", "Prerequisite", "Update", "Additional"]
         } else {
@@ -240,7 +248,20 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     return;
                 }
                 let name = Name { msg: b, start: i };
-                let Some(j) = name.visit(|_| {}) else {
+                let end = if idx == 0 {
+                    // Fold ASCII on expanded labels. Keep the label lengths so
+                    // embedded dots cannot be confused with label boundaries.
+                    let key = questions.as_mut().unwrap();
+                    name.visit(|label| {
+                        key.write_u8(label.len() as u8);
+                        for byte in label {
+                            key.write_u8(byte.to_ascii_lowercase());
+                        }
+                    })
+                } else {
+                    name.visit(|_| {})
+                };
+                let Some(j) = end else {
                     self.bad("Invalid DNS name or pointer", i..b.len());
                     return;
                 };
@@ -269,6 +290,9 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 );
                 i = j + fixed;
                 if idx == 0 {
+                    let key = questions.as_mut().unwrap();
+                    key.write_u8(0);
+                    key.write(&b[j..i]); // QTYPE and QCLASS, in question order
                     if update {
                         if ty != 6 || matches!(class, 0 | 254 | 255) {
                             self.bad("Invalid DNS UPDATE zone type or class", j..i);
@@ -361,6 +385,8 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             opcode,
             rcode,
             response_ns: None,
+            question_key: questions
+                .map(|key| NonZeroU64::new(key.finish()).unwrap_or(NonZeroU64::MIN)),
         });
         if self.p.info.len() < 512 {
             if !self.p.info.is_empty() {

@@ -135,6 +135,62 @@ fn frame(ts: u64, reverse: bool, seq: u32, messages: &[Vec<u8>]) -> Frame {
     }
 }
 
+fn question(response: bool, label: u8, opcode: u8, ty: u8, class: u8) -> Vec<u8> {
+    let mut b = message(7, response, 0);
+    b[2] |= opcode << 3;
+    b[5] = 1;
+    b.extend_from_slice(&[1, label, 0, 0, ty, 0, class]);
+    b
+}
+
+#[test]
+fn delayed_duplicates_and_id_reuse_match_normalized_question_and_opcode() {
+    for mode in [AnalysisLevel::Standard, AnalysisLevel::Deep] {
+        let mut analyzer = flow::Analyzer::new(8, mode);
+        let mut next = [1, 1];
+        let mut deliver = |time, reverse, m: Vec<u8>| {
+            let seq = &mut next[usize::from(reverse)];
+            let length = m.len() as u32 + 2;
+            let mut f = frame(time, reverse, *seq, &[m]);
+            f.id = time;
+            *seq += length;
+            analyzer.process(f, &[]).analysis.dns_ns
+        };
+        deliver(1, false, question(false, b'a', 0, 1, 1));
+        assert_eq!(deliver(2, true, question(true, b'A', 0, 1, 1)), Some(1));
+        deliver(3, false, question(false, b'b', 0, 1, 1));
+        for (time, m) in [
+            (4, question(true, b'a', 0, 1, 1)),
+            (5, question(true, b'b', 2, 1, 1)),
+            (6, question(true, b'b', 0, 28, 1)),
+            (7, question(true, b'b', 0, 1, 3)),
+            (8, message(7, true, 0)),
+        ] {
+            assert_eq!(deliver(time, true, m), None);
+        }
+        assert_eq!(deliver(10, true, question(true, b'B', 0, 1, 1)), Some(7));
+        deliver(11, false, question(false, b'a', 0, 1, 1));
+        deliver(12, false, question(false, b'B', 0, 28, 1));
+        assert_eq!(deliver(13, true, question(true, b'b', 0, 28, 1)), Some(1));
+        assert_eq!(deliver(14, true, question(true, b'a', 0, 1, 1)), Some(3));
+        assert_eq!(analyzer.snapshot(0, 0).counters.dns_latency.samples, 4);
+    }
+}
+
+#[test]
+fn compressed_question_sections_match_expanded_names_but_not_a_different_second_question() {
+    let mut query = question(false, b'a', 0, 1, 1);
+    query[5] = 2;
+    query.extend_from_slice(&[1, b'B', 1, b'a', 0, 0, 28, 0, 1]);
+    let mut answer = question(true, b'A', 0, 1, 1);
+    answer[5] = 2;
+    answer.extend_from_slice(&[1, b'b', 0xc0, 12, 0, 28, 0, 1]);
+    let key = |b: &[u8]| datagram(b).parsed.dns[0].question_key.unwrap();
+    assert_eq!(key(&query), key(&answer));
+    answer[18] = b'c';
+    assert_ne!(key(&query), key(&answer));
+}
+
 #[test]
 fn reversed_dns_ids_have_separate_timings_in_stats_filters_and_random_reads() {
     let dir = tempfile::tempdir().unwrap();

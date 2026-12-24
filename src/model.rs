@@ -181,6 +181,10 @@ pub struct DnsMeta {
     /// The 4 header bits plus the 8 extended bits from an EDNS OPT record.
     pub rcode: u16,
     pub response_ns: Option<u64>,
+    /// Per-process correlation key for the normalized question section.
+    /// Not exported: a consumer must not use this as a stable name identifier.
+    #[serde(skip)]
+    pub question_key: Option<std::num::NonZeroU64>,
 }
 
 /// No heap allocation for untagged, VLAN or QinQ traffic. Ordering is

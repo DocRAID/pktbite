@@ -78,7 +78,14 @@ impl From<&Packet> for ProtocolAnalysis {
             ip_reassembled_from: d.ip_reassembled_from(),
             stream: d.stream,
             analysis: p.analysis,
-            dns: d.dns.as_slice().into(),
+            dns: d
+                .dns
+                .iter()
+                .map(|message| DnsMeta {
+                    question_key: None,
+                    ..*message
+                })
+                .collect(),
         }
     }
 }
@@ -162,6 +169,7 @@ mod tests {
         p.parsed.dns.push(DnsMeta {
             id: 123,
             response_ns: Some(0),
+            question_key: std::num::NonZeroU64::new(42),
             ..Default::default()
         });
         let data = Arc::downgrade(&p.frame.data);
@@ -178,6 +186,7 @@ mod tests {
             (35, 6, &b"OK"[..])
         );
         assert_eq!(analysis.dns[0].response_ns, Some(0));
+        assert!(analysis.dns[0].question_key.is_none());
         assert!(!format!("{meta:?} {analysis:?}").contains("private"));
     }
 }
