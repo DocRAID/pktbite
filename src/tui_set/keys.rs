@@ -92,6 +92,22 @@ impl App {
 
     fn list_key(&mut self, key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
+        // Filtering can advance the tail or restore a previous selection several
+        // times between paints. Only resolve the old rank on a relative action.
+        if self.painted != self.view.selected()
+            && matches!(
+                key.code,
+                Char('j' | 'k' | 'm' | ' ' | 'M' | 's' | 'f' | 'F' | 'n' | 'N')
+                    | Down
+                    | Up
+                    | PageDown
+                    | PageUp
+            )
+        {
+            let follow = self.view.follow;
+            self.goto(self.painted_id()?)?;
+            self.view.follow = follow;
+        }
         match key.code {
             Char('q') => self.exit = true,
             Char('?') | F(1) => {
@@ -130,7 +146,8 @@ impl App {
                 self.require_complete()?;
                 self.prompt(Input::Find);
             }
-            Char('f') => self.view.end(!self.view.follow)?,
+            Char('f') if self.view.follow => self.view.follow = false,
+            Char('f') => self.view.end(true)?,
             Char('j') | Down => self.view.move_by(1)?,
             Char('k') | Up => self.view.move_by(-1)?,
             Home => self.view.move_by(isize::MIN)?,
@@ -138,10 +155,8 @@ impl App {
             PageDown => self.view.move_by(self.view.rows as isize)?,
             PageUp => self.view.move_by(-(self.view.rows as isize))?,
             Enter => {
-                let id = self.current()?.frame.id;
-                // Commit the current provisional row. A pending filter must not
-                // restore a different packet or advance the tail under Detail.
-                self.goto(id)?;
+                // Commit the painted row even if it was still provisional.
+                self.goto(self.painted_id()?)?;
                 self.mode = Mode::Detail;
                 self.detail = Detail::default();
             }
@@ -205,7 +220,7 @@ impl App {
             Char('c') if self.session.is_some() => self.prompt(Input::Clear),
             Char('c') => self.note("Offline files are read-only"),
             Char('y') => {
-                let packet = self.current()?;
+                let packet = self.store.packet(self.painted_id()?)?;
                 if packet.frame.data.len() > detail::MAX_COPY_BYTES {
                     return Err(io::Error::other(
                         "packet exceeds 1 MiB clipboard limit; export instead",
@@ -239,6 +254,18 @@ impl App {
             ));
         }
         self.editor = Some(edit);
+    }
+
+    fn painted_id(&self) -> io::Result<u64> {
+        let id = self
+            .painted
+            .ok_or_else(|| io::Error::other("No packet selected on screen"))?;
+        if !self.store.ids().contains(&id) {
+            return Err(io::Error::other(format!(
+                "Packet #{id} expired from the live window"
+            )));
+        }
+        Ok(id)
     }
 
     fn goto(&mut self, id: u64) -> io::Result<()> {

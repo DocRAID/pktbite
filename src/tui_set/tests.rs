@@ -51,6 +51,9 @@ fn open_trace(path: &Path) -> App {
     )
 }
 fn send(app: &mut App, code: KeyCode) {
+    if app.mode == Mode::List && app.editor.is_none() {
+        paint(app, 100, 20);
+    }
     app.key(code.into()).unwrap();
     app.advance().unwrap();
 }
@@ -60,10 +63,14 @@ fn idle(app: &mut App) {
     }
     app.snapshot().unwrap();
 }
-fn text(app: &mut App, width: u16, height: u16) -> String {
+fn paint(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| app.render(f).unwrap()).unwrap();
-    term.backend()
+    term
+}
+fn text(app: &mut App, width: u16, height: u16) -> String {
+    paint(app, width, height)
+        .backend()
         .buffer()
         .content
         .iter()
@@ -179,8 +186,7 @@ fn dark_gray_rule_keeps_selected_packet_legible_without_recoloring_other_rows() 
     app.profile
         .add_rule("darkgray:udp", AnalysisLevel::Standard)
         .unwrap();
-    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    term.draw(|f| app.render(f).unwrap()).unwrap();
+    let term = paint(&mut app, 100, 20);
     let buf = term.backend().buffer();
     let selected = &buf[(3, 4)];
     assert_eq!(selected.symbol(), "1");
@@ -283,6 +289,67 @@ fn system_warning_never_masks_user_results_or_rejected_input() {
 }
 
 #[test]
+fn packet_actions_follow_the_painted_row_between_filter_quanta() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_trace(&capture(dir.path(), 5, 4));
+    idle(&mut app);
+    app.view.set_filter("udp", AnalysisLevel::Standard).unwrap();
+    idle(&mut app);
+    for key in [Char('m'), Up, Char('f'), Char('s'), Enter] {
+        assert!(app.view.select_id(3).unwrap());
+        app.view.follow = true;
+        paint(&mut app, 100, 20);
+        app.advance().unwrap();
+        assert_eq!(app.view.selected(), Some(5));
+        app.key(key.into()).unwrap();
+        match key {
+            Char('m') => {
+                assert!(app.view.marked(3) && !app.view.marked(5));
+                assert!(app.view.follow);
+            }
+            Up => assert_eq!(app.view.selected(), Some(2)),
+            Char('f') => {
+                assert!(!app.view.follow);
+                assert_eq!(app.view.selected(), Some(3));
+            }
+            Char('s') => {
+                assert!(matches!(app.job, Some(Job::Stream { session: 1, .. })));
+                app.key(Esc.into()).unwrap();
+            }
+            Enter => {
+                assert!(app.mode == Mode::Detail && !app.view.follow);
+                assert_eq!(app.current().unwrap().frame.id, 3);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn hidden_or_evicted_rows_never_redirect_packet_actions_to_the_new_tail() {
+    use pktbite::buffer::PacketBuffer;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 2);
+    idle(&mut app);
+    paint(&mut app, 12, 3);
+    assert!(app.key(Char('m').into()).is_err());
+    assert_eq!(app.view.mark_count(), 0);
+    paint(&mut app, 100, 20);
+    let mut ring = PacketBuffer::new(1);
+    ring.push(app.store.packet(2).unwrap(), &mut Vec::new());
+    app.store = Store::Live(ring.window);
+    app.view.follow = true;
+    app.advance().unwrap();
+    assert_eq!(app.view.selected(), Some(2));
+    for key in [Char('m'), Enter, Char('y')] {
+        let err = app.key(key.into()).unwrap_err();
+        assert!(err.to_string().contains("#1 expired"));
+    }
+    assert_eq!(app.view.mark_count(), 0);
+    assert!(app.mode == Mode::List);
+}
+
+#[test]
 fn opening_detail_anchors_selection_and_stops_tail_following() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 4);
@@ -320,6 +387,7 @@ fn follow_stream_counts_from_session_start_not_capture_or_selection() {
     let mut app = open_trace(&capture(dir.path(), 5, 4));
     idle(&mut app);
     send(&mut app, End);
+    paint(&mut app, 100, 20);
     app.key(Char('s').into()).unwrap();
     assert!(matches!(app.job, Some(Job::Stream { next: 4, .. })));
     assert!(text(&mut app, 100, 20).contains("Reassembling 0 / 2"));

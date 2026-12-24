@@ -44,6 +44,7 @@ const HELP: &[&str] = &[
 
 impl App {
     pub(super) fn render(&mut self, f: &mut Frame) -> io::Result<()> {
+        self.painted = None;
         let area = f.area();
         if area.width < 18 || area.height < 5 {
             f.render_widget(
@@ -393,6 +394,9 @@ impl App {
             let id = self.view.id(index)?.unwrap();
             let p = self.store.packet(id)?;
             let selected = self.view.selected() == Some(id);
+            if selected {
+                self.painted = Some(id);
+            }
             let mark = match (selected, self.view.marked(id)) {
                 (true, true) => ">*",
                 (true, false) => "> ",
