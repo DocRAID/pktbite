@@ -12,7 +12,10 @@ pub(crate) struct Decoder {
     pending: Vec<u8>,
     start: u64,
     handshakes: Handshakes,
-    hello_start: Option<u64>,
+    handshake_start: Option<u64>,
+    // Only for fragmented handshake records. One offset per captured
+    // piece at most, bounded by the TLS record size.
+    pieces: Vec<(usize, u64)>,
 }
 
 /// All messages completed while accepting one frame, including any pieces
@@ -26,10 +29,10 @@ pub(crate) struct Messages {
 }
 
 impl Messages {
-    fn complete(&mut self, kind: MessageKind, first: u64) {
+    fn complete(&mut self, kind: MessageKind, first: u64, count: usize) {
         let origin = self.completed.map_or(first, |(_, id)| first.min(id));
         self.completed = Some((kind, origin));
-        self.count += 1;
+        self.count += count;
     }
 
     pub(crate) fn apply(mut self, p: &mut Packet) {
@@ -177,7 +180,7 @@ impl Decoder {
     /// The wire walker already decoded these common complete messages. There
     /// is no need to construct a second parse tree or copy their summaries.
     pub(crate) fn standalone(&self, packet: &Packet) -> bool {
-        if !self.pending.is_empty() || self.hello_start.is_some() {
+        if !self.pending.is_empty() || self.handshake_start.is_some() {
             return false;
         }
         let data = packet.payload();
@@ -223,11 +226,17 @@ impl Decoder {
                 None if http_prefix(data) => MessageKind::Http,
                 None => return Ok(()),
             };
-            self.start = if self.pending.is_empty() {
-                source
+            if self.pending.is_empty() {
+                self.start = source;
             } else {
-                self.start.min(source)
-            };
+                if kind == MessageKind::Tls && self.pending[0] == 22 {
+                    if self.pieces.is_empty() {
+                        self.pieces.push((0, self.start));
+                    }
+                    self.pieces.push((self.pending.len(), source));
+                }
+                self.start = self.start.min(source);
+            }
             if kind == MessageKind::Http {
                 self.http_line(data, out);
                 return Ok(());
@@ -247,6 +256,7 @@ impl Decoder {
                     // Discard only the old probe. The next packet may itself
                     // start a new message (including another split header).
                     self.pending.clear();
+                    self.pieces.clear();
                     continue;
                 }
                 if self.pending.len() < header {
@@ -281,14 +291,37 @@ impl Decoder {
                     continue;
                 }
             }
-            out.pending = Some((kind, self.hello_start.unwrap_or(self.start)));
+            out.pending = Some((
+                kind,
+                self.handshake_start
+                    .map_or(self.start, |id| id.min(self.start)),
+            ));
             break;
         }
         Ok(())
     }
 
+    // A record can finish one handshake and start another in a different
+    // TCP piece. A piece straddling the boundary contributes to both.
+    fn origins(&self, split: usize) -> (u64, u64) {
+        let Some(&(_, id)) = self.pieces.first() else {
+            return (self.start, self.start);
+        };
+        let (mut first, mut next) = (id, id);
+        for &(offset, source) in &self.pieces[1..] {
+            if offset < split {
+                first = first.min(source);
+            }
+            next = if offset <= split {
+                source
+            } else {
+                next.min(source)
+            };
+        }
+        (first, next)
+    }
+
     fn decode(&mut self, kind: MessageKind, bytes: &[u8], out: &mut Messages) {
-        let first = self.hello_start.map_or(self.start, |id| id.min(self.start));
         let mut parser = Parser::<false> {
             data: bytes,
             p: std::mem::take(&mut out.parsed),
@@ -297,16 +330,33 @@ impl Decoder {
         };
         parser.p.payload = 0..bytes.len();
         if kind == MessageKind::Tls {
-            parser.tls_records(0, bytes.len(), &mut self.handshakes);
-            self.hello_start = self.handshakes.partial().then_some(first);
-            if self.hello_start.is_some() {
-                out.pending = Some((kind, first));
-            } else {
-                out.complete(kind, first);
+            let completed = parser.tls_records(
+                0,
+                bytes.len(),
+                &mut self.handshakes,
+                MAX_MESSAGES - out.count,
+            );
+            let trailing = self.handshakes.trailing_fragment();
+            let (mut first, next) = match trailing {
+                Some(offset) if completed != 0 => self.origins(offset),
+                _ => (self.start, self.start),
+            };
+            self.pieces.clear();
+            if bytes[0] == 22 {
+                if let Some(id) = self.handshake_start {
+                    first = first.min(id);
+                }
+            }
+            if completed != 0 {
+                out.complete(kind, first, completed);
+            }
+            self.handshake_start = trailing.map(|_| if completed == 0 { first } else { next });
+            if let Some(id) = self.handshake_start {
+                out.pending = Some((kind, id));
             }
         } else {
             parser.dns(kind.label().unwrap(), true);
-            out.complete(kind, first);
+            out.complete(kind, self.start, 1);
         }
         out.parsed = parser.p;
     }
@@ -328,7 +378,7 @@ impl Decoder {
                 level: AnalysisLevel::Deep,
             };
             if parser.http(0, bytes) {
-                out.complete(MessageKind::Http, self.start);
+                out.complete(MessageKind::Http, self.start, 1);
                 out.parsed = parser.p;
             }
         } else if line.len() < available {

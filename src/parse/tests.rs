@@ -590,6 +590,69 @@ fn every_tcp_cut_in_dns_tls_and_http_uses_only_contiguous_payload() {
 }
 
 #[test]
+fn server_hello_finishes_before_a_new_certificate_fragment_across_tcp_cuts() {
+    let mut server = vec![2, 0, 0, 38, 3, 3];
+    server.extend_from_slice(&[0; 32]);
+    server.extend_from_slice(&[0, 0, 0x2f, 0]);
+    let first = record(&server[..17]);
+    let cert = [11, 0, 0, 9, 0, 0, 6, 0, 0, 3, 1, 2, 3];
+    for part in [1, 4, 7] {
+        let middle = record(&[&server[17..], &cert[..part]].concat());
+        let boundary = middle.len() - part;
+        for cut in 0..middle.len() {
+            let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+            a.process(stream_segment(443, 100, 1, &first), &[]);
+            let seq = 100 + first.len() as u32;
+            let id = if cut == 0 {
+                2
+            } else {
+                a.process(stream_segment(443, seq, 2, &middle[..cut]), &[]);
+                3
+            };
+            let hello = a.process(
+                stream_segment(443, seq + cut as u32, id, &middle[cut..]),
+                &[],
+            );
+            assert_eq!(hello.parsed.info, "ServerHello");
+            assert_eq!(hello.tcp_reassembled_from(), Some(1));
+            assert!(hello.parsed.problem.is_none());
+            let tail = a.process(
+                stream_segment(
+                    443,
+                    seq + middle.len() as u32,
+                    id + 1,
+                    &record(&cert[part..]),
+                ),
+                &[],
+            );
+            let origin = if cut <= boundary { id } else { 2 };
+            assert_eq!(
+                tail.tcp_reassembled_from(),
+                Some(origin),
+                "part={part}, cut={cut}"
+            );
+            assert!(tail.parsed.problem.is_none());
+        }
+    }
+}
+
+#[test]
+fn each_handshake_in_a_record_counts_toward_the_message_budget() {
+    let chunk = record(&[14, 0, 0, 0].repeat(64));
+    let mut bytes = chunk.repeat(4);
+    bytes.extend(record(&hello()[45..]));
+    let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+    a.process(stream_segment(443, 100, 1, &bytes[..2]), &[]);
+    let p = a.process(stream_segment(443, 102, 2, &bytes[2..]), &[]);
+    assert_eq!(p.tcp_reassembled_from(), Some(1));
+    assert_eq!(
+        p.parsed.problem.as_deref(),
+        Some("Application message analysis limit reached")
+    );
+    assert!(!p.parsed.info.contains("SNI="));
+}
+
+#[test]
 fn tentative_tls_body_bytes_do_not_consume_the_next_http_response() {
     let headers = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
     let next = b"HTTP/1.1 204 No Content\r\n\r\n";

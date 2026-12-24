@@ -10,13 +10,18 @@ pub(in crate::parse) struct Handshakes {
     header: [u8; 4],
     filled: usize,
     remaining: usize,
+    fragment_start: usize,
     hello: Vec<u8>,
     opaque: bool,
 }
 
 impl Handshakes {
-    pub(in crate::parse) fn partial(&self) -> bool {
+    fn partial(&self) -> bool {
         self.filled != 0 || self.remaining != 0
+    }
+
+    pub(in crate::parse) fn trailing_fragment(&self) -> Option<usize> {
+        self.partial().then_some(self.fragment_start)
     }
 }
 
@@ -40,7 +45,7 @@ fn handshake_name(kind: u8) -> &'static str {
 
 impl<const DETAIL: bool> Parser<'_, DETAIL> {
     pub(super) fn tls(&mut self, start: usize, end: usize) {
-        self.tls_records(start, end, &mut Handshakes::default());
+        self.tls_records(start, end, &mut Handshakes::default(), dns::MAX_MESSAGES);
     }
 
     pub(in crate::parse) fn tls_records(
@@ -48,7 +53,9 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         mut start: usize,
         end: usize,
         state: &mut Handshakes,
-    ) {
+        limit: usize,
+    ) -> usize {
+        let mut completed = 0;
         for _ in 0..32 {
             let bytes = &self.data[start..end];
             if bytes.len() < 5 || bytes[1] != 3 || bytes[2] > 4 {
@@ -74,7 +81,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             self.field("Record length", 3..5, n);
             if n > 18432 {
                 self.bad("Invalid TLS record length", 3..5);
-                return;
+                break;
             }
             if self.p.info.is_empty() {
                 self.p.info = format!("{kind}, {n} bytes");
@@ -83,26 +90,43 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 }
             }
             if bytes[0] == 22 && !state.opaque {
-                self.handshakes(start + 5, stop, state);
-            } else if bytes[0] == 20 {
-                // A TLS 1.2 Handshake after ChangeCipherSpec can be encrypted.
-                *state = Handshakes {
-                    opaque: true,
-                    ..Default::default()
-                };
-            } else if state.partial() {
-                *state = Handshakes::default();
+                completed += self.handshakes(start + 5, stop, state, limit - completed);
+            } else {
+                completed += 1;
+                if bytes[0] == 20 {
+                    // A TLS 1.2 Handshake after ChangeCipherSpec can be encrypted.
+                    *state = Handshakes {
+                        opaque: true,
+                        ..Default::default()
+                    };
+                } else if state.partial() {
+                    *state = Handshakes::default();
+                }
             }
             start = stop;
+            if completed == limit && start < end {
+                self.layer("TLS message limit", start..end);
+                self.bad("Application message analysis limit reached", 0..0);
+                break;
+            }
         }
+        completed
     }
 
-    fn handshakes(&mut self, mut start: usize, end: usize, state: &mut Handshakes) {
-        for _ in 0..64 {
+    fn handshakes(
+        &mut self,
+        mut start: usize,
+        end: usize,
+        state: &mut Handshakes,
+        limit: usize,
+    ) -> usize {
+        let mut completed = 0;
+        for _ in 0..limit.min(64) {
             if start == end {
-                return;
+                return completed;
             }
             let origin = start;
+            state.fragment_start = origin;
             let split = state.partial();
             if state.remaining == 0 {
                 let n = (4 - state.filled).min(end - start);
@@ -112,7 +136,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 start += n;
                 if state.filled != 4 {
                     self.layer("TLS handshake header fragment", origin..end);
-                    return;
+                    return completed;
                 }
                 state.filled = 0;
                 state.remaining = (u32be(&state.header, 0) & 0xff_ffff) as usize;
@@ -120,6 +144,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     start += state.remaining;
                     state.remaining = 0;
                     self.handshake(&self.data[origin..start], Some(origin));
+                    completed += 1;
                     continue;
                 }
                 if matches!(state.header[0], 1 | 2) {
@@ -140,9 +165,12 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             state.remaining -= n;
             self.layer("TLS handshake fragment", origin..start);
             self.field("Remaining handshake bytes", 0..0, state.remaining);
-            if state.remaining == 0 && !state.hello.is_empty() {
-                self.handshake(&state.hello, None);
-                state.hello.clear();
+            if state.remaining == 0 {
+                completed += 1;
+                if !state.hello.is_empty() {
+                    self.handshake(&state.hello, None);
+                    state.hello.clear();
+                }
             }
         }
         if start != end {
@@ -150,6 +178,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             self.layer("TLS handshake limit", start..end);
             self.bad("TLS handshake analysis limit reached", 0..0);
         }
+        completed
     }
 
     fn handshake(&mut self, b: &[u8], wire: Option<usize>) {
