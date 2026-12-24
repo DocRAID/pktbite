@@ -1,4 +1,5 @@
 mod cli;
+mod shutdown;
 mod tui_set;
 
 use clap::Parser;
@@ -9,17 +10,22 @@ use pktbite::{
     view::Store,
 };
 use std::{
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
 use tui_set::App;
 
+// Closing a terminal or log pipe must not panic on the recovery path.
+macro_rules! notice {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr().lock(), $($arg)*); }};
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("pktbite: {err}");
+            notice!("pktbite: {err}");
             ExitCode::FAILURE
         }
     }
@@ -48,7 +54,10 @@ fn run(cli: Cli) -> io::Result<()> {
             "interactive analysis needs a terminal; use --read FILE --export FILE for batch mode",
         ));
     }
+    let _shutdown;
+    let mut recovery_dir = None;
     let mut app = if let Some(path) = cli.read {
+        _shutdown = shutdown::install()?;
         let file = Offline::open(&path, cli.local_ip, cli.analysis)?;
         App::file(file, path.display().to_string(), profile, filter)
     } else {
@@ -64,6 +73,8 @@ fn run(cli: Cli) -> io::Result<()> {
             .join(", ");
         let bpf = options.capture.filter.clone();
         let recording = options.path.clone();
+        recovery_dir = options.spill_dir.clone();
+        _shutdown = shutdown::install()?;
         App::live(
             Session::start(options)?,
             source,
@@ -76,41 +87,65 @@ fn run(cli: Cli) -> io::Result<()> {
     // Even initialization, draw and input errors must drain the ingest queue.
     let result = tui_set::run(&mut app);
     if let (Some(session), Store::Live(window)) = (&mut app.session, &mut app.store) {
-        let spill = session.finish()?;
+        let spill = session.finish();
         let final_status = session.refresh(Some(window));
-        eprintln!("Received {} | recorder accepted {} / flushed {} / synced {} in {} file(s) | in memory {} | spill flushed {} / synced {} / unconfirmed {} | pruned {} | discarded {} | cleared {}",
+        let recovery = recover(
+            spill,
+            recovery_dir,
+            window,
+            final_status.synced,
+            result.is_ok() && !shutdown::requested() && io::stderr().is_terminal(),
+        );
+        notice!("Received {} | recorder accepted {} / flushed {} / synced {} in {} file(s) | in memory {} | spill flushed {} / synced {} / unconfirmed {} | pruned {} | discarded {} | cleared {}",
             final_status.received, final_status.accepted, final_status.written, final_status.synced, final_status.files,
             window.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
             final_status.spill.pruned, final_status.discarded, final_status.cleared);
         for (name, stats) in session.kernel() {
             if stats.available {
-                eprintln!(
+                notice!(
                     "{name}: driver received {} | kernel drops {} | interface drops {}",
-                    stats.received, stats.dropped, stats.interface_dropped
+                    stats.received,
+                    stats.dropped,
+                    stats.interface_dropped
                 );
             }
             if let Some(err) = stats.error {
-                eprintln!("{name}: capture statistics unavailable: {err}");
+                notice!("{name}: capture statistics unavailable: {err}");
             }
         }
         if let Some(message) = final_status.warning {
-            eprintln!("Warning: {message}");
+            notice!("Warning: {message}");
         }
         if let Some(error) = &final_status.fatal {
-            eprintln!("Capture stopped: {error}");
+            notice!("Capture stopped: {error}");
         }
-        let unsaved = !window.is_empty() && final_status.synced < final_status.received;
-        handle_spill(
-            spill,
-            window,
-            unsaved,
-            result.is_ok() && io::stderr().is_terminal(),
-        )?;
+        recovery?;
         if let Some(error) = final_status.fatal {
             return Err(io::Error::other(error.to_string()));
         }
     }
     result
+}
+
+fn recover(
+    finished: io::Result<Option<SpillStore>>,
+    recovery_dir: Option<PathBuf>,
+    tail: &Window,
+    synced: u64,
+    interactive: bool,
+) -> io::Result<()> {
+    // A failed join can leave the counters behind the last published page.
+    let unsaved = tail.last_id().is_some_and(|last| last > synced);
+    match finished {
+        Ok(store) => handle_spill(store, tail, unsaved, interactive),
+        Err(stop) => {
+            // The worker no longer owns a reachable store. Leave all old
+            // segments intact and use a fresh private directory for the tail.
+            handle_spill(recovery_dir.map(SpillStore::new), tail, unsaved, false)
+                .map_err(|error| io::Error::other(format!("{stop}; recovery failed: {error}")))?;
+            Err(stop)
+        }
+    }
 }
 
 fn handle_spill(
@@ -121,13 +156,16 @@ fn handle_spill(
 ) -> io::Result<()> {
     let auto_save = store.is_some();
     let mut store = store.unwrap_or_else(|| SpillStore::new(std::env::temp_dir()));
+    if !interactive && unsaved {
+        return save_automatically(&mut store, tail, auto_save);
+    }
     if let Some(path) = store.directory() {
-        eprintln!("Overflow segments: {}", path.display());
+        notice!("Overflow segments: {}", path.display());
     } else if !unsaved {
         return Ok(());
     }
     if unsaved {
-        eprintln!(
+        notice!(
             "{} packets in the live window; recording of this window is not confirmed.",
             tail.len()
         );
@@ -136,16 +174,21 @@ fn handle_spill(
         match choose_recovery(&mut store, tail, auto_save, unsaved) {
             Ok(true) => return store.delete(),
             Ok(false) => return Ok(()),
-            Err(err) => eprintln!("Recovery prompt unavailable: {err}"),
+            Err(err) => notice!("Recovery prompt unavailable: {err}"),
         }
     }
     if unsaved {
-        if !auto_save {
-            return Err(io::Error::other("live tail not saved: --no-spill forbids automatic recovery and interactive output is unavailable"));
-        }
-        let path = store.preserve_tail(tail)?;
-        eprintln!("Recovered live tail: {}", path.display());
+        save_automatically(&mut store, tail, auto_save)?;
     }
+    Ok(())
+}
+
+fn save_automatically(store: &mut SpillStore, tail: &Window, enabled: bool) -> io::Result<()> {
+    if !enabled {
+        return Err(io::Error::other("live tail not saved: --no-spill forbids automatic recovery and interactive output is unavailable"));
+    }
+    let path = store.preserve_tail(tail)?;
+    notice!("Recovered live tail: {}", path.display());
     Ok(())
 }
 
@@ -190,11 +233,11 @@ fn choose_recovery(
         if auto_save && unsaved && choice == 0 {
             match store.preserve_tail(tail) {
                 Ok(path) => {
-                    eprintln!("Saved live window: {}", path.display());
+                    notice!("Saved live window: {}", path.display());
                     return Ok(false);
                 }
                 Err(err) => {
-                    eprintln!("Cannot save live window: {err}; choose a different location")
+                    notice!("Cannot save live window: {err}; choose a different location")
                 }
             }
             continue;
@@ -221,16 +264,16 @@ fn choose_recovery(
         {
             SpillStore::save_tail(&target, tail)
         } else {
-            eprintln!("Choose a .pcapng filename");
+            notice!("Choose a .pcapng filename");
             continue;
         };
         match result {
             Ok(count) => {
                 let path = if full { target.join("merged.pcapng") } else { target };
-                eprintln!("Saved {count} packets to {}", path.display());
+                notice!("Saved {count} packets to {}", path.display());
                 return Ok(full);
             }
-            Err(err) => eprintln!("Save failed: {err}. Original packets retained; retry or save the live window separately."),
+            Err(err) => notice!("Save failed: {err}. Original packets retained; retry or save the live window separately."),
         }
     }
 }
@@ -264,8 +307,15 @@ mod tests {
         let store = || Some(SpillStore::new(parent.path().into()));
         handle_spill(store(), &ring.window, false, false).unwrap();
         assert!(handle_spill(None, &ring.window, true, false).is_err());
+        let failed = || Err(io::Error::other("capture worker panicked"));
+        let err = recover(failed(), None, &ring.window, 0, false).unwrap_err();
+        assert!(err.to_string().contains("--no-spill"));
+        let path = || Some(parent.path().to_owned());
+        let err = recover(failed(), path(), &ring.window, 1, false).unwrap_err();
+        assert_eq!(err.to_string(), "capture worker panicked");
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
-        handle_spill(store(), &ring.window, true, false).unwrap();
+        let err = recover(failed(), path(), &ring.window, 0, true).unwrap_err();
+        assert_eq!(err.to_string(), "capture worker panicked");
         let dir = fs::read_dir(parent.path())
             .unwrap()
             .next()

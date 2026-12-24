@@ -491,7 +491,8 @@ impl Drop for Session {
         // still stop producers and let the ingest owner drain every queued frame.
         if self.worker.is_some() || self.idle.is_some() {
             if let Err(err) = self.finish() {
-                eprintln!("capture cleanup: {err}");
+                use std::io::Write;
+                let _ = writeln!(io::stderr().lock(), "capture cleanup: {err}");
             }
         }
     }
