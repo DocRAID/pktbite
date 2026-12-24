@@ -69,6 +69,13 @@ impl<'a, V, D> Summary<'a, V, D> {
     fn new(p: &'a Packet, vlan_stack: V, dns_messages: D) -> Self {
         let d = &p.parsed;
         let a = p.analysis;
+        // The packet list reports the first measurable response. Keep all
+        // three scalar columns on that message, never a different ID's time.
+        let dns = d
+            .dns
+            .iter()
+            .find(|m| m.response_ns.is_some())
+            .or_else(|| d.dns.first());
         Self {
             number: p.frame.id,
             timestamp_ns: p.frame.timestamp(),
@@ -100,9 +107,9 @@ impl<'a, V, D> Summary<'a, V, D> {
             out_of_order: a.out_of_order,
             zero_window: a.zero_window,
             rtt_ns: a.rtt_ns,
-            dns_id: d.dns.first().map(|m| m.id),
-            dns_rcode: d.dns.first().map(|m| m.rcode),
-            dns_response_ns: d.dns.first().and_then(|m| m.response_ns),
+            dns_id: dns.map(|m| m.id),
+            dns_rcode: dns.map(|m| m.rcode),
+            dns_response_ns: dns.and_then(|m| m.response_ns),
             dns_messages,
             info: &d.info,
             expert: flow::expert(p),
@@ -272,6 +279,32 @@ mod tests {
         assert_eq!(row["rtt_ns"], "0");
         assert_eq!(row["src"], "2001:db8::1");
     }
+    #[test]
+    fn coalesced_dns_keeps_the_timed_response_and_its_id_together() {
+        let mut p = Packet::default();
+        p.parsed.dns = vec![
+            DnsMeta {
+                id: 9,
+                ..Default::default()
+            },
+            DnsMeta {
+                id: 12,
+                response: true,
+                rcode: 3,
+                response_ns: Some(0),
+                question_key: std::num::NonZeroU64::new(42),
+                ..Default::default()
+            },
+        ];
+        p.analysis.dns_ns = Some(0);
+        let row = serde_json::to_value(summary(&p)).unwrap();
+        assert_eq!(row["dns_id"], 12);
+        assert_eq!(row["dns_rcode"], 3);
+        assert_eq!(row["dns_response_ns"], 0);
+        assert_eq!(row["dns_messages"][0]["id"], 9);
+        assert!(row["dns_messages"][1].get("question_key").is_none());
+    }
+
     #[test]
     fn untimed_packet_is_not_epoch_zero_in_structured_output() {
         let tmp = tempfile::tempdir().unwrap();
