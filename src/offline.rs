@@ -10,7 +10,7 @@ use crate::{
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::Path,
     sync::Arc,
@@ -104,42 +104,74 @@ impl Location {
     }
 }
 
+/// Keep the entire current page addressable, including the bytes before a
+/// lookup. A backward scan must not refill 128 KiB for every 56-byte row.
 struct ReaderAt {
     input: BufReader<File>,
-    pos: Option<u64>,
+    page: Option<u64>,
 }
 
 impl ReaderAt {
     fn new(file: File) -> Self {
         Self {
             input: BufReader::with_capacity(128 * 1024, file),
-            pos: Some(0),
+            page: None,
         }
     }
+
     fn append(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        // Reaching EOF does not invalidate a BufReader's consumed prefix.
-        // A relative seek after writing must never rewind into that old prefix.
-        self.pos = None;
+        self.page = None;
         self.input.seek(SeekFrom::Start(offset))?;
-        self.input.get_mut().write_all(bytes)?;
-        self.pos = Some(offset + bytes.len() as u64);
-        Ok(())
+        self.input.get_mut().write_all(bytes)
     }
 
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        // A short read or failed seek can advance the underlying cursor. Only
-        // restore a cached position after the entire operation succeeds.
-        match self.pos.take() {
-            Some(pos) if pos == offset => (),
-            Some(pos) if pos.abs_diff(offset) <= i64::MAX as u64 => {
-                self.input.seek_relative(offset.wrapping_sub(pos) as i64)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let len = buf.len() as u64;
+        let capacity = self.input.capacity() as u64;
+        if len >= capacity {
+            self.page = None;
+            self.input.seek(SeekFrom::Start(offset))?;
+            return self.input.read_exact(buf);
+        }
+        let end = offset + len;
+        let start = match self.page {
+            Some(start) if offset >= start && end <= start + self.input.buffer().len() as u64 => {
+                start
             }
             _ => {
-                self.input.seek(SeekFrom::Start(offset))?;
+                let aligned = offset - offset % capacity;
+                // A straddling record needs just one refill as well.
+                let start = if end <= aligned + capacity {
+                    aligned
+                } else {
+                    offset
+                };
+                let available = self.input.buffer().len();
+                if self
+                    .page
+                    .take()
+                    .is_some_and(|old| old + available as u64 == start)
+                {
+                    self.input.consume(available);
+                } else {
+                    self.input.seek(SeekFrom::Start(start))?;
+                }
+                if (self.input.fill_buf()?.len() as u64) < end - start {
+                    // A short file read need not mean EOF. Do not cache it
+                    // under a stale page address, even when the retry fails.
+                    self.input.seek(SeekFrom::Start(offset))?;
+                    return self.input.read_exact(buf);
+                }
+                self.page = Some(start);
+                start
             }
-        }
-        self.input.read_exact(buf)?;
-        self.pos = Some(offset + buf.len() as u64);
+        };
+        buf.copy_from_slice(
+            &self.input.buffer()[(offset - start) as usize..(end - start) as usize],
+        );
         Ok(())
     }
 }
@@ -519,6 +551,29 @@ mod tests {
             assert!(loc.analysis.duplicate_ack);
             assert_eq!(loc.timestamp_missing, i % 3 == 0);
         }
+    }
+
+    #[test]
+    fn reverse_scan_reuses_pages_including_unaligned_rows() {
+        let mut input = tempfile::tempfile().unwrap();
+        let rows = 12_000u64;
+        let mut row = [0; INDEX_SIZE];
+        for id in 1..=rows {
+            row[..8].copy_from_slice(&id.to_ne_bytes());
+            input.write_all(&row).unwrap();
+        }
+        let mut reader = ReaderAt::new(input);
+        let mut positions = std::collections::HashSet::new();
+        for id in (1..=rows).rev() {
+            reader.read((id - 1) * INDEX_SIZE as u64, &mut row).unwrap();
+            assert_eq!(u64::from_ne_bytes(row[..8].try_into().unwrap()), id);
+            // File position includes read-ahead. An unaligned backward
+            // lookup per row would leave thousands of distinct positions.
+            if id % 97 == 0 {
+                positions.insert(reader.input.get_mut().stream_position().unwrap());
+            }
+        }
+        assert!(positions.len() < 16, "read-ahead endpoints: {positions:?}");
     }
 
     #[test]
