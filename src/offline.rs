@@ -230,6 +230,7 @@ pub struct Offline {
     cache: Cache,
     analyzer: Analyzer,
     progress: u64,
+    warning: Option<String>,
 }
 
 impl Offline {
@@ -276,6 +277,7 @@ impl Offline {
             cache: Cache::default(),
             analyzer: Analyzer::configured(MAX_FLOWS, level, events),
             progress: 0,
+            warning: None,
         })
     }
     pub fn len(&self) -> u64 {
@@ -287,9 +289,14 @@ impl Offline {
     pub fn loading(&self) -> bool {
         self.input.is_some()
     }
+    /// Only a validated prefix is indexed when this is set. A bad first
+    /// record, changed source or temporary index failure is still fatal.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
     pub fn percent(&self) -> u64 {
-        if self.loading() {
-            self.progress.saturating_mul(100) / self.source_len.max(1)
+        if self.loading() || self.warning.is_some() {
+            (self.progress.saturating_mul(100) / self.source_len.max(1)).min(99)
         } else {
             100
         }
@@ -317,10 +324,26 @@ impl Offline {
             return Ok(());
         };
         for _ in 0..4096 {
-            let Some((frame, offset)) = reader.next_frame()? else {
-                self.input = None;
-                self.check_source()?;
-                break;
+            let (frame, offset) = match reader.next_frame() {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    self.input = None;
+                    self.check_source()?;
+                    break;
+                }
+                Err(e)
+                    if self.index.len() > 0
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        ) =>
+                {
+                    self.input = None;
+                    self.check_source()?;
+                    self.warning = Some(e.to_string());
+                    break;
+                }
+                Err(e) => return Err(e),
             };
             let identity = (frame.iface.clone(), frame.linktype);
             let interface = *self.names.entry(identity).or_insert_with(|| {
@@ -498,6 +521,60 @@ mod tests {
         assert!(reader.read(6, &mut buf).is_err());
         reader.read(4, &mut buf).unwrap();
         assert_eq!(&buf, b"efgh");
+    }
+
+    #[test]
+    fn damaged_tail_keeps_the_validated_prefix_but_batch_still_fails_closed() {
+        use crate::{export, filter::DisplayFilter};
+        use std::fs;
+        for (name, corrupt) in [("broken.pcap", false), ("broken.pcapng", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join(name);
+            let output = tmp.path().join("recovered.pcapng");
+            let mut w = Recording::create(&source, &[], 0, 0).unwrap();
+            for id in 1..=3 {
+                w.write(&Frame {
+                    ts_ns: id,
+                    linktype: 1,
+                    original_len: 1,
+                    iface: "eth0".into(),
+                    data: Arc::from([id as u8]),
+                    ..Frame::default()
+                })
+                .unwrap();
+            }
+            w.finish().unwrap();
+            drop(w);
+            let mut bytes = fs::read(&source).unwrap();
+            if corrupt {
+                *bytes.last_mut().unwrap() ^= 1;
+            } else {
+                bytes.pop();
+            }
+            fs::write(&source, &bytes).unwrap();
+            let mode = AnalysisLevel::Standard;
+            let filter = DisplayFilter::parse("").unwrap();
+            assert!(export::convert(&source, &output, &filter, &[], mode).is_err());
+            assert!(!output.exists());
+            let mut file = Offline::open(&source, vec![], mode).unwrap();
+            while file.loading() {
+                file.step(|_| {}).unwrap();
+            }
+            assert!(file.warning().is_some() && file.percent() < 100);
+            assert_eq!(file.len(), 2);
+            assert!(file.packet(3).is_err());
+            let mut exporter = export::Exporter::create(&output).unwrap();
+            for id in 1..=file.len() {
+                file.visit(id, None, |p| exporter.write(p)).unwrap();
+            }
+            assert_eq!(exporter.finish().unwrap(), 2);
+            let mut saved = CaptureReader::new(File::open(output).unwrap()).unwrap();
+            for expected in [1, 2] {
+                assert_eq!(&*saved.next_frame().unwrap().unwrap().0.data, &[expected]);
+            }
+            assert!(saved.next_frame().unwrap().is_none());
+            assert_eq!(fs::read(source).unwrap(), bytes);
+        }
     }
 
     #[test]
