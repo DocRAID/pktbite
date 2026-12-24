@@ -5,7 +5,7 @@ use crate::{
     live::MAX_FLOWS,
     model::{Analysis, AnalysisLevel, Direction, Frame, Packet, SourceInterface},
     parse,
-    pcap_io::CaptureReader,
+    pcap_io::{CaptureReader, ReadStep},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -323,10 +323,21 @@ impl Offline {
         let Some(reader) = &mut self.input else {
             return Ok(());
         };
+        let initial = self.progress;
+        let budget = Duration::from_millis(8);
         for _ in 0..4096 {
-            let (frame, offset) = match reader.next_frame() {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
+            let (frame, offset) = match reader.step() {
+                Ok(ReadStep::Frame(frame, offset)) => (frame, offset),
+                Ok(ReadStep::Pending(consumed)) => {
+                    self.progress = consumed;
+                    if consumed.saturating_sub(initial) >= 4 * 1024 * 1024
+                        || start.elapsed() >= budget
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(ReadStep::Eof) => {
                     self.input = None;
                     self.check_source()?;
                     break;
@@ -371,9 +382,9 @@ impl Offline {
                 note: self.notes.store(&p)?,
             };
             self.index.push(row.encode())?;
-            self.progress = offset + p.frame.data.len() as u64;
+            self.progress = self.progress.max(offset + p.frame.data.len() as u64);
             observe(&p);
-            if start.elapsed() >= Duration::from_millis(8) {
+            if start.elapsed() >= budget {
                 break;
             }
         }
@@ -521,6 +532,31 @@ mod tests {
         assert!(reader.read(6, &mut buf).is_err());
         reader.read(4, &mut buf).unwrap();
         assert_eq!(&buf, b"efgh");
+    }
+
+    #[test]
+    fn a_long_metadata_tail_yields_before_eof_without_publishing_a_packet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.pcapng");
+        Recording::create(&path, &[], 0, 0)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let start = w.seek(SeekFrom::End(0)).unwrap();
+        let len = 5 * 1024 * 1024u32;
+        w.write_all(&0x12345678u32.to_le_bytes()).unwrap();
+        w.write_all(&len.to_le_bytes()).unwrap();
+        w.seek(SeekFrom::Start(start + u64::from(len) - 4)).unwrap();
+        w.write_all(&len.to_le_bytes()).unwrap();
+        drop(w);
+        let mut file = Offline::open(&path, vec![], AnalysisLevel::Capture).unwrap();
+        file.step(|_| panic!("unexpected packet")).unwrap();
+        assert!(file.loading() && file.progress > start && file.percent() < 100);
+        while file.loading() {
+            file.step(|_| panic!("unexpected packet")).unwrap();
+        }
+        assert_eq!((file.percent(), file.warning(), file.len()), (100, None, 0));
     }
 
     #[test]
