@@ -45,7 +45,7 @@ pub fn decode(frame: Frame, level: AnalysisLevel) -> Packet {
             ..Parsed::default()
         }
     } else {
-        Parser::<false>::walk(&frame, level).p
+        Parser::<false>::walk(&frame, level, None).p
     };
     Packet {
         frame,
@@ -67,11 +67,12 @@ fn datagram_parser<'a, const DETAIL: bool>(
             src: d.src,
             dst: d.dst,
             protocol: if ipv6 { Protocol::Ipv6 } else { Protocol::Ipv4 },
+            stream: d.stream,
             ..Parsed::default()
         },
         layers: Vec::new(),
-        level: if DETAIL && d.stream.is_some() {
-            AnalysisLevel::Lightweight
+        level: if DETAIL {
+            detail_level(d.stream)
         } else {
             AnalysisLevel::Deep
         },
@@ -121,15 +122,19 @@ pub(crate) fn attach_datagram(
     });
 }
 
-pub fn layers(packet: &Packet) -> Vec<Layer> {
-    // A continuation need not start with an application header. Dissect only
-    // its wire headers and append the actual ordered message below.
-    let level = if packet.parsed.stream.is_some() {
+fn detail_level(stream: Option<StreamInfo>) -> AnalysisLevel {
+    // Continuations need synthetic details. Complete opaque TLS records
+    // still have wire-backed headers, but must skip handshake dissection.
+    if stream.is_some_and(|s| !s.opaque_tls) {
         AnalysisLevel::Lightweight
     } else {
         AnalysisLevel::Deep
-    };
-    let mut layers = Parser::<true>::walk(&packet.frame, level).layers;
+    }
+}
+
+pub fn layers(packet: &Packet) -> Vec<Layer> {
+    let stream = packet.parsed.stream;
+    let mut layers = Parser::<true>::walk(&packet.frame, detail_level(stream), stream).layers;
     if let Some(ip) = packet.parsed.datagram() {
         let d = &packet.parsed;
         let pseudo_known = d.fragment.as_ref().unwrap().pseudo_known;
@@ -158,7 +163,7 @@ pub fn layers(packet: &Packet) -> Vec<Layer> {
             layers.push(layer);
         }
     }
-    if let Some(stream) = packet.parsed.stream {
+    if let Some(stream) = stream.filter(|s| !s.opaque_tls) {
         messages::layers(packet, stream, &mut layers);
     }
     let mut messages = packet.parsed.dns.iter();
@@ -189,10 +194,13 @@ struct Parser<'a, const DETAIL: bool> {
 }
 
 impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
-    fn walk(f: &'a Frame, level: AnalysisLevel) -> Self {
+    fn walk(f: &'a Frame, level: AnalysisLevel, stream: Option<StreamInfo>) -> Self {
         let mut s = Self {
             data: &f.data,
-            p: Parsed::default(),
+            p: Parsed {
+                stream,
+                ..Parsed::default()
+            },
             layers: Vec::new(),
             level,
         };

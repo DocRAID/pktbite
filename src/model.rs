@@ -274,6 +274,8 @@ pub struct StreamInfo {
     pub first: u64,
     pub kind: MessageKind,
     pub complete: bool,
+    /// Wire-backed TLS records that begin after a cipher-state transition.
+    pub(crate) opaque_tls: bool,
 }
 
 #[derive(Debug, Clone, Default)]

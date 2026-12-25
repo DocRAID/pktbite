@@ -35,7 +35,7 @@ impl Messages {
         self.count += count;
     }
 
-    pub(crate) fn apply(mut self, p: &mut Packet) {
+    pub(crate) fn apply(mut self, p: &mut Packet, opaque_tls: bool) {
         // An older queued piece may start the *next* message. It only
         // contributes to this frame's provenance if that message completes.
         let Some((kind, first)) = self.completed.or(self.pending) else {
@@ -43,8 +43,11 @@ impl Messages {
         };
         let d = &mut p.parsed;
         let complete = self.completed.is_some();
-        // Standalone messages already have their precise wire-backed fields.
-        if first == p.frame.id
+        // Equal summaries do not imply equal details: ciphertext can look
+        // exactly like a handshake fragment to a stateless walker.
+        let opaque_tls = opaque_tls && kind == MessageKind::Tls && first == p.frame.id && complete;
+        if !opaque_tls
+            && first == p.frame.id
             && complete
             && self.parsed.dns == d.dns
             && self.parsed.info == d.info
@@ -60,10 +63,25 @@ impl Messages {
                 first,
                 kind,
                 complete,
+                opaque_tls,
             },
             self.parsed.info,
             self.parsed.problem,
             self.parsed.dns,
+        );
+    }
+
+    pub(crate) fn opaque_retry(p: &mut Packet) {
+        p.parsed.replace_application(
+            StreamInfo {
+                first: p.frame.id,
+                kind: MessageKind::Tls,
+                complete: false,
+                opaque_tls: true,
+            },
+            "Retransmitted TLS bytes".into(),
+            None,
+            Vec::new(),
         );
     }
 
@@ -81,6 +99,7 @@ impl Messages {
                 first: p.frame.id,
                 kind,
                 complete: false,
+                opaque_tls: false,
             },
             reason.into(),
             error.then(|| reason.into()),
@@ -177,6 +196,10 @@ fn packet_size(kind: MessageKind, header: &[u8]) -> Result<usize, &'static str> 
 }
 
 impl Decoder {
+    pub(crate) fn opaque_tls(&self) -> bool {
+        self.handshakes.opaque()
+    }
+
     /// The wire walker already decoded these common complete messages. There
     /// is no need to construct a second parse tree or copy their summaries.
     pub(crate) fn standalone(&self, packet: &Packet) -> bool {
@@ -229,7 +252,7 @@ impl Decoder {
             if self.pending.is_empty() {
                 self.start = source;
             } else {
-                if kind == MessageKind::Tls && self.pending[0] == 22 {
+                if kind == MessageKind::Tls && self.pending[0] == 22 && !self.opaque_tls() {
                     if self.pieces.is_empty() {
                         self.pieces.push((0, self.start));
                     }

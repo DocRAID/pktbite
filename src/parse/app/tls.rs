@@ -20,6 +20,10 @@ impl Handshakes {
         self.filled != 0 || self.remaining != 0
     }
 
+    pub(in crate::parse) fn opaque(&self) -> bool {
+        self.opaque
+    }
+
     pub(in crate::parse) fn trailing_fragment(&self) -> Option<usize> {
         self.partial().then_some(self.fragment_start)
     }
@@ -45,7 +49,11 @@ fn handshake_name(kind: u8) -> &'static str {
 
 impl<const DETAIL: bool> Parser<'_, DETAIL> {
     pub(super) fn tls(&mut self, start: usize, end: usize) {
-        self.tls_records(start, end, &mut Handshakes::default(), dns::MAX_MESSAGES);
+        let mut state = Handshakes {
+            opaque: self.p.stream.is_some_and(|s| s.opaque_tls),
+            ..Default::default()
+        };
+        self.tls_records(start, end, &mut state, dns::MAX_MESSAGES);
     }
 
     pub(in crate::parse) fn tls_records(

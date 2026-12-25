@@ -637,6 +637,63 @@ fn server_hello_finishes_before_a_new_certificate_fragment_across_tcp_cuts() {
 }
 
 #[test]
+fn tls_after_change_cipher_spec_has_only_record_details_live_and_on_replay() {
+    use crate::{flow::Analyzer, offline::Offline, pcap_io::Recording};
+
+    fn opaque(p: &Packet) {
+        assert_eq!(p.parsed.application, Some("TLS"));
+        assert!(p.parsed.problem.is_none());
+        assert!(!p.parsed.info.contains("Hello"));
+        let tree = layers(p);
+        assert!(tree.iter().any(|l| l.name == "TLS record"));
+        assert!(!tree.iter().any(|l| l.name.starts_with("TLS handshake")));
+        assert_eq!(field(p, "Content type").range, 40..41);
+    }
+
+    // A complete non-Hello and a partial header have identical wire and
+    // ordered summaries. A Hello would also falsely expose a server name.
+    let encrypted = record(&[14, 0, 0, 0]);
+    let short = record(&[11, 0]);
+    let fake_hello = hello();
+    let ccs = [20, 3, 3, 0, 1, 1];
+    let plain = frame(101, &tcp(443, &encrypted));
+    assert_eq!(field(&plain, "Handshake type").value, "ServerHelloDone");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.pcapng");
+    let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+    let mut a = Analyzer::new(4, AnalysisLevel::Deep);
+    let mut seq = 100;
+    for (id, bytes) in [
+        (1, ccs.as_slice()),
+        (2, &encrypted),
+        (3, &short),
+        (4, &fake_hello[40..]),
+        (5, &fake_hello[40..]),
+    ] {
+        let f = stream_segment(443, seq, id, bytes);
+        w.write(&f).unwrap();
+        let p = a.process(f, &[]);
+        if id == 2 {
+            assert_eq!(p.parsed.info, plain.parsed.info);
+        }
+        if id > 1 {
+            opaque(&p);
+        }
+        if id < 4 {
+            seq += bytes.len() as u32;
+        }
+    }
+    w.finish().unwrap();
+    let mut file = Offline::open(&path, vec![], AnalysisLevel::Deep).unwrap();
+    while file.loading() {
+        file.step(|_| {}).unwrap();
+    }
+    for id in [5, 3, 4, 2] {
+        opaque(&file.packet(id).unwrap());
+    }
+}
+
+#[test]
 fn each_handshake_in_a_record_counts_toward_the_message_budget() {
     let chunk = record(&[14, 0, 0, 0].repeat(64));
     let mut bytes = chunk.repeat(4);

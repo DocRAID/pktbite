@@ -39,6 +39,7 @@ impl Applications {
             return;
         };
         let ports = [p.parsed.src_port.unwrap(), p.parsed.dst_port.unwrap()];
+        let opaque_tls = state.decoder.opaque_tls() && p.parsed.application == Some("TLS");
         let mut messages = Messages::default();
         let mut delivered = false;
         let mut parsed = Ok(());
@@ -57,13 +58,15 @@ impl Applications {
             *state = State::default();
             Messages::unavailable(p, reason, true);
         } else if delivered {
-            messages.apply(p);
+            messages.apply(p, opaque_tls);
         } else if !p.payload().is_empty() {
             // A complete retransmission is still inspectable on the wire. It
             // must never consume another DNS query or double-count a response.
             if p.analysis.retransmission {
                 if ports.contains(&53) || ports.contains(&5355) {
                     Messages::unavailable(p, "Retransmitted DNS bytes", false);
+                } else if opaque_tls {
+                    Messages::opaque_retry(p);
                 }
             } else {
                 Messages::unavailable(p, "TCP segment awaiting earlier bytes", false);
