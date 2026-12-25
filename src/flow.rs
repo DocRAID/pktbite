@@ -509,7 +509,10 @@ impl Analyzer {
         Self::configured(capacity, level, Some(events))
     }
 
-    pub(crate) fn reset(&mut self, capacity: usize) {
+    pub(crate) fn reset(&mut self, capacity: usize, after_frame: u64) {
+        if let Some(feed) = &mut self.events {
+            feed.reset(after_frame);
+        }
         *self = Self::configured(capacity, self.level, self.events.take());
     }
 
@@ -629,7 +632,7 @@ impl Analyzer {
                 session = flow.session_activity.as_deref();
             }
         }
-        if let Some(feed) = &self.events {
+        if let Some(feed) = &mut self.events {
             feed.packet(p, session, warning.then_some(finding));
         }
         let (src, dst) = (p.parsed.src, p.parsed.dst);

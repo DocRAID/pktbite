@@ -1,7 +1,10 @@
 //! Read-only inputs for local analysis consumers. No packet or UI back-references,
 //! free-form summaries, host names, or automatic raw-byte access.
 mod feed;
-pub use feed::{channel, Event, Interests, Publisher, Subscription};
+pub use feed::{channel, Event, Interests, MissedEvents, Publisher, Reset, Subscription};
+
+/// Version of packet, reset and statistics records emitted by this library.
+pub const EVENT_VERSION: u16 = 1;
 
 use crate::{
     flow::{Activity, Counters, Directions, Snapshot, Traffic},
@@ -100,6 +103,8 @@ pub struct SessionSummary {
 /// No endpoint lists, names, or per-packet findings in an aggregate subscription.
 #[derive(Clone, Copy)]
 pub struct Statistics {
+    pub version: u16,
+    pub generation: u64,
     pub first_timestamp: Option<u64>,
     pub pps: u64,
     pub bps: u64,
@@ -114,6 +119,8 @@ pub struct Statistics {
 impl From<&Snapshot> for Statistics {
     fn from(s: &Snapshot) -> Self {
         Self {
+            version: EVENT_VERSION,
+            generation: 0,
             first_timestamp: s.first_timestamp,
             pps: s.pps,
             bps: s.bps,

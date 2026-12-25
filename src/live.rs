@@ -170,7 +170,7 @@ impl Ingest {
     }
 
     fn clear(&mut self) {
-        self.analyzer.reset(MAX_FLOWS);
+        self.analyzer.reset(MAX_FLOWS, self.sequence);
         self.analyzer.publish_progress();
         let empty = Arc::default();
         let mut p = self.shared.published.lock().expect("capture publication");
