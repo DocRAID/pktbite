@@ -282,6 +282,16 @@ impl Recording {
         rotate_bytes: u64,
         rotate_seconds: u64,
     ) -> io::Result<Self> {
+        Self::with_snaplen(path, interfaces, rotate_bytes, rotate_seconds, 0)
+    }
+
+    pub(crate) fn with_snaplen(
+        path: &Path,
+        interfaces: &[(Arc<str>, u32)],
+        rotate_bytes: u64,
+        rotate_seconds: u64,
+        snaplen: u32,
+    ) -> io::Result<Self> {
         let ng = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pcapng"));
@@ -289,7 +299,15 @@ impl Recording {
         for (name, link) in interfaces {
             if table.index(name, *link).is_none() {
                 table.validate_new(ng, name, *link, false, None)?;
-                table.add(name, *link, if ng { 0 } else { MAX_PACKET });
+                table.add(
+                    name,
+                    *link,
+                    if !ng && snaplen == 0 {
+                        MAX_PACKET
+                    } else {
+                        snaplen
+                    },
+                );
             }
         }
         let segment = Segment::open(path, ng, &table)?;
@@ -313,13 +331,7 @@ impl Recording {
 
     fn rotate(&mut self) -> io::Result<()> {
         self.checkpoint()?;
-        let mut filename = self.path.file_stem().unwrap_or_default().to_owned();
-        filename.push(format!(".{:04}", self.files + 1));
-        if let Some(ext) = self.path.extension() {
-            filename.push(".");
-            filename.push(ext);
-        }
-        let path = self.path.with_file_name(filename);
+        let path = replay::part_path(&self.path, self.files + 1);
         let next = Segment::open(&path, self.ng, &self.interfaces)?;
         self.closed_bytes += self.segment.bytes;
         self.segment = next;
@@ -506,6 +518,20 @@ impl Recording {
             return Err(bad_input("empty recording: cannot infer a classic pcap LINKTYPE without an interface or a packet; use .pcapng"));
         }
         Ok(())
+    }
+
+    pub(crate) fn position(&self) -> Position {
+        Position {
+            part: self.files,
+            offset: self.segment.bytes,
+            count: self.count,
+        }
+    }
+
+    /// Live devices are all known at startup. Every rotated file starts
+    /// with the same ordered interface table, regardless of packet order.
+    pub(crate) fn playback(&self) -> Playback {
+        Playback::new(&self.path, &self.interfaces.list)
     }
 
     pub fn bytes(&self) -> u64 {

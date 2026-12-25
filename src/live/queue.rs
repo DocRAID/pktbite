@@ -1,16 +1,17 @@
 //! Bounded MPSC handoff for already acquired frames. A stopped capture still
 //! drains to disconnection; only receiver loss can abandon a blocked sender.
-use crate::model::Frame;
+use crate::{model::Frame, pcap_io::Position};
 use std::{
     collections::VecDeque,
     mem::size_of,
+    ops::Range,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
 pub(super) const BUDGET: usize = 32 * 1024 * 1024;
 pub(super) const BATCH: usize = 128;
-const BATCH_BYTES: usize = 512 * 1024;
+pub(super) const BATCH_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Pressure {
@@ -18,11 +19,16 @@ pub struct Pressure {
     pub bytes: usize,
     pub high_water: usize,
     pub waits: u64,
+    /// Frames handed off by flushed recording position instead of RAM.
+    pub deferred: u64,
 }
 
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame>,
+    // A single contiguous suffix after the RAM queue. Until the receiver
+    // owns it, further recorded frames must extend it, never overtake it.
+    recorded: Option<Range<Position>>,
     pressure: Pressure,
     producers: usize,
     disconnected: bool,
@@ -33,6 +39,11 @@ struct Queue {
     ready: Condvar,
     space: Condvar,
     budget: usize,
+}
+
+pub(super) struct Delivery {
+    pub pressure: Pressure,
+    pub recorded: Option<Range<Position>>,
 }
 
 pub struct FrameSender(Arc<Queue>);
@@ -51,7 +62,7 @@ pub(super) fn channel(budget: usize) -> (FrameSender, Receiver) {
     (FrameSender(inner.clone()), Receiver(inner))
 }
 
-fn cost(f: &Frame) -> usize {
+pub(super) fn cost(f: &Frame) -> usize {
     size_of::<Frame>() + f.data.len()
 }
 
@@ -81,14 +92,39 @@ impl Drop for Receiver {
 
 impl FrameSender {
     pub fn send(&self, frame: Frame) -> std::io::Result<()> {
-        self.enqueue(cost(&frame), std::iter::once(frame))
+        self.enqueue(cost(&frame), true, || std::iter::once(frame))
+            .map(|_| ())
     }
 
-    pub(crate) fn forward(&self, frames: &mut Vec<Frame>) -> std::io::Result<()> {
-        self.enqueue(frames.iter().map(cost).sum(), frames.drain(..))
+    /// The recorder is the analysis queue's sole producer. On pressure retain
+    /// the whole batch until it is either flushed or explicitly sent in RAM.
+    pub(super) fn forward(&self, frames: &mut Vec<Frame>, wait: bool) -> std::io::Result<bool> {
+        self.enqueue(frames.iter().map(cost).sum(), wait, || frames.drain(..))
     }
 
-    fn enqueue(&self, bytes: usize, frames: impl Iterator<Item = Frame>) -> std::io::Result<()> {
+    pub(super) fn defer(&self, range: Range<Position>) -> std::io::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.disconnected {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        state.pressure.deferred += range.end.count - range.start.count;
+        if let Some(previous) = &mut state.recorded {
+            debug_assert_eq!(previous.end, range.start);
+            previous.end = range.end;
+        } else {
+            state.recorded = Some(range);
+        }
+        drop(state);
+        self.0.ready.notify_one();
+        Ok(())
+    }
+
+    fn enqueue<I: Iterator<Item = Frame>>(
+        &self,
+        bytes: usize,
+        wait: bool,
+        frames: impl FnOnce() -> I,
+    ) -> std::io::Result<bool> {
         let q = &self.0;
         let mut state = q.state.lock().unwrap();
         // All frames are capped at 16 MiB and forwarded batches are no
@@ -99,12 +135,15 @@ impl FrameSender {
                 "capture exceeds queue budget",
             ));
         }
-        if bytes + state.pressure.bytes > q.budget {
+        if state.recorded.is_some() || bytes + state.pressure.bytes > q.budget {
+            if !wait && !state.disconnected {
+                return Ok(false);
+            }
             state.pressure.waits += 1;
             state = q
                 .space
                 .wait_while(state, |s| {
-                    !s.disconnected && s.pressure.bytes + bytes > q.budget
+                    !s.disconnected && (s.recorded.is_some() || s.pressure.bytes + bytes > q.budget)
                 })
                 .unwrap();
         }
@@ -115,7 +154,7 @@ impl FrameSender {
             ));
         }
         let wake = state.frames.is_empty();
-        state.frames.extend(frames);
+        state.frames.extend(frames());
         state.pressure.packets = state.frames.len();
         state.pressure.bytes += bytes;
         state.pressure.high_water = state.pressure.high_water.max(state.pressure.bytes);
@@ -123,28 +162,38 @@ impl FrameSender {
         if wake {
             q.ready.notify_one();
         }
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Receiver {
-    /// Some(empty batch) is a timer tick. None means all producers have gone
-    /// away and every previously accepted frame has been delivered.
-    pub(super) fn receive(&self, batch: &mut Vec<Frame>) -> Option<Pressure> {
+    /// Empty deliveries without a disk range are timer ticks. None means all
+    /// producers are gone and both RAM and recorded frames have been handed off.
+    pub(super) fn receive(&self, batch: &mut Vec<Frame>) -> Option<Delivery> {
         debug_assert!(batch.is_empty());
         let q = &self.0;
         let mut state = q.state.lock().unwrap();
-        if state.frames.is_empty() && state.producers != 0 {
+        let idle = |s: &State| s.frames.is_empty() && s.recorded.is_none() && s.producers != 0;
+        if idle(&state) {
             state = q
                 .ready
-                .wait_timeout_while(state, Duration::from_millis(50), |s| {
-                    s.frames.is_empty() && s.producers != 0
-                })
+                .wait_timeout_while(state, Duration::from_millis(50), |s| idle(s))
                 .unwrap()
                 .0;
         }
-        if state.frames.is_empty() && state.producers == 0 {
-            return None;
+        if state.frames.is_empty() {
+            if let Some(recorded) = state.recorded.take() {
+                let pressure = state.pressure;
+                drop(state);
+                q.space.notify_all();
+                return Some(Delivery {
+                    pressure,
+                    recorded: Some(recorded),
+                });
+            }
+            if state.producers == 0 {
+                return None;
+            }
         }
         let mut bytes = 0;
         while batch.len() < BATCH && bytes < BATCH_BYTES {
@@ -161,7 +210,10 @@ impl Receiver {
         if bytes != 0 {
             q.space.notify_all();
         }
-        Some(pressure)
+        Some(Delivery {
+            pressure,
+            recorded: None,
+        })
     }
 }
 
@@ -184,7 +236,7 @@ mod tests {
         tx.send(frame(2, 10)).unwrap();
         drop(tx);
         let mut batch = Vec::new();
-        let pressure = rx.receive(&mut batch).unwrap();
+        let pressure = rx.receive(&mut batch).unwrap().pressure;
         assert_eq!(pressure.high_water, 2 * size_of::<Frame>() + 12);
         assert_eq!(pressure.bytes, 0);
         assert_eq!(batch.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2]);

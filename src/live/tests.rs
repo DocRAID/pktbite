@@ -29,7 +29,8 @@ fn options(output: PathBuf) -> Options {
 fn file_source(dir: &Path, count: u64) -> OpenDevice {
     let path = dir.join("source.pcapng");
     let iface: Arc<str> = Arc::from("loop");
-    let mut w = Recording::create(&path, &[(iface.clone(), 0)], 0, 0).unwrap();
+    let mut w =
+        Recording::with_snaplen(&path, &[(iface.clone(), 0)], 0, 0, 16 * 1024 * 1024).unwrap();
     for i in 1..=count {
         w.write(&Frame {
             ts_ns: i * 1000 + 31,
@@ -139,6 +140,122 @@ fn stalled_consumer_drops_events_not_packets_and_offline_reads_do_not_republish(
         assert_eq!(rx.try_recv().unwrap().frame_id, i);
     }
     assert!(rx.try_recv().is_err() && rx.statistics().is_none());
+}
+
+#[test]
+fn recorder_can_sync_across_rotations_before_analysis_starts_and_replay_in_order() {
+    use crate::model::Direction;
+    for ng in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let output = dir
+            .path()
+            .join(if ng { "active.pcapng" } else { "active.pcap" });
+        let mut opts = options(output.clone());
+        let count = queue::BATCH * 3 + 17;
+        opts.analysis = AnalysisLevel::Deep;
+        opts.capacity = count;
+        opts.rotate_bytes = 3100;
+        let mut inputs = vec![file_source(dir.path(), 0)];
+        if ng {
+            let mut other = file_source(second.path(), 0);
+            other.iface = "other".into();
+            inputs.push(other);
+        }
+        let mut session = Session::from_inputs(opts, inputs, None).unwrap();
+        session.stop().unwrap();
+        let frame = |n: usize| Frame {
+            iface: if ng && n % 2 == 1 {
+                "other".into()
+            } else {
+                "loop".into()
+            },
+            linktype: 0,
+            snaplen: 16 * 1024 * 1024,
+            ts_ns: 1_000_000_000 + n as u64,
+            original_len: 100 + n as u32,
+            direction: if ng {
+                Direction::Inbound
+            } else {
+                Direction::Unknown
+            },
+            data: Arc::from((n as u64).to_be_bytes()),
+            ..Default::default()
+        };
+        let (source, input) = queue::channel(queue::BUDGET);
+        for n in 1..=count {
+            source.send(frame(n)).unwrap();
+        }
+        drop(source);
+        let (send, receive) = queue::channel(queue::BATCH * queue::cost(&frame(1)));
+        let owner = session.idle.as_mut().unwrap();
+        let mut w = owner.recorder.take().unwrap();
+        let playback = w.playback();
+        // Hold the consumer completely idle. Only the first batch fits in RAM.
+        recorder::run(&session.shared, &mut w, input, send, &[], 0);
+        assert_eq!((w.synced(), owner.sequence), (count as u64, 0));
+        assert!(w.files() > 2);
+        owner.drain(receive, Some(playback));
+        owner.recorder = Some(w);
+        session.finish().unwrap();
+        let mut window = Window::default();
+        let status = session.refresh(Some(&mut window));
+        assert!(status.fatal.is_none(), "{:?}", status.fatal);
+        assert_eq!(status.analysis_queue.waits, 0);
+        assert_eq!(
+            status.analysis_queue.deferred as usize,
+            count - queue::BATCH
+        );
+        assert_eq!(status.analyzed, status.synced);
+        for n in 1..=count {
+            let observed = &window.get(n as u64).unwrap().frame;
+            let original = frame(n);
+            assert_eq!(observed.ts_ns, original.ts_ns);
+            assert_eq!(observed.original_len, original.original_len);
+            assert_eq!(observed.data, original.data);
+            assert_eq!(observed.iface, original.iface);
+            assert_eq!(observed.direction, original.direction);
+        }
+    }
+}
+
+#[test]
+fn analysis_disconnection_still_drains_already_acquired_frames_to_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drain.pcapng");
+    let mut session = Session::from_inputs(
+        options(path.clone()),
+        vec![file_source(dir.path(), 0)],
+        None,
+    )
+    .unwrap();
+    session.stop().unwrap();
+    let (tx, input) = queue::channel(queue::BUDGET);
+    let count = 2 * queue::BATCH + 1;
+    for id in 1..=count {
+        tx.send(Frame {
+            iface: "loop".into(),
+            ts_ns: id as u64,
+            original_len: 1,
+            data: Arc::from([id as u8]),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let (output, analysis) = queue::channel(queue::BUDGET);
+    drop(analysis);
+    let w = session.idle.as_mut().unwrap().recorder.as_mut().unwrap();
+    recorder::run(&session.shared, w, input, output, &[], 0);
+    session.finish().unwrap();
+    let status = session.refresh(None);
+    assert!(status.fatal.unwrap().contains("analysis queue closed"));
+    assert_eq!((status.synced, status.analyzed), (count as u64, 0));
+    let mut saved = CaptureReader::new(File::open(path).unwrap()).unwrap();
+    for id in 1..=count {
+        assert_eq!(saved.next_frame().unwrap().unwrap().0.ts_ns, id as u64);
+    }
+    assert!(saved.next_frame().unwrap().is_none());
 }
 
 #[test]

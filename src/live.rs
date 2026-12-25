@@ -8,7 +8,7 @@ use crate::{
     flow::{Analyzer, Snapshot},
     function::{self, CaptureConfig, KernelStats, OpenDevice},
     model::{AnalysisLevel, Frame, Packet},
-    pcap_io::Recording,
+    pcap_io::{Playback, Recording},
     spill::{SpillStats, SpillStore},
 };
 pub use queue::{FrameSender, Pressure};
@@ -183,18 +183,50 @@ impl Ingest {
         drop((removed, previous));
     }
 
-    fn drain(&mut self, rx: queue::Receiver, recording: bool) {
+    fn drain(&mut self, rx: queue::Receiver, mut playback: Option<Playback>) {
         let mut frames = Vec::with_capacity(queue::BATCH);
         let mut packets = Vec::with_capacity(queue::BATCH);
         let mut last_flush = Instant::now();
         let mut last_publish = last_flush;
         let mut dashboard = false;
-        while let Some(pressure) = rx.receive(&mut frames) {
+        let mut recorded = None;
+        let mut pressure = Pressure::default();
+        loop {
+            if recorded.is_none() {
+                let Some(delivery) = rx.receive(&mut frames) else {
+                    break;
+                };
+                pressure = delivery.pressure;
+                recorded = delivery.recorded;
+            }
+            if let Some(span) = &mut recorded {
+                let reader = playback.as_mut().expect("recorded handoff");
+                let mut bytes = 0;
+                while frames.len() < queue::BATCH && bytes < queue::BATCH_BYTES {
+                    match reader.next(span) {
+                        Ok(frame) => {
+                            bytes += queue::cost(&frame);
+                            frames.push(frame);
+                        }
+                        Err(err) => {
+                            self.shared.fail(format!(
+                                "cannot replay recorded packets for analysis: {err}"
+                            ));
+                            self.flush();
+                            return;
+                        }
+                    }
+                    if span.start == span.end {
+                        recorded = None;
+                        break;
+                    }
+                }
+            }
             if self.shared.clear.load(Ordering::Acquire) {
                 self.clear();
             }
             if !frames.is_empty() {
-                self.accept(&mut frames, &mut packets, pressure, recording);
+                self.accept(&mut frames, &mut packets, pressure, playback.is_some());
             }
             if last_flush.elapsed() >= Duration::from_secs(1) {
                 self.flush();
@@ -222,7 +254,7 @@ impl Ingest {
         thread::scope(|scope| {
             let _guard = StopOnDrop(&shared.stop);
             let (tx, rx) = queue::channel(queue::BUDGET);
-            let recording = recorder.is_some();
+            let playback = recorder.as_ref().map(Recording::playback);
             let rx = if let Some(writer) = recorder.as_mut() {
                 let (output, analysis) = queue::channel(queue::BUDGET);
                 let state = &shared;
@@ -263,7 +295,7 @@ impl Ingest {
                 }
             }
             drop(tx);
-            self.drain(rx, recording);
+            self.drain(rx, playback);
         });
         self.recorder = recorder;
         if self.shared.clear.load(Ordering::Acquire) {
@@ -305,7 +337,13 @@ impl Session {
             .path
             .as_deref()
             .map(|path| {
-                Recording::create(path, &links, options.rotate_bytes, options.rotate_seconds)
+                Recording::with_snaplen(
+                    path,
+                    &links,
+                    options.rotate_bytes,
+                    options.rotate_seconds,
+                    options.capture.snaplen as u32,
+                )
             })
             .transpose()?;
         let shared = Arc::new(Shared {

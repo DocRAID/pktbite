@@ -363,6 +363,53 @@ pub(crate) enum ReadStep {
     Eof,
 }
 
+impl<R: Read + io::Seek> CaptureReader<R> {
+    /// Only for our own live recordings, whose fixed header describes all
+    /// interfaces. Parse and validate it before jumping directly to a record.
+    pub(super) fn seek_live(
+        &mut self,
+        interfaces: &[(Arc<str>, u32, u32)],
+        offset: u64,
+    ) -> io::Result<()> {
+        let mismatch = || invalid("live recording interface table changed");
+        match &mut self.format {
+            Format::Pcap(classic) => {
+                let [(name, link, snap)] = interfaces else {
+                    return Err(mismatch());
+                };
+                if (classic.linktype, classic.snap) != (*link, *snap) {
+                    return Err(mismatch());
+                }
+                classic.name = name.clone();
+            }
+            Format::Pcapng(section, names) => {
+                while section.interfaces.len() < interfaces.len() {
+                    if !matches!(section.step(&mut self.input, names)?, ReadStep::Pending(_)) {
+                        return Err(mismatch());
+                    }
+                }
+                for (idb, (name, link, snap)) in section.interfaces.iter().zip(interfaces) {
+                    if idb.name != *name || idb.linktype != *link || idb.snap != *snap {
+                        return Err(mismatch());
+                    }
+                }
+            }
+        }
+        if offset != 0 {
+            if offset < self.input.offset {
+                return Err(invalid("live recording header exceeds the replay position"));
+            }
+            self.input.reader.seek(io::SeekFrom::Start(offset))?;
+            self.input.offset = offset;
+        }
+        Ok(())
+    }
+
+    pub(super) fn position(&self) -> u64 {
+        self.input.offset
+    }
+}
+
 /// Reads one complete packet at a time. Supply a buffered reader for files.
 pub struct CaptureReader<R: Read> {
     input: Input<R>,

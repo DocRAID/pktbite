@@ -1,10 +1,12 @@
 //! Streaming pcap and pcapng I/O. On disk, link types are LINKTYPE values,
 //! never the platform-specific DLT numbers exposed by capture drivers.
 mod reader;
+mod replay;
 mod writer;
 
 pub use reader::CaptureReader;
 pub(crate) use reader::ReadStep;
+pub(crate) use replay::{Playback, Position};
 pub use writer::{create_new, Recording};
 
 use std::io;

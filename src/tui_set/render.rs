@@ -462,7 +462,12 @@ impl App {
                 "Ingested {}    recorder accepted {}    flushed {}    synced {}",
                 s.received, s.accepted, s.written, s.synced
             ));
-            lines.push(format!("Analyzed {} (ordered frames)", s.analyzed));
+            lines.push(format!(
+                "Analyzed {} (ordered frames)    lag {}    deferred to recording {}",
+                s.analyzed,
+                s.received.saturating_sub(s.analyzed),
+                s.analysis_queue.deferred
+            ));
             for (name, queue) in [("Capture", s.capture_queue), ("Analysis", s.analysis_queue)] {
                 if name == "Analysis" && self.recording.is_none() {
                     continue;

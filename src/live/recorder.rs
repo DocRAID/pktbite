@@ -44,9 +44,11 @@ pub(super) fn run(
     let mut flush = checkpoint;
     let mut update = checkpoint;
     let mut pressure = Pressure::default();
-    while let Some(sample) = input.receive(&mut batch) {
-        pressure = sample;
+    let mut connected = true;
+    while let Some(delivery) = input.receive(&mut batch) {
+        pressure = delivery.pressure;
         received += batch.len() as u64;
+        let start = writer.position();
         if !failed {
             for frame in &mut batch {
                 function::annotate_record(frame, local);
@@ -76,10 +78,33 @@ pub(super) fn run(
             publish(received, pressure, writer);
             update = Instant::now();
         }
-        if !batch.is_empty() && output.forward(&mut batch).is_err() {
-            shared.fail("analysis queue closed before capture drained".into());
-            break;
+        if batch.is_empty() {
+            continue;
         }
+        if connected {
+            let queued = match output.forward(&mut batch, failed) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    // Never publish a replay frontier ahead of the OS writer.
+                    // A failed flush leaves the original batch available in RAM.
+                    match writer.flush() {
+                        Ok(()) => output.defer(start..writer.position()),
+                        Err(e) => {
+                            failed = true;
+                            fail(e);
+                            output.forward(&mut batch, true).map(|_| ())
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = queued {
+                shared.fail(format!("analysis queue closed before capture drained: {e}"));
+                connected = false;
+            }
+        }
+        // Even if analysis has failed, continue recording every acquired frame.
+        batch.clear();
     }
     if !failed && writer.count() > writer.synced() {
         if let Err(e) = writer.checkpoint() {
