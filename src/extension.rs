@@ -16,10 +16,10 @@ use std::{net::IpAddr, ops::Range, sync::Arc};
 pub struct PacketMetadata {
     pub id: u64,
     pub timestamp_ns: Option<u64>,
-    pub interface: Arc<str>,
+    pub interface: Option<Arc<str>>,
     pub if_index: Option<u32>,
     pub linktype: u32,
-    pub vlans: VlanStack,
+    pub vlans: Option<VlanStack>,
     pub direction: Direction,
     pub wire_len: u32,
     pub captured_len: usize,
@@ -34,21 +34,29 @@ pub struct PacketMetadata {
 
 impl From<&Packet> for PacketMetadata {
     fn from(p: &Packet) -> Self {
+        Self::project(p, false)
+    }
+}
+
+impl PacketMetadata {
+    /// Identifying metadata requires a separate opt-in from packet counts,
+    /// protocol labels and lengths. Never retain unapproved interface data.
+    pub fn project(p: &Packet, identifiers: bool) -> Self {
         let d = &p.parsed;
         Self {
             id: p.frame.id,
             timestamp_ns: p.frame.timestamp(),
-            interface: p.frame.iface.clone(),
-            if_index: d.if_index,
+            interface: identifiers.then(|| p.frame.iface.clone()),
+            if_index: d.if_index.filter(|_| identifiers),
             linktype: p.frame.linktype,
-            vlans: d.vlans.clone(),
+            vlans: identifiers.then(|| d.vlans.clone()),
             direction: p.frame.direction,
             wire_len: p.frame.original_len,
             captured_len: p.frame.data.len(),
-            src: d.src,
-            dst: d.dst,
-            src_port: d.src_port,
-            dst_port: d.dst_port,
+            src: d.src.filter(|_| identifiers),
+            dst: d.dst.filter(|_| identifiers),
+            src_port: d.src_port.filter(|_| identifiers),
+            dst_port: d.dst_port.filter(|_| identifiers),
             protocol: d.protocol,
             application: d.application,
             session: (p.analysis.session != 0).then_some(p.analysis.session),
@@ -160,6 +168,40 @@ impl SelectedBytes {
 mod tests {
     use super::*;
     use crate::model::Frame;
+
+    #[test]
+    fn network_identifiers_require_explicit_consent_in_addition_to_metadata() {
+        use crate::{flow::Analyzer, model::AnalysisLevel};
+        for identifiers in [false, true] {
+            let (tx, rx) = channel(
+                Interests {
+                    metadata: true,
+                    identifiers,
+                    ..Default::default()
+                },
+                1,
+            );
+            let mut analyzer = Analyzer::with_events(4, AnalysisLevel::Standard, tx);
+            let mut p = Packet::default();
+            p.frame.id = 1;
+            p.frame.iface = "private-net".into();
+            p.parsed.src = Some("192.0.2.1".parse().unwrap());
+            p.parsed.dst = Some("192.0.2.2".parse().unwrap());
+            p.parsed.src_port = Some(5000);
+            p.parsed.dst_port = Some(53);
+            p.parsed.if_index = Some(3);
+            p.parsed.vlans = VlanStack::One(81);
+            analyzer.observe(&mut p);
+            let m = rx.try_recv().unwrap().metadata.unwrap();
+            assert_eq!(m.interface.as_deref(), identifiers.then_some("private-net"));
+            assert_eq!(m.src, identifiers.then_some(p.parsed.src.unwrap()));
+            assert_eq!(m.dst, identifiers.then_some(p.parsed.dst.unwrap()));
+            assert_eq!(m.src_port, identifiers.then_some(5000));
+            assert_eq!(m.dst_port, identifiers.then_some(53));
+            assert_eq!(m.if_index, identifiers.then_some(3));
+            assert_eq!(m.vlans, identifiers.then_some(VlanStack::One(81)));
+        }
+    }
 
     #[test]
     fn summaries_do_not_keep_capture_memory_and_raw_selection_never_expands() {

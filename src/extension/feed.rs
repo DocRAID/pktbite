@@ -13,6 +13,9 @@ use std::sync::{
 #[derive(Clone, Copy, Default)]
 pub struct Interests {
     pub metadata: bool,
+    /// Include network addresses, ports, VLANs and interface identities
+    /// in requested metadata only after the operator has approved them.
+    pub identifiers: bool,
     pub protocols: bool,
     pub sessions: bool,
     pub findings: bool,
@@ -219,7 +222,9 @@ impl Publisher {
             generation: self.generation,
             missed_before: self.missed,
             frame_id: p.frame.id,
-            metadata: i.metadata.then(|| p.into()),
+            metadata: i
+                .metadata
+                .then(|| PacketMetadata::project(p, i.identifiers)),
             protocol: i.protocols.then(|| p.into()),
             session: activity.map(|a| SessionSummary {
                 id: p.analysis.session,
