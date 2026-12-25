@@ -331,6 +331,9 @@ impl App {
     }
 
     fn list(&mut self, f: &mut Frame, area: Rect) -> io::Result<()> {
+        if let Store::Offline(file) = &mut self.store {
+            file.pin_selection(self.view.selected())?;
+        }
         let mut table_area = area;
         let mut preview = None;
         if self.profile.preview() && !self.view.is_empty() {

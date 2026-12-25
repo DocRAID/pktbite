@@ -224,9 +224,16 @@ struct Cache {
     entries: HashMap<u64, Arc<Packet>>,
     order: VecDeque<u64>,
     bytes: usize,
+    selected: Option<Arc<Packet>>,
 }
 
 impl Cache {
+    fn get(&self, id: u64) -> Option<&Arc<Packet>> {
+        self.selected
+            .as_ref()
+            .filter(|p| p.frame.id == id)
+            .or_else(|| self.entries.get(&id))
+    }
     fn insert(&mut self, p: Arc<Packet>) {
         let bytes = p.retained_bytes();
         if bytes > CACHE_BYTES {
@@ -449,8 +456,20 @@ impl Offline {
         Ok(p)
     }
 
+    /// Pin only the selected frame outside the ordinary FIFO. Rendering the
+    /// rest of the viewport must not evict it before Preview or Detail reads it.
+    pub fn pin_selection(&mut self, id: Option<u64>) -> io::Result<()> {
+        if self.cache.selected.as_ref().map(|p| p.frame.id) != id {
+            self.cache.selected = None;
+            if let Some(id) = id {
+                self.cache.selected = Some(self.packet(id)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn packet(&mut self, id: u64) -> io::Result<Arc<Packet>> {
-        if let Some(p) = self.cache.entries.get(&id) {
+        if let Some(p) = self.cache.get(id) {
             return Ok(p.clone());
         }
         let loc = self.index.location(id)?;
@@ -468,7 +487,7 @@ impl Offline {
         limit: usize,
         scratch: &'a mut Vec<u8>,
     ) -> io::Result<(&'a [u8], usize)> {
-        if let Some(p) = self.cache.entries.get(&id) {
+        if let Some(p) = self.cache.get(id) {
             let data = &p.frame.data;
             return Ok((&data[offset..data.len().min(offset + limit)], data.len()));
         }
@@ -492,7 +511,7 @@ impl Offline {
     ) -> io::Result<()> {
         let loc = self.index.location(id)?;
         if session.is_none_or(|s| s == loc.analysis.session) {
-            if let Some(p) = self.cache.entries.get(&id) {
+            if let Some(p) = self.cache.get(id) {
                 f(p)?;
             } else {
                 f(&self.read(id, loc)?)?;
@@ -666,6 +685,44 @@ mod tests {
             assert!(saved.next_frame().unwrap().is_none());
             assert_eq!(fs::read(source).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn selected_oversize_packet_is_shared_across_rows_preview_and_visitors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("oversize.pcapng");
+        let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+        let frame = Frame {
+            original_len: CACHE_BYTES as u32 + 1,
+            data: vec![7; CACHE_BYTES + 1].into(),
+            linktype: 1,
+            iface: "wide".into(),
+            ..Frame::default()
+        };
+        w.write(&frame).unwrap();
+        w.write(&frame).unwrap();
+        w.finish().unwrap();
+        drop((frame, w));
+        let mut file = Offline::open(&path, vec![], AnalysisLevel::Capture).unwrap();
+        while file.loading() {
+            file.step(|_| {}).unwrap();
+        }
+        file.pin_selection(Some(1)).unwrap();
+        let selected = file.packet(1).unwrap();
+        assert_eq!(file.packet(2).unwrap().frame.id, 2);
+        assert!(Arc::ptr_eq(&selected, &file.packet(1).unwrap()));
+        file.visit(1, None, |p| {
+            assert!(Arc::ptr_eq(&p.frame.data, &selected.frame.data));
+            Ok(())
+        })
+        .unwrap();
+        let mut scratch = Vec::new();
+        let (data, _) = file.raw_piece(1, CACHE_BYTES, 1, &mut scratch).unwrap();
+        assert_eq!(data.as_ptr(), selected.frame.data[CACHE_BYTES..].as_ptr());
+        let old = Arc::downgrade(&selected);
+        drop(selected);
+        file.pin_selection(Some(2)).unwrap();
+        assert!(old.upgrade().is_none());
     }
 
     #[test]
