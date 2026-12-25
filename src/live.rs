@@ -519,6 +519,15 @@ impl Session {
             }
         }
         owner.publish(false);
+        let stats = self
+            .shared
+            .published
+            .lock()
+            .expect("capture publication")
+            .status
+            .stats
+            .clone();
+        owner.analyzer.finish_events(Some(&stats));
         Ok(owner.spill.take())
     }
 }

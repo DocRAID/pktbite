@@ -443,7 +443,10 @@ impl Flow {
         // A late duplicate must not consume a newer question that reused the
         // transaction ID. Questionless traffic only matches its own cohort.
         let index = self.queries.iter().position(|q| {
-            q.id == d.id && q.side == sender && q.opcode == d.opcode && q.question_key == d.question_key
+            q.id == d.id
+                && q.side == sender
+                && q.opcode == d.opcode
+                && q.question_key == d.question_key
         });
         // An untimed reply consumes the outstanding query. An untimed retry
         // also invalidates it; neither establishes a new timing reference.
@@ -489,6 +492,12 @@ pub struct Analyzer {
     findings: VecDeque<Finding>,
     seconds: [Bin; HISTORY],
     slices: [Bin; RATE_SLICES],
+}
+
+impl Drop for Analyzer {
+    fn drop(&mut self) {
+        self.finish_events(None);
+    }
 }
 
 impl Analyzer {
@@ -612,7 +621,8 @@ impl Analyzer {
         let mut session = None;
         if let Some((flow, side, traffic, prior_findings)) = current {
             let findings = prior_findings + u64::from(warning);
-            flow.activity.add(p, traffic, side == 0, side == 1, findings);
+            flow.activity
+                .add(p, traffic, side == 0, side == 1, findings);
             if p.analysis.session != 0 && self.events.as_ref().is_some_and(Publisher::sessions) {
                 let activity = flow.session_activity.get_or_insert_with(Box::default);
                 activity.add(p, traffic, side == 0, side == 1, findings);
@@ -631,6 +641,19 @@ impl Analyzer {
                 b.add(p, frame, false, true, u64::from(warning));
             }
         }
+    }
+
+    pub(crate) fn finish_events(&mut self, snapshot: Option<&Snapshot>) {
+        let Some(feed) = self.events.take() else {
+            return;
+        };
+        if feed.statistics() && !feed.closed() {
+            match snapshot {
+                Some(s) => feed.finish(s),
+                None => feed.finish(&self.snapshot(0, 0)),
+            }
+        }
+        // Dropping the sole publisher disconnects only after the final sample.
     }
 
     pub(crate) fn publish_progress(&self) {

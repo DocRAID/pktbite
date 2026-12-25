@@ -427,7 +427,11 @@ impl Offline {
                 break;
             }
         }
-        self.analyzer.publish_progress();
+        if self.input.is_none() {
+            self.analyzer.finish_events(None);
+        } else {
+            self.analyzer.publish_progress();
+        }
         Ok(())
     }
 

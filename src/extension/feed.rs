@@ -6,7 +6,7 @@ use crate::{
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, Receiver, SyncSender, TryRecvError},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 /// All categories are opt-in. Raw bytes are deliberately not a category.
@@ -33,6 +33,9 @@ struct Shared {
     dropped: AtomicU64,
     closed: AtomicBool,
     latest: Mutex<Option<Statistics>>,
+    // Written once before disconnect. Never contend with a subscriber that
+    // happens to be copying a periodic sample during final publication.
+    final_stats: OnceLock<Statistics>,
 }
 
 pub struct Publisher {
@@ -77,7 +80,11 @@ impl Subscription {
 
     /// Latest published aggregate, independent of event-queue pressure.
     pub fn statistics(&self) -> Option<Statistics> {
-        *self.shared.latest.lock().unwrap()
+        self.shared
+            .final_stats
+            .get()
+            .copied()
+            .or_else(|| *self.shared.latest.lock().unwrap())
     }
 }
 
@@ -97,6 +104,10 @@ impl Publisher {
     }
     pub(crate) fn statistics(&self) -> bool {
         self.interests.statistics
+    }
+
+    pub(crate) fn finish(&self, s: &Snapshot) {
+        let _ = self.shared.final_stats.set(s.into());
     }
 
     pub(crate) fn snapshot(&self, s: &Snapshot) {
@@ -134,5 +145,53 @@ impl Publisher {
             self.shared.queued.fetch_sub(1, Ordering::Release);
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        flow::Analyzer,
+        model::{AnalysisLevel, Frame},
+    };
+
+    #[test]
+    fn last_statistics_survive_contention_queue_pressure_and_disconnect() {
+        let (tx, rx) = channel(
+            Interests {
+                metadata: true,
+                statistics: true,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut analyzer = Analyzer::with_events(4, AnalysisLevel::Capture, tx);
+        analyzer.process(
+            Frame {
+                id: 1,
+                original_len: 45,
+                ..Default::default()
+            },
+            &[],
+        );
+        analyzer.snapshot(0, 0);
+        let reading = rx.shared.latest.lock().unwrap();
+        assert_eq!(reading.as_ref().unwrap().total.packets, 1);
+        analyzer.process(
+            Frame {
+                id: 2,
+                original_len: 65,
+                ..Default::default()
+            },
+            &[],
+        );
+        analyzer.snapshot(0, 0);
+        drop(analyzer);
+        drop(reading);
+        assert_eq!(rx.try_recv().unwrap().frame_id, 1);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        let total = rx.statistics().unwrap().total;
+        assert_eq!((total.packets, total.bytes, rx.dropped()), (2, 110, 1));
     }
 }

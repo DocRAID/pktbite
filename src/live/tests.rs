@@ -139,7 +139,11 @@ fn stalled_consumer_drops_events_not_packets_and_offline_reads_do_not_republish(
     for i in 1..=257 {
         assert_eq!(rx.try_recv().unwrap().frame_id, i);
     }
-    assert!(rx.try_recv().is_err() && rx.statistics().is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(rx.statistics().is_none());
 }
 
 #[test]
