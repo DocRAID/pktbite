@@ -154,7 +154,6 @@ type Identity = (Arc<str>, u32);
 struct Interfaces {
     list: Vec<(Arc<str>, u32, u32)>, // name, LINKTYPE, snapshot length
     indices: HashMap<Identity, u32>,
-    name_bytes: usize,
 }
 
 impl Interfaces {
@@ -171,7 +170,6 @@ impl Interfaces {
         ng: bool,
         name: &str,
         linktype: u32,
-        new_section: bool,
         prepend: Option<&SourceInterface>,
     ) -> io::Result<()> {
         if !ng && !self.list.is_empty() {
@@ -180,17 +178,11 @@ impl Interfaces {
         if linktype > u16::MAX as u32 || prepend.is_some_and(|idb| idb.linktype > u16::MAX as u32) {
             return Err(bad_input("LINKTYPE does not fit the 16-bit capture field"));
         }
-        // A leading IDB is only added to an empty section.
         if ng
             && (name.len() > u16::MAX as usize
-                || prepend.is_some_and(|idb| idb.name.len() > u16::MAX as usize)
-                || (!new_section
-                    && (self.list.len() >= MAX_INTERFACES
-                        || self.name_bytes + name.len() > MAX_NAME_BYTES)))
+                || prepend.is_some_and(|idb| idb.name.len() > u16::MAX as usize))
         {
-            return Err(bad_input(
-                "pcapng interface metadata exceeds the format or safety limits",
-            ));
+            return Err(bad_input("pcapng interface name exceeds the option length"));
         }
         Ok(())
     }
@@ -198,15 +190,87 @@ impl Interfaces {
     fn clear(&mut self) {
         self.list.clear();
         self.indices.clear();
-        self.name_bytes = 0;
     }
 
     fn add(&mut self, name: &Arc<str>, linktype: u32, snap: u32) -> u32 {
         let index = self.list.len() as u32;
-        self.name_bytes += name.len();
         self.list.push((name.clone(), linktype, snap));
         self.indices.insert((name.clone(), linktype), index);
         index
+    }
+}
+
+// Unlike IDB indices, the reader's unique names span every section in a file.
+// Keep the last suffix per base so repeated names don't rescan earlier IDs.
+#[derive(Default)]
+struct FileNames {
+    suffixes: HashMap<Arc<str>, u32>,
+    bytes: usize,
+}
+
+struct ResolvedName {
+    name: Arc<str>,
+    advance: Option<(Arc<str>, u32)>,
+}
+
+impl FileNames {
+    fn resolve(&self, raw: &Arc<str>, index: usize, pending: Option<&Arc<str>>) -> ResolvedName {
+        let trimmed = raw.trim_end_matches('\0');
+        let base: Arc<str> = if trimmed.is_empty() {
+            format!("if{index}").into()
+        } else if trimmed.len() == raw.len() {
+            raw.clone()
+        } else {
+            trimmed.into()
+        };
+        let mut suffix = match self.suffixes.get(&base) {
+            Some(&n) => n,
+            None if pending == Some(&base) => 1,
+            None => {
+                return ResolvedName {
+                    name: base,
+                    advance: None,
+                }
+            }
+        };
+        loop {
+            suffix += 1;
+            let name: Arc<str> = format!("{base}#{suffix}").into();
+            if pending != Some(&name) && !self.suffixes.contains_key(&name) {
+                return ResolvedName {
+                    name,
+                    advance: Some((base, suffix)),
+                };
+            }
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        index: usize,
+        name: &Arc<str>,
+        prepend: Option<&SourceInterface>,
+    ) -> io::Result<()> {
+        let extra = usize::from(prepend.is_some());
+        if self.suffixes.len() + extra >= MAX_INTERFACES {
+            return Err(bad_input("pcapng interface count exceeds the safety limit"));
+        }
+        // Resolve both IDBs before committing either. An invalid packet must
+        // leave the recording usable, including its next available suffix.
+        let first = prepend.map(|idb| self.resolve(&idb.name, 0, None));
+        let packet = self.resolve(name, index + extra, first.as_ref().map(|idb| &idb.name));
+        let bytes = self.bytes + first.as_ref().map_or(0, |idb| idb.name.len()) + packet.name.len();
+        if bytes > MAX_NAME_BYTES {
+            return Err(bad_input("pcapng interface names exceed the safety limit"));
+        }
+        self.bytes = bytes;
+        for idb in first.into_iter().chain([packet]) {
+            if let Some((base, suffix)) = idb.advance {
+                *self.suffixes.get_mut(&base).unwrap() = suffix;
+            }
+            self.suffixes.insert(idb.name, 1);
+        }
+        Ok(())
     }
 }
 
@@ -262,6 +326,7 @@ pub struct Recording {
     path: PathBuf,
     ng: bool,
     interfaces: Interfaces,
+    names: FileNames,
     rotate_bytes: u64,
     rotate_seconds: u64,
     segment: Segment,
@@ -296,9 +361,13 @@ impl Recording {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pcapng"));
         let mut table = Interfaces::default();
+        let mut names = FileNames::default();
         for (name, link) in interfaces {
             if table.index(name, *link).is_none() {
-                table.validate_new(ng, name, *link, false, None)?;
+                table.validate_new(ng, name, *link, None)?;
+                if ng {
+                    names.reserve(table.list.len(), name, None)?;
+                }
                 table.add(
                     name,
                     *link,
@@ -315,6 +384,7 @@ impl Recording {
             path: path.to_owned(),
             ng,
             interfaces: table,
+            names,
             rotate_bytes,
             rotate_seconds,
             segment,
@@ -418,13 +488,8 @@ impl Recording {
         let prepend =
             first.filter(|_| !primary && (new_section || self.interfaces.list.is_empty()));
         let header = if index.is_none() {
-            self.interfaces.validate_new(
-                self.ng,
-                &frame.iface,
-                frame.linktype,
-                new_section,
-                prepend,
-            )?;
+            self.interfaces
+                .validate_new(self.ng, &frame.iface, frame.linktype, prepend)?;
             interface_size(self.ng, &frame.iface)
                 + prepend.map_or(0, |idb| interface_size(true, &idb.name))
                 + if new_section { SECTION_SIZE } else { 0 }
@@ -443,12 +508,38 @@ impl Recording {
                 .is_some_and(|(start, now)| {
                     now.saturating_sub(start) / SECOND >= self.rotate_seconds
                 });
+        let rotate = size_limit || time_limit;
+        if self.ng && (rotate || index.is_none()) {
+            let current = if new_section {
+                &[][..]
+            } else {
+                self.interfaces.list.as_slice()
+            };
+            // Rotation repeats only the active section. If that was the
+            // entire file, its resolved names can be reused unchanged.
+            let mut rotated = None;
+            if rotate && current.len() != self.names.suffixes.len() {
+                let names = rotated.insert(FileNames::default());
+                for (i, (name, _, _)) in current.iter().enumerate() {
+                    names.reserve(i, name, None)?;
+                }
+            }
+            if index.is_none() {
+                rotated.as_mut().unwrap_or(&mut self.names).reserve(
+                    current.len(),
+                    &frame.iface,
+                    prepend,
+                )?;
+            }
+            if let Some(names) = rotated {
+                self.names = names;
+            }
+        }
         if new_section {
             self.interfaces.clear();
         }
         // Rotation already emits a section header. Reuse it rather than
         // repeating the previous section's incompatible interface table.
-        let rotate = size_limit || time_limit;
         if rotate {
             self.rotate().inspect_err(|_| self.failed = true)?;
         }

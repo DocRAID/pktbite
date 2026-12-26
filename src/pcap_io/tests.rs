@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Direction, Frame};
+use crate::model::{Direction, Frame, SourceInterface};
 use std::{
     fs,
     io::{BufReader, Cursor, Read, Seek, SeekFrom},
@@ -476,6 +476,113 @@ fn source_sections_stay_distinct_and_rotation_repeats_the_original_first_idb() {
     let mut reader = CaptureReader::new(fs::File::open(classic).unwrap()).unwrap();
     let packet = next(&mut reader).0;
     assert_eq!((packet.linktype, packet.data.len()), (101, 47));
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn interface_count_includes_predeclared_and_implicit_idbs_across_sections() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("interfaces.pcapng");
+    let name: Arc<str> = "eth".into();
+    let table: Vec<_> = (0..(MAX_INTERFACES - 1) as u32)
+        .map(|link| (name.clone(), link))
+        .collect();
+    let mut out = Recording::create(&path, &table, 0, 0).unwrap();
+    drop(table);
+
+    // Only one slot remains, but exporting this EPB needs IDB 0 as well.
+    let mut later = frame("other", 101, 0, Direction::Unknown);
+    later.first_iface = Some(Arc::new(SourceInterface {
+        name,
+        linktype: 1,
+        snaplen: 3,
+    }));
+    let before = out.bytes();
+    assert_eq!(
+        out.write(&later).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(out.bytes(), before);
+
+    let mut simple = frame("eth", 1, 0, Direction::Unknown);
+    simple.timestamp_missing = true;
+    simple.snaplen = 3;
+    simple.first_iface = later.first_iface.clone();
+    out.write(&simple).unwrap();
+    let full = out.bytes();
+    assert!(out.write(&later).is_err());
+    later.first_iface = None;
+    later.timestamp_missing = true;
+    assert!(out.write(&later).is_err());
+    assert_eq!((out.count(), out.bytes()), (1, full));
+    out.write(&simple).unwrap();
+    out.finish().unwrap();
+    drop(out);
+
+    let mut reader = CaptureReader::new(BufReader::new(fs::File::open(path).unwrap())).unwrap();
+    let expected = format!("eth#{MAX_INTERFACES}");
+    for _ in 0..2 {
+        let packet = next(&mut reader).0;
+        assert_eq!(&*packet.iface, expected);
+        assert_eq!(packet.timestamp(), None);
+    }
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn name_budget_uses_reopened_suffixes_and_resets_only_on_file_rotation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("names.pcapng");
+    // Leave ten bytes. The next two occurrences of if0 will need five
+    // and six bytes, even when both IDBs belong to the very same packet.
+    let width = u16::MAX as usize;
+    let mut table: Vec<(Arc<str>, u32)> = (0..MAX_NAME_BYTES / width)
+        .map(|i| (format!("{i:0width$}").into(), 1))
+        .collect();
+    table.push(("if0".into(), 1));
+    table.extend((2..=8).map(|i| (format!("if0#{i}").into(), 1)));
+    let used: usize = table.iter().map(|(name, _)| name.len()).sum();
+    table.push(("x".repeat(MAX_NAME_BYTES - used - 10).into(), 1));
+    let n = table.len();
+    table.extend([("if0".into(), 2), ("if0".into(), 3)]);
+    assert!(Recording::create(&path, &table, 0, 0).is_err());
+    assert!(!path.exists());
+    table.truncate(n);
+
+    let mut out = Recording::create(&path, &table, 0, 1).unwrap();
+    drop(table);
+    out.write(&frame("if0", 1, 0, Direction::Unknown)).unwrap();
+    let before = out.bytes();
+    // Rotating now would repeat the whole table, not free up any bytes.
+    let next_part = frame("elevenbytes", 1, SECOND, Direction::Unknown);
+    assert!(out.write(&next_part).is_err());
+    let mut packet = frame("if0", 101, 0, Direction::Unknown);
+    packet.first_iface = Some(Arc::new(SourceInterface {
+        name: "\0".into(), // trimmed to empty, then named if0 in the new section
+        linktype: 1,
+        snaplen: 3,
+    }));
+    assert!(out.write(&packet).is_err());
+    assert_eq!((out.files(), out.bytes(), out.count()), (1, before, 1));
+
+    packet.iface = "other".into();
+    out.write(&packet).unwrap(); // if0#9 + other fits exactly
+    assert!(out.write(&frame("x", 1, 0, Direction::Unknown)).is_err());
+    out.write(&next_part).unwrap(); // only the new section's two IDBs repeat
+    out.finish().unwrap();
+    assert_eq!((out.files(), out.count()), (2, 3));
+
+    let mut reader = CaptureReader::new(BufReader::new(fs::File::open(path).unwrap())).unwrap();
+    assert_eq!(&*next(&mut reader).0.iface, "if0");
+    let last = next(&mut reader).0;
+    assert_eq!(&*last.first_iface.unwrap().name, "if0#9");
+    assert_eq!(&*last.iface, "other");
+    assert!(reader.next_frame().unwrap().is_none());
+    let second = dir.path().join("names.0002.pcapng");
+    let mut reader = CaptureReader::new(fs::File::open(second).unwrap()).unwrap();
+    let rotated = next(&mut reader).0;
+    assert_eq!(&*rotated.first_iface.unwrap().name, "if0");
+    assert_eq!(rotated.iface, next_part.iface);
     assert!(reader.next_frame().unwrap().is_none());
 }
 
