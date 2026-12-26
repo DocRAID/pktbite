@@ -82,21 +82,23 @@ pub(super) fn run(
             continue;
         }
         if connected {
-            let queued = match output.forward(&mut batch, failed) {
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    // Never publish a replay frontier ahead of the OS writer.
+            let queued = if failed {
+                output.forward(&mut batch)
+            } else {
+                output.try_forward(&mut batch).and_then(|sent| {
+                    if sent {
+                        return Ok(());
+                    }
                     // A failed flush leaves the original batch available in RAM.
                     match writer.flush() {
                         Ok(()) => output.defer(start..writer.position()),
                         Err(e) => {
                             failed = true;
                             fail(e);
-                            output.forward(&mut batch, true).map(|_| ())
+                            output.forward(&mut batch)
                         }
                     }
-                }
-                Err(e) => Err(e),
+                })
             };
             if let Err(e) = queued {
                 shared.fail(format!("analysis queue closed before capture drained: {e}"));

@@ -96,10 +96,16 @@ impl FrameSender {
             .map(|_| ())
     }
 
-    /// The recorder is the analysis queue's sole producer. On pressure retain
-    /// the whole batch until it is either flushed or explicitly sent in RAM.
-    pub(super) fn forward(&self, frames: &mut Vec<Frame>, wait: bool) -> std::io::Result<bool> {
-        self.enqueue(frames.iter().map(cost).sum(), wait, || frames.drain(..))
+    /// Capture pumps and unrecorded batches must wait for space: no other
+    /// copy of these bytes is available to the consumer.
+    pub(crate) fn forward(&self, frames: &mut Vec<Frame>) -> std::io::Result<()> {
+        self.enqueue(frames.iter().map(cost).sum(), true, || frames.drain(..))
+            .map(|_| ())
+    }
+
+    /// On pressure retain the whole batch until its replay range is flushed.
+    pub(super) fn try_forward(&self, frames: &mut Vec<Frame>) -> std::io::Result<bool> {
+        self.enqueue(frames.iter().map(cost).sum(), false, || frames.drain(..))
     }
 
     pub(super) fn defer(&self, range: Range<Position>) -> std::io::Result<()> {
