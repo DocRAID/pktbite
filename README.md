@@ -62,7 +62,7 @@ Choose `--analysis` for live capture, offline navigation or batch export. Openin
 | `F` or `Ctrl+F`, `n` / `N` | Search the view; next / previous match, wrapping once |
 | `m` or `Space`, `M` | Mark a packet; toggle marked-only view |
 | `a` or `Tab`, `t` | Open the overview or conversations |
-| `K` | View analysis level, driver and interface drops, queue occupancy, high-water marks, waits and storage counters |
+| `K` | Inspect analysis lag, deferred frames, kernel and interface drops, queue pressure and storage counters |
 | `s` | Follow the selected TCP or UDP session |
 | `y` | Copy the packet summary and captured hex bytes |
 | `p` | Freeze / resume the view. Live capture and recording **continue**. Offline indexing pauses |
@@ -72,9 +72,11 @@ Choose `--analysis` for live capture, offline navigation or batch export. Openin
 | `C`, `R`, `P` | Change columns, add a color rule, save a new profile |
 | `←` / `→`, `T` | Scroll packet columns; cycle UTC, epoch and relative time |
 | `Esc` | Cancel input or an operation; go back; clear conversation focus or marked-only mode |
-| `?` / `F1`, `q`, `Ctrl+C` | Help, quit from the list, quit from any pane |
+| `?` / `F1`, `q`, `Ctrl+C` | Help; `q` goes back from a pane or quits from the list; `Ctrl+C` quits from any pane |
 
-Packet numbers do not change when a filter is applied or the live window rolls over. An expired selection is reported instead of silently reusing its old row. Detail, stream, input and export operations hold the displayed window steady. On resume, a live selection may have expired. Marks follow packet IDs and expire with the live window.
+Packet actions target the last highlighted packet, even while filtering or following live traffic. A new filter keeps the original selection if it still matches. An expired selection is reported instead of silently reusing its row. Detail, stream, input and export operations hold the displayed window steady. On resume, a live selection may have expired. Marks follow packet IDs and expire with the live window.
+
+The live header shows kernel and interface drops separately. They can overlap; do not add them together. `?` indicates unavailable drop statistics. `Esc` cancels a job. During stream reconstruction, `q` from packet details goes back without stopping capture.
 
 ### Packet details
 
@@ -90,7 +92,11 @@ Overall and per-interface rates use a sliding second of wire traffic, in packets
 
 Direction uses capture metadata, cooked link headers or known local IP addresses. Pass `--local-ip` repeatedly for offline files or extra local addresses. Traffic without enough evidence stays `unknown`. Driver counters vary by platform; unavailable counters are not evidence of zero loss. Window evictions and driver drops are reported separately.
 
-TCP retransmission, out-of-order, duplicate ACK, zero-window and ACK RTT observations are estimates from the packets seen. DNS response times require a matching query. Packet loss, missing directions, offload and mid-session captures affect these estimates. Session tracking and rankings are bounded; the dashboard is not a complete historical flow database.
+TCP retransmission, out-of-order, duplicate ACK, zero-window and ACK RTT observations are estimates from the packets seen. A repeated opening SYN does not by itself start a new session. A short capture can still supply sequence numbers and connection flags, but cannot establish missing payload lengths. Follow Stream excludes probes before the SYN data boundary.
+
+DNS timing matches the request direction, transaction ID, opcode and ordered questions (case-insensitive names, types and classes). A message without questions can match only another questionless message. Retries, missing timestamps and ambiguous or expired queries do not produce latency samples. In a packet with multiple messages, `dns_time` and the scalar DNS export columns use the first measured reply when available. `dns_messages` preserves the individual results.
+
+Packet loss, missing directions, offload and mid-session captures affect these estimates. Session tracking and rankings are bounded; the dashboard is not a complete historical flow database.
 
 ### Follow Stream
 
@@ -140,11 +146,13 @@ Use `name:width` (3–256 cells) to override a width. Clipped values end in `…
 
 - `-w` / `--write` records accepted live packets to a **new** file. Use `.pcapng` for multiple interfaces, interface names and direction metadata. Classic pcap represents only one interface/link type. Files are never opened for overwrite. Capture or recording failure is reported; a failed writer is not silently restarted.
 - `--rotate-bytes` and `--rotate-seconds` apply to `--write`. The first limit reached starts the next file on a whole-packet boundary, using packet timestamps. `trace.pcapng` is followed by `trace.0002.pcapng`, `trace.0003.pcapng`, etc. A single large packet can exceed the size threshold. Rotation does not delete older recordings.
-- With `-w` the recorder receives frames in capture queue order before analysis. Each queue is limited to 32 MiB. A sustained bottleneck can still cause driver drops. Accepted, flushed and synced counts are distinct: only synced packets have passed a file synchronization checkpoint. Stop drains acquired packets; clearing the live window does not truncate the file or reuse packet IDs.
+- With `-w`, recording precedes analysis. If the 32 MiB analysis queue fills, analysis catches up from flushed records in order, including across rotations. `K` shows the current lag and how many frames were deferred. Do not move, edit or delete the active recording or its rotated parts until analysis drains. A read failure stops capture with an error; the recorder still drains frames already acquired. A slow disk or a full capture queue can still cause driver drops.
+- Accepted, flushed and synced counts are distinct: only synced packets have passed a file synchronization checkpoint. Stop drains acquired packets; clearing the live window does not truncate the file or reuse packet IDs.
 - The live window defaults to 10,000 packets (`--buffer-size`, maximum 1,000,000) with a 256 MiB budget for captured bytes, reassembled datagrams and variable analysis data. This is not a process memory limit. `--snaplen` defaults to 262,144 bytes and `--kernel-buffer` to 4 MiB per interface. `--promisc` is opt-in.
 - By default, evictions spill to a private directory under the system temporary directory. `--spill-dir DIR` changes the parent; `--no-spill` disables this without disabling `--write`. Spill is rolling storage, **not a lossless archive**. It uses roughly 8 MiB segments, budgets up to 10% of the volume and prunes oldest segments under space pressure. The UI reports retained, pruned and discarded counts.
-- On exit, back up retained segments plus the live window into a new directory (`merged.pcapng`), save just the window to a new pcapng file, or explicitly discard it. A failed backup leaves the originals available for retry. If the terminal is lost and recording is unconfirmed, Pktbite attempts to preserve the window as `tail.pcapng` in private spill storage. `--no-spill` forbids automatic recovery; without an interactive save or complete `--write` recording those packets can be lost.
-- Offline files are read sequentially in short indexing steps. Packet bytes are read on demand, and large indexes use temporary disk pages. The live ring limit does not discard earlier packets from an offline file. Do not modify the capture while it is open. Input records above 16 MiB are rejected; a truncated record reports its frame and read offset.
+- On exit, back up retained segments plus the live window into a new directory (`merged.pcapng`), save just the window to a new pcapng file, or explicitly discard it. A failed backup leaves the originals available for retry. On terminal loss, an interrupted worker or an external shutdown request, Pktbite attempts to save an unconfirmed window as `tail.pcapng` in private spill storage before printing exit statistics. Unix handles HUP, INT, TERM and QUIT. Windows console close is best effort within the OS deadline. Forced termination and power failure cannot guarantee recovery. `--no-spill` forbids automatic recovery; without an interactive save or complete `--write` recording those packets can be lost.
+- Offline files are indexed in short steps, including large pcapng metadata blocks. Packet bytes are read on demand, and large indexes use temporary disk pages. The selected frame can remain in memory outside the normal preview cache. The live window limit does not discard earlier offline packets. Do not modify a capture while it is open. Input records above 16 MiB are rejected.
+- If a malformed or truncated record follows valid packets, the viewer displays `PARTIAL` and the read error. Use `e` to save matching packets from the intact prefix to a **new** file. No attempt is made to guess where the next valid record begins. A bad first packet or a changed source still fails, and batch `--export` never publishes a partial result. Pcapng round trips retain interface snapshot lengths and the implicit interface of untimed simple packets.
 - JSON is an array and CSV includes a header. Both include analysis fields rather than raw payload, including `vlan_stack`, `interface_index`, `dns_messages`, checksum status and reassembly origin frame numbers. The DNS list is JSON-encoded in CSV. Store `timestamp_ns` in a 64-bit integer; untimed records use JSON null or an empty CSV field. Classic pcap cannot preserve a missing timestamp; use pcapng. Raw capture exports contain only selected wire frames, not synthesized packets or automatically added dependencies.
 
 ## Protocol coverage and limits
@@ -155,9 +163,15 @@ IEEE 802.3 length bounds separate LLC/SNAP data from padding. Sessions distingui
 
 Deep mode can complete IPv4 and IPv6 datagrams, length-prefixed TCP DNS/LLMNR, TLS records and handshakes, and HTTP/1 start lines across frames. It tracks up to 128 fragment sets (256 pieces each) and 128 TCP directions (64 KiB of queued out-of-order bytes per direction). Missing data, overlaps, mid-session starts and state eviction can prevent decoding. These are bounded dissectors, not traffic decryption or complete application transcripts.
 
+A completed datagram contributes all of its observed fragment frames and wire lengths to conversation and session totals, with one transport observation. A later incomplete message does not change the reported origin of a completed message. A DNS-over-TCP analysis limit keeps the first 256 decoded messages and reports the limit. Encrypted TLS handshake records remain opaque in packet details.
+
 ## Local analysis consumers
 
-The Rust library offers `extension::channel` with opt-in packet metadata, session activity, protocol results, expert findings and aggregate statistics. Supply the publisher to `Analyzer::with_events`, `Offline::open_with_events` or `Session::start_with_events`. A slow subscriber can lose events; `Subscription::dropped` counts these separately from capture loss. The feed never includes raw packet bytes. Hand off an exact wire range separately with `SelectedBytes::new` or `Detail::selected_bytes`. Metadata may still contain sensitive addresses. Pktbite does not invoke AI services or send data to a remote analyzer.
+The Rust library offers `extension::channel` with opt-in packet metadata, session activity, protocol results, expert findings and aggregate statistics. Supply the publisher to `Analyzer::with_events`, `Offline::open_with_events` or `Session::start_with_events`.
+
+- Events and statistics carry `EVENT_VERSION` and a clear generation. Enable `Interests::resets` and use `Subscription::try_reset()` to receive the latest clear boundary, independent of queue pressure. Multiple clears can coalesce. Events already queued keep their original generation.
+- `Subscription::dropped()` counts missed subscribed events, **not** captured packet loss. `Event::missed_before` reports the count and bounding frame IDs of a gap; `Subscription::trailing_loss()` reports an outstanding gap at disconnect. With statistics enabled, `statistics()` retains the final aggregate even if the event queue was full. Offline feeds end when indexing ends, not when the file view closes.
+- Metadata excludes addresses, ports, VLANs and interface names and indices unless both `metadata` and `identifiers` are explicitly enabled. Only request identifiers with the operator's consent. Raw bytes never enter the feed. Hand off an exact wire range separately with `SelectedBytes::new` or `Detail::selected_bytes`. Pktbite does not invoke AI services or send data to a remote analyzer.
 
 ## License
 
