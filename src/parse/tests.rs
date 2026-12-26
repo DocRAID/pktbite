@@ -527,9 +527,16 @@ fn queued_segments_keep_packet_only_dissections() {
         a.process(stream_syn(port), &[]);
         let queued = a.process(stream_segment(port, 101, 2, bytes), &[]);
         assert_eq!(queued.parsed.application, Some(app));
-        let detail = field(&queued, key);
+        // IPv4 also has an Identification field. Inspect the application
+        // bytes rather than the first similarly named field on any layer.
+        let payload = &queued.parsed.payload;
+        let detail = layers(&queued)
+            .into_iter()
+            .flat_map(|l| l.fields)
+            .find(|f| f.name == key && payload.contains(&f.range.start))
+            .unwrap();
         assert_eq!(detail.value, value);
-        assert!(!detail.range.is_empty());
+        assert!(!detail.range.is_empty() && detail.range.end <= payload.end);
         let gap = a.process(stream_segment(port, 100, 3, &[0]), &[]);
         assert!(gap.parsed.application.is_none());
     }
