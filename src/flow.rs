@@ -594,7 +594,7 @@ impl Analyzer {
             self.counters.problems += u64::from(p.parsed.problem.is_some());
             self.counters.truncated +=
                 u64::from(p.frame.data.len() < p.frame.original_len as usize);
-            if let Some(feed) = &self.events {
+            if let Some(feed) = &mut self.events {
                 feed.packet(p, None, None);
             }
             return;
