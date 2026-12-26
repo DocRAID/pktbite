@@ -7,10 +7,12 @@ use crate::{
     live::MAX_FLOWS,
     model::{AnalysisLevel, Checksum, DnsMeta, Packet},
     pcap_io::{CaptureReader, Recording},
+    source::Source,
     staged::StagedFile,
 };
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     fs::File,
     io::{self, BufReader, BufWriter, Write},
     net::IpAddr,
@@ -148,6 +150,19 @@ pub struct Exporter {
     count: u64,
 }
 
+#[must_use = "dropping a pending export discards the staged file"]
+pub struct PendingExport {
+    staging: StagedFile,
+    count: u64,
+}
+
+impl PendingExport {
+    pub fn publish(self) -> io::Result<u64> {
+        self.staging.publish()?;
+        Ok(self.count)
+    }
+}
+
 impl Exporter {
     pub fn create(path: &Path) -> io::Result<Self> {
         let staging = StagedFile::new(path)?;
@@ -183,9 +198,9 @@ impl Exporter {
             Output::Capture(w) => w.write(&p.frame)?,
             Output::Csv(w) => {
                 let messages = if p.parsed.dns.is_empty() {
-                    String::new()
+                    Cow::Borrowed("[]")
                 } else {
-                    serde_json::to_string(&p.parsed.dns)?
+                    Cow::Owned(serde_json::to_string(&p.parsed.dns)?)
                 };
                 w.serialize(Summary::new(p, p.parsed.vlans.to_string(), messages))?
             }
@@ -201,7 +216,9 @@ impl Exporter {
     pub fn count(&self) -> u64 {
         self.count
     }
-    pub fn finish(self) -> io::Result<u64> {
+
+    /// Flush, synchronize and close the writer without exposing the target.
+    pub fn sync(self) -> io::Result<PendingExport> {
         if self.count == 0 {
             return Err(io::Error::other("no packets matched; no file created"));
         }
@@ -217,8 +234,67 @@ impl Exporter {
                 w.get_ref().sync_all()?;
             }
         }
-        self.staging.publish()?;
-        Ok(self.count)
+        Ok(PendingExport {
+            staging: self.staging,
+            count: self.count,
+        })
+    }
+
+    pub fn finish(self) -> io::Result<u64> {
+        self.sync()?.publish()
+    }
+}
+
+struct BatchInput {
+    file: File,
+    stamp: Option<Source>,
+}
+
+impl BatchInput {
+    fn new(file: File) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
+            };
+
+            // Windows streams need not support file metadata.
+            // SAFETY: file owns this handle for the duration of the query.
+            let kind = unsafe { GetFileType(file.as_raw_handle()) };
+            if matches!(kind, FILE_TYPE_PIPE | FILE_TYPE_CHAR) {
+                return Ok(Self { file, stamp: None });
+            }
+        }
+        let meta = file.metadata()?;
+        let stamp = meta.is_file().then(|| Source::new(&meta));
+        Ok(Self { file, stamp })
+    }
+
+    fn convert(
+        self,
+        output: &Path,
+        filter: &DisplayFilter,
+        local: &[IpAddr],
+        level: AnalysisLevel,
+    ) -> io::Result<u64> {
+        let input = BufReader::with_capacity(256 * 1024, &self.file);
+        let mut reader = CaptureReader::new(input)?;
+        let mut writer = Exporter::create(output)?;
+        let mut analyzer = flow::Analyzer::new(MAX_FLOWS, level);
+        while let Some((frame, _)) = reader.next_frame()? {
+            let p = analyzer.process(frame, local);
+            if filter.matches(&p) {
+                writer.write(&p)?;
+            }
+        }
+        // A truncation between records looks like clean EOF. Check the
+        // original handle after the potentially slow sync, not the path.
+        let pending = writer.sync()?;
+        if let Some(stamp) = self.stamp {
+            stamp.check(&self.file)?;
+        }
+        pending.publish()
     }
 }
 
@@ -232,22 +308,112 @@ pub fn convert(
     level: AnalysisLevel,
 ) -> io::Result<u64> {
     filter.validate_level(level).map_err(io::Error::other)?;
-    let mut reader = CaptureReader::new(BufReader::with_capacity(256 * 1024, File::open(input)?))?;
-    let mut writer = Exporter::create(output)?;
-    let mut analyzer = flow::Analyzer::new(MAX_FLOWS, level);
-    while let Some((frame, _)) = reader.next_frame()? {
-        let p = analyzer.process(frame, local);
-        if filter.matches(&p) {
-            writer.write(&p)?;
-        }
-    }
-    writer.finish()
+    BatchInput::new(File::open(input)?)?.convert(output, filter, local, level)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn two_packets(path: &Path) -> u64 {
+        let mut recording = Recording::create(path, &[], 0, 0).unwrap();
+        let frame = crate::model::Frame {
+            iface: "eth0".into(),
+            linktype: 1,
+            original_len: 1,
+            data: [42].into(),
+            ..Default::default()
+        };
+        recording.write(&frame).unwrap();
+        let boundary = recording.bytes();
+        recording.write(&frame).unwrap();
+        recording.finish().unwrap();
+        boundary
+    }
+
+    fn convert_all(input: BatchInput, output: &Path) -> io::Result<u64> {
+        input.convert(
+            output,
+            &DisplayFilter::default(),
+            &[],
+            AnalysisLevel::Capture,
+        )
+    }
+
+    #[test]
+    fn batch_rejects_boundary_truncation_and_same_size_changes() {
+        for truncate in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("in.pcap");
+            let output = temp.path().join("out.json");
+            let boundary = two_packets(&path);
+            let input = BatchInput::new(File::open(&path).unwrap()).unwrap();
+
+            // Mutate after taking the stamp but before BufReader can read
+            // ahead, so the truncated capture really ends after packet one.
+            let file = File::options().write(true).open(&path).unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            if truncate {
+                file.set_len(boundary).unwrap();
+                file.set_modified(modified).unwrap();
+            } else {
+                let earlier = modified - std::time::Duration::from_secs(86_400);
+                file.set_modified(earlier).unwrap();
+            }
+            drop(file);
+
+            let error = convert_all(input, &output).unwrap_err();
+            assert!(error.to_string().contains("capture changed"));
+            assert!(!output.exists());
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn batch_reads_and_checks_the_open_file_not_its_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("in.pcap");
+        two_packets(&path);
+        let input = BatchInput::new(File::open(&path).unwrap()).unwrap();
+        fs::rename(&path, temp.path().join("moved.pcap")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let output = temp.path().join("out.json");
+        assert_eq!(convert_all(input, &output).unwrap(), 2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn batch_accepts_a_capture_streamed_through_a_pipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("in.pcap");
+        two_packets(&path);
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&fs::read(path).unwrap()).unwrap();
+        drop(writer);
+        #[cfg(unix)]
+        let file = File::from(std::os::fd::OwnedFd::from(reader));
+        #[cfg(windows)]
+        let file = File::from(std::os::windows::io::OwnedHandle::from(reader));
+        let input = BatchInput::new(file).unwrap();
+        let output = temp.path().join("out.json");
+        assert_eq!(convert_all(input, &output).unwrap(), 2);
+    }
+
+    #[test]
+    fn synced_export_can_be_discarded_without_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["out.pcap", "out.csv", "out.json"] {
+            let path = temp.path().join(name);
+            let mut writer = Exporter::create(&path).unwrap();
+            writer.write(&Packet::default()).unwrap();
+            let pending = writer.sync().unwrap();
+            assert!(!path.exists());
+            drop(pending);
+            assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+        }
+    }
+
     #[test]
     fn csv_and_json_preserve_quoting_timing_and_null_values() {
         let temp = tempfile::tempdir().unwrap();
@@ -278,6 +444,7 @@ mod tests {
         assert_eq!(row["info"], p.parsed.info);
         assert_eq!(row["rtt_ns"], "0");
         assert_eq!(row["src"], "2001:db8::1");
+        assert_eq!(row["dns_messages"], "[]");
     }
     #[test]
     fn coalesced_dns_keeps_the_timed_response_and_its_id_together() {
@@ -334,8 +501,9 @@ mod tests {
         assert!(!path.exists());
         let mut writer = Exporter::create(&path).unwrap();
         writer.write(&p).unwrap();
+        let pending = writer.sync().unwrap();
         fs::write(&path, b"important").unwrap();
-        assert!(writer.finish().is_err());
+        assert!(pending.publish().is_err());
         assert_eq!(fs::read(path).unwrap(), b"important");
     }
 }

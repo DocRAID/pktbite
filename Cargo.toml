@@ -27,4 +27,4 @@ signal-hook = "0.3"
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.5"
 pcap = { version = "2.4.0", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Storage_FileSystem"] }

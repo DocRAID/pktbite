@@ -14,6 +14,7 @@ pub mod parse;
 mod pattern;
 pub mod pcap_io;
 pub mod profile;
+mod source;
 pub mod spill;
 pub(crate) mod staged;
 pub mod stream;
