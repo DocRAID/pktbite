@@ -15,6 +15,96 @@ use std::{
 
 const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Original wire frames available for rescue. The recorder can be ahead
+/// of the analyzed window, or cover unsynced frames evicted from its front.
+/// Never splice a gap into Window: its ID lookup requires dense pages.
+#[derive(Default)]
+pub struct Tail {
+    window: Window,
+    emergency: VecDeque<Frame>,
+}
+
+impl From<Window> for Tail {
+    fn from(window: Window) -> Self {
+        Self {
+            window,
+            emergency: VecDeque::new(),
+        }
+    }
+}
+
+impl Tail {
+    pub(crate) fn recover(window: Window, mut emergency: VecDeque<Frame>, retired: u64) -> Self {
+        while emergency.front().is_some_and(|f| f.id <= retired) {
+            emergency.pop_front();
+        }
+        if let Some(first) = emergency.front() {
+            if window.first_id().is_some_and(|id| id <= first.id) {
+                let end = window.last_id().unwrap();
+                while emergency.front().is_some_and(|f| f.id <= end) {
+                    emergency.pop_front();
+                }
+            }
+        }
+        let window = if let (Some(first), Some(id)) = (emergency.front(), window.first_id()) {
+            // Emergency is a dense suffix ending at the last received ID.
+            if first.id < id {
+                Window::default()
+            } else {
+                window
+            }
+        } else {
+            window
+        };
+        Self { window, emergency }
+    }
+
+    pub fn len(&self) -> usize {
+        self.window.len() + self.emergency.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.window.is_empty() && self.emergency.is_empty()
+    }
+
+    pub fn last_id(&self) -> Option<u64> {
+        self.emergency
+            .back()
+            .map(|f| f.id)
+            .or_else(|| self.window.last_id())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Frame> {
+        self.window
+            .iter()
+            .map(|p| &p.frame)
+            .chain(self.emergency.iter())
+    }
+
+    pub(crate) fn gaps(&self, retired: u64, received: u64) -> Vec<std::ops::RangeInclusive<u64>> {
+        let mut covered = retired;
+        let mut gaps = Vec::new();
+        for (first, last) in [
+            (self.window.first_id(), self.window.last_id()),
+            (
+                self.emergency.front().map(|f| f.id),
+                self.emergency.back().map(|f| f.id),
+            ),
+        ] {
+            if let (Some(start), Some(end)) = (first, last) {
+                if start > covered + 1 {
+                    gaps.push(covered + 1..=start - 1);
+                }
+                covered = covered.max(end);
+            }
+        }
+        if received > covered {
+            gaps.push(covered + 1..=received);
+        }
+        gaps
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpillStats {
     /// Complete packets reported by successful flushes (includes synced).
@@ -167,14 +257,14 @@ impl SpillStore {
 
     /// Recovery must not depend on opening, validating or even flushing older
     /// segments. A damaged segment is a reason to offer this path, not skip it.
-    pub fn save_tail(path: &Path, tail: &Window) -> io::Result<u64> {
+    pub fn save_tail(path: &Path, tail: &Tail) -> io::Result<u64> {
         if tail.is_empty() {
             return Err(io::Error::other("no live packets to save"));
         }
         let output = StagedFile::new(path)?;
         let mut writer = Recording::create(output.path(), &[], 0, 0)?;
-        for packet in tail.iter() {
-            writer.write(&packet.frame)?;
+        for frame in tail.iter() {
+            writer.write(frame)?;
         }
         writer.finish()?;
         let count = writer.synced();
@@ -183,7 +273,7 @@ impl SpillStore {
         Ok(count)
     }
 
-    pub fn preserve_tail(&mut self, tail: &Window) -> io::Result<PathBuf> {
+    pub fn preserve_tail(&mut self, tail: &Tail) -> io::Result<PathBuf> {
         let path = self.ensure_directory()?.join("tail.pcapng");
         Self::save_tail(&path, tail)?;
         Ok(path)
@@ -191,7 +281,7 @@ impl SpillStore {
 
     /// Merge retained segments first, then the newest live window. Output is a
     /// fresh directory; a failed or interrupted copy never deletes its inputs.
-    pub fn backup(&mut self, target: &Path, tail: &Window) -> io::Result<u64> {
+    pub fn backup(&mut self, target: &Path, tail: &Tail) -> io::Result<u64> {
         self.finish_segment()?;
         #[cfg(unix)]
         {
@@ -225,8 +315,8 @@ impl SpillStore {
             drop(reader);
             dest.publish()?;
         }
-        for packet in tail.iter() {
-            merged.write(&packet.frame)?;
+        for frame in tail.iter() {
+            merged.write(frame)?;
         }
         merged.finish()?;
         let count = merged.synced();
@@ -266,6 +356,34 @@ mod tests {
     }
 
     #[test]
+    fn backup_preserves_names_when_the_first_device_changes_between_segments() {
+        let base = tempfile::tempdir().unwrap();
+        let mut store = SpillStore::new(base.path().into());
+        let devices = ["lan", "wifi", "wifi", "lan"];
+        for (i, name) in devices.iter().enumerate() {
+            if i == 2 {
+                store.finish_segment().unwrap();
+            }
+            store
+                .push(&Frame {
+                    iface: (*name).into(),
+                    ..frame(i as u64 + 1)
+                })
+                .unwrap();
+        }
+        let dest = base.path().join("backup");
+        store.backup(&dest, &Tail::default()).unwrap();
+        let mut input =
+            CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
+        for (i, name) in devices.iter().enumerate() {
+            let (f, _) = input.next_frame().unwrap().unwrap();
+            assert_eq!(f.iface.as_ref(), *name);
+            assert_eq!(f.data.as_ref(), &[i as u8 + 1; 4]);
+        }
+        assert!(input.next_frame().unwrap().is_none());
+    }
+
+    #[test]
     fn rolling_prune_and_backup_include_latest_packets_without_overwriting() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = SpillStore::new(temp.path().to_owned());
@@ -287,8 +405,9 @@ mod tests {
             &mut Vec::new(),
         );
         let dest = temp.path().join("result");
-        assert_eq!(store.backup(&dest, &ring.window).unwrap(), 3);
-        assert!(store.backup(&dest, &ring.window).is_err());
+        let tail = Tail::from(ring.window);
+        assert_eq!(store.backup(&dest, &tail).unwrap(), 3);
+        assert!(store.backup(&dest, &tail).is_err());
         assert!(store.directory().unwrap().exists());
         store.delete().unwrap();
         let mut r = CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
@@ -329,9 +448,10 @@ mod tests {
             .unwrap()
             .set_len(30)
             .unwrap();
-        assert!(store.backup(&dest, &ring.window).is_err());
+        let tail = Tail::from(ring.window);
+        assert!(store.backup(&dest, &tail).is_err());
         assert!(path.exists() && !dest.join("merged.pcapng").exists());
-        let recovered = store.preserve_tail(&ring.window).unwrap();
+        let recovered = store.preserve_tail(&tail).unwrap();
         let mut reader = CaptureReader::new(File::open(recovered).unwrap()).unwrap();
         assert_eq!(
             reader.next_frame().unwrap().unwrap().0.data.as_ref(),
@@ -352,15 +472,43 @@ mod tests {
             }),
             &mut Vec::new(),
         );
-        assert!(store.backup(tmp.path(), &ring.window).is_err());
+        let tail = Tail::from(ring.window);
+        assert!(store.backup(tmp.path(), &tail).is_err());
         let dest = tmp.path().join("retry");
-        assert_eq!(store.backup(&dest, &ring.window).unwrap(), 1);
+        assert_eq!(store.backup(&dest, &tail).unwrap(), 1);
         let mut reader =
             CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
         assert_eq!(
             reader.next_frame().unwrap().unwrap().0.timestamp(),
             Some(9 * 123)
         );
+    }
+
+    #[test]
+    fn rescue_deduplicates_overlap_and_counts_only_unprotected_ranges() {
+        let mut ring = PacketBuffer::new(2);
+        for id in 4..=5 {
+            ring.push(
+                Arc::new(Packet {
+                    frame: frame(id),
+                    ..Default::default()
+                }),
+                &mut vec![],
+            );
+        }
+        for (start, retired, expected, gaps) in [
+            (2, 2, vec![3, 4, 5, 6, 7], vec![]),
+            (5, 3, vec![4, 5, 6, 7], vec![]),
+            (7, 1, vec![4, 5, 7], vec![2..=3, 6..=6]),
+        ] {
+            let tail = Tail::recover(
+                ring.window.clone(),
+                (start..=7).map(frame).collect(),
+                retired,
+            );
+            assert_eq!(tail.iter().map(|f| f.id).collect::<Vec<_>>(), expected);
+            assert_eq!(tail.gaps(retired, 7), gaps);
+        }
     }
 
     #[test]

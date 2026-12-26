@@ -1,10 +1,12 @@
 //! Read-only inputs for local analysis consumers. No packet or UI back-references,
 //! free-form summaries, host names, or automatic raw-byte access.
 mod feed;
-pub use feed::{channel, Event, Interests, MissedEvents, Publisher, Reset, Subscription};
+pub use feed::{
+    channel, EndReason, Event, Interests, MissedEvents, Publisher, Reset, Subscription,
+};
 
 /// Version of packet, reset and statistics records emitted by this library.
-pub const EVENT_VERSION: u16 = 1;
+pub const EVENT_VERSION: u16 = 2;
 
 use crate::{
     flow::{Activity, Counters, Directions, Snapshot, Traffic},

@@ -1,11 +1,13 @@
 //! Sequential dissection plus an on-demand byte store. A file is never mapped
 //! into the process: concurrent truncation returns an I/O error, not a fault.
 use crate::{
+    extension::EndReason,
     flow::{Analyzer, Snapshot},
     live::MAX_FLOWS,
     model::{Analysis, AnalysisLevel, Direction, Frame, Packet, SourceInterface},
     parse,
     pcap_io::{CaptureReader, ReadStep},
+    source::Source,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +16,7 @@ use std::{
     net::IpAddr,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 mod notes;
@@ -259,8 +261,8 @@ struct IndexedInterface {
 pub struct Offline {
     input: Option<CaptureReader<BufReader<File>>>,
     data: ReaderAt,
-    source_len: u64,
-    modified: Option<SystemTime>,
+    source: Source,
+    failure: Option<(io::ErrorKind, String)>,
     index: Index,
     notes: notes::Notes,
     names: HashMap<(Arc<str>, u32), u32>,
@@ -270,6 +272,21 @@ pub struct Offline {
     analyzer: Analyzer,
     progress: u64,
     warning: Option<String>,
+}
+
+impl Drop for Offline {
+    fn drop(&mut self) {
+        if self.loading() {
+            self.analyzer.finish_events(
+                None,
+                if std::thread::panicking() {
+                    EndReason::Failed
+                } else {
+                    EndReason::Cancelled
+                },
+            );
+        }
+    }
 }
 
 impl Offline {
@@ -292,22 +309,30 @@ impl Offline {
         level: AnalysisLevel,
         events: Option<crate::extension::Publisher>,
     ) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::other(
-                "offline navigation requires a regular file",
-            ));
-        }
-        let data = ReaderAt::new(File::open(path)?);
+        let opened = (|| {
+            let file = File::open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::other(
+                    "offline navigation requires a regular file",
+                ));
+            }
+            let source = Source::new(&meta);
+            let data = File::open(path)?;
+            source.check(&data)?;
+            let reader = CaptureReader::new(BufReader::with_capacity(256 * 1024, file))?;
+            Ok((reader, ReaderAt::new(data), source))
+        })();
+        let (reader, data, source) = opened.inspect_err(|_| {
+            if let Some(events) = &events {
+                events.end(EndReason::Failed);
+            }
+        })?;
         Ok(Self {
-            input: Some(CaptureReader::new(BufReader::with_capacity(
-                256 * 1024,
-                file,
-            ))?),
+            input: Some(reader),
             data,
-            source_len: meta.len(),
-            modified: meta.modified().ok(),
+            source,
+            failure: None,
             index: Index::default(),
             notes: notes::Notes::default(),
             names: HashMap::new(),
@@ -334,8 +359,8 @@ impl Offline {
         self.warning.as_deref()
     }
     pub fn percent(&self) -> u64 {
-        if self.loading() || self.warning.is_some() {
-            (self.progress.saturating_mul(100) / self.source_len.max(1)).min(99)
+        if self.loading() || self.warning.is_some() || self.failure.is_some() {
+            (self.progress.saturating_mul(100) / self.source.len.max(1)).min(99)
         } else {
             100
         }
@@ -347,17 +372,33 @@ impl Offline {
         self.analyzer.snapshot(0, limit)
     }
     pub fn check_source(&self) -> io::Result<()> {
-        let meta = self.data.input.get_ref().metadata()?;
-        if meta.len() != self.source_len || meta.modified().ok() != self.modified {
-            return Err(io::Error::other(
-                "capture changed while open; reopen the file before continuing",
-            ));
-        }
-        Ok(())
+        self.source.check(self.data.input.get_ref())
     }
 
     /// Limit interactive indexing to short quanta, including on large snaplen files.
-    pub fn step(&mut self, mut observe: impl FnMut(&Packet)) -> io::Result<()> {
+    pub fn step(&mut self, observe: impl FnMut(&Packet)) -> io::Result<()> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        let result = self.index_batch(observe);
+        if let Err(e) = &result {
+            self.input = None;
+            self.failure = Some((e.kind(), e.to_string()));
+            self.analyzer.finish_events(None, EndReason::Failed);
+        } else if self.loading() {
+            self.analyzer.publish_progress();
+        } else {
+            let reason = if self.warning.is_some() {
+                EndReason::Partial
+            } else {
+                EndReason::Complete
+            };
+            self.analyzer.finish_events(None, reason);
+        }
+        result
+    }
+
+    fn index_batch(&mut self, mut observe: impl FnMut(&Packet)) -> io::Result<()> {
         let start = Instant::now();
         let Some(reader) = &mut self.input else {
             return Ok(());
@@ -426,11 +467,6 @@ impl Offline {
             if start.elapsed() >= budget {
                 break;
             }
-        }
-        if self.input.is_none() {
-            self.analyzer.finish_events(None);
-        } else {
-            self.analyzer.publish_progress();
         }
         Ok(())
     }
@@ -638,6 +674,47 @@ mod tests {
     }
 
     #[test]
+    fn malformed_first_record_cannot_be_skipped_and_disconnects_the_feed() {
+        use crate::extension::{channel, Interests};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.pcap");
+        let mut out = Recording::create(&path, &[("lan".into(), 1)], 0, 0).unwrap();
+        for ns in [10, 20] {
+            out.write(&Frame {
+                ts_ns: ns,
+                iface: "lan".into(),
+                linktype: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        out.finish().unwrap();
+        drop(out);
+        let mut edit = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        edit.seek(SeekFrom::Start(28)).unwrap();
+        edit.write_all(&1_000_000_000u32.to_le_bytes()).unwrap();
+        drop(edit);
+        let (tx, rx) = channel(
+            Interests {
+                statistics: true,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut file =
+            Offline::open_with_events(&path, vec![], AnalysisLevel::Standard, tx).unwrap();
+        for _ in 0..2 {
+            assert!(file.step(|_| panic!("invalid prefix")).is_err());
+            assert!(!file.loading() && file.is_empty() && file.percent() < 100);
+            assert_eq!(rx.end_reason(), Some(EndReason::Failed));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
     fn damaged_tail_keeps_the_validated_prefix_but_batch_still_fails_closed() {
         use crate::{export, filter::DisplayFilter};
         use std::fs;
@@ -670,10 +747,12 @@ mod tests {
             let filter = DisplayFilter::parse("").unwrap();
             assert!(export::convert(&source, &output, &filter, &[], mode).is_err());
             assert!(!output.exists());
-            let mut file = Offline::open(&source, vec![], mode).unwrap();
+            let (tx, rx) = crate::extension::channel(Default::default(), 1);
+            let mut file = Offline::open_with_events(&source, vec![], mode, tx).unwrap();
             while file.loading() {
                 file.step(|_| {}).unwrap();
             }
+            assert_eq!(rx.end_reason(), Some(EndReason::Partial));
             assert!(file.warning().is_some() && file.percent() < 100);
             assert_eq!(file.len(), 2);
             assert!(file.packet(3).is_err());

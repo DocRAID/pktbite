@@ -81,7 +81,7 @@ fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
         (screen.first_id(), screen.last_id()),
         (Some(125), Some(127))
     );
-    session.finish().unwrap();
+    assert!(session.finish().unwrap().missing.is_empty());
     let mut r = CaptureReader::new(File::open(output).unwrap()).unwrap();
     for i in 1u64..=127 {
         let (frame, _) = r.next_frame().unwrap().unwrap();
@@ -113,8 +113,8 @@ fn stalled_consumer_drops_events_not_packets_and_offline_reads_do_not_republish(
         Some(tx),
     )
     .unwrap();
-    session.finish().unwrap();
-    assert_eq!(session.refresh(None).synced, 257);
+    assert_eq!(session.finish().unwrap().status.synced, 257);
+    assert_eq!(rx.end_reason(), Some(crate::extension::EndReason::Complete));
     assert_eq!(rx.dropped(), 256);
     let first = rx.try_recv().unwrap();
     assert_eq!(first.metadata.unwrap().id, 1);
@@ -201,7 +201,7 @@ fn recorder_can_sync_across_rotations_before_analysis_starts_and_replay_in_order
         assert!(w.files() > 2);
         owner.drain(receive, Some(playback));
         owner.recorder = Some(w);
-        session.finish().unwrap();
+        assert!(session.finish().unwrap().missing.is_empty());
         let mut window = Window::default();
         let status = session.refresh(Some(&mut window));
         assert!(status.fatal.is_none(), "{:?}", status.fatal);
@@ -251,8 +251,9 @@ fn analysis_disconnection_still_drains_already_acquired_frames_to_the_recording(
     drop(analysis);
     let w = session.idle.as_mut().unwrap().recorder.as_mut().unwrap();
     recorder::run(&session.shared, w, input, output, &[], 0);
-    session.finish().unwrap();
-    let status = session.refresh(None);
+    let done = session.finish().unwrap();
+    assert!(done.missing.is_empty());
+    let status = done.status;
     assert!(status.fatal.unwrap().contains("analysis queue closed"));
     assert_eq!((status.synced, status.analyzed), (count as u64, 0));
     let mut saved = CaptureReader::new(File::open(path).unwrap()).unwrap();
@@ -263,12 +264,62 @@ fn analysis_disconnection_still_drains_already_acquired_frames_to_the_recording(
 }
 
 #[test]
+fn failed_rotation_with_disconnected_analysis_recovers_across_batch_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path().join("both.pcapng"));
+    opts.rotate_bytes = 1;
+    fs::write(dir.path().join("both.0002.pcapng"), b"occupied").unwrap();
+    let (events, sub) = crate::extension::channel(Default::default(), 1);
+    let mut session =
+        Session::from_inputs(opts, vec![file_source(dir.path(), 0)], Some(events)).unwrap();
+    session.stop().unwrap();
+    let (tx, input) = queue::channel(queue::BUDGET);
+    let count = 2 * queue::BATCH as u64 + 5;
+    for n in 1..=count {
+        tx.send(Frame {
+            iface: "loop".into(),
+            original_len: 8,
+            data: n.to_be_bytes().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let (tx, output) = queue::channel(queue::BUDGET);
+    drop(output);
+    let writer = session.idle.as_mut().unwrap().recorder.as_mut().unwrap();
+    recorder::run(&session.shared, writer, input, tx, &[], 0);
+    let done = session.finish().unwrap();
+    assert!(done.status.recording_error.is_some() && done.status.analysis_error.is_some());
+    assert_eq!(sub.end_reason(), Some(crate::extension::EndReason::Failed));
+    assert_eq!(
+        (
+            done.status.synced,
+            done.status.received,
+            done.status.analyzed
+        ),
+        (1, count, 0)
+    );
+    assert!(done.missing.is_empty());
+    let path = dir.path().join("rescue.pcapng");
+    assert_eq!(SpillStore::save_tail(&path, &done.tail).unwrap(), count - 1);
+    let mut reader = CaptureReader::new(File::open(path).unwrap()).unwrap();
+    for n in 2..=count {
+        assert_eq!(
+            &*reader.next_frame().unwrap().unwrap().0.data,
+            &n.to_be_bytes()
+        );
+    }
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
 fn capture_without_recording_skips_second_queue_and_drains_every_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path().join("unused"));
     opts.path = None;
     let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 513)], None).unwrap();
-    session.finish().unwrap();
+    assert_eq!(session.finish().unwrap().tail.len(), 3);
     let mut screen = Window::default();
     let status = session.refresh(Some(&mut screen));
     assert_eq!(status.analysis_queue.high_water, 0);
@@ -287,8 +338,13 @@ fn failed_rotation_is_reported_and_does_not_overwrite_or_lie_about_count() {
     let mut opts = options(dir.path().join("rec.pcapng"));
     opts.rotate_bytes = 1;
     let mut session = Session::from_inputs(opts, vec![file_source(dir.path(), 8)], None).unwrap();
-    session.finish().unwrap();
-    let status = session.refresh(None);
+    let done = session.finish().unwrap();
+    assert!(done.missing.is_empty());
+    assert_eq!(
+        done.tail.iter().map(|f| f.id).collect::<Vec<_>>(),
+        (2..=8).collect::<Vec<_>>()
+    );
+    let status = done.status;
     assert_eq!(status.received, 8);
     assert_eq!(status.written, 1);
     assert!(status.fatal.unwrap().contains("recording failed"));
@@ -332,7 +388,7 @@ fn clear_at_disconnect_never_republishes_old_frames_or_clears_the_restart() {
     session
         .launch(vec![file_source(resumed.path(), 2)])
         .unwrap();
-    session.finish().unwrap();
+    assert!(session.finish().unwrap().missing.is_empty());
     let status = session.refresh(Some(&mut view));
     assert_eq!((view.first_id(), view.last_id()), (Some(4), Some(5)));
     assert_eq!(
@@ -367,7 +423,7 @@ fn failed_restart_allocation_keeps_recording_spill_and_next_id() {
     session
         .launch(vec![file_source(resumed.path(), 1)])
         .unwrap();
-    let spill = session.finish().unwrap().unwrap();
+    let spill = session.finish().unwrap().spill.unwrap();
     let mut window = Window::default();
     let status = session.refresh(Some(&mut window));
     assert_eq!(

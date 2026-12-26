@@ -28,9 +28,19 @@ pub struct Interests {
 /// unrelated frames between these IDs; only `count` reports actual loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissedEvents {
+    pub generation: u64,
     pub first_frame: u64,
     pub last_frame: u64,
     pub count: u64,
+}
+
+/// No host paths or raw OS messages cross the subscription boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    Complete,
+    Partial,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +71,8 @@ struct Shared {
     // happens to be copying a periodic sample during final publication.
     final_stats: OnceLock<Statistics>,
     trailing_loss: OnceLock<MissedEvents>,
+    end: OnceLock<EndReason>,
+    lost_summaries: AtomicU64,
     reset: Mutex<Option<Reset>>,
 }
 
@@ -71,10 +83,13 @@ pub struct Publisher {
     interests: Interests,
     generation: u64,
     missed: Option<MissedEvents>,
+    generation_loss: Option<MissedEvents>,
+    losses: SyncSender<MissedEvents>,
 }
 
 pub struct Subscription {
     rx: Receiver<Event>,
+    losses: Receiver<MissedEvents>,
     shared: Arc<Shared>,
 }
 
@@ -83,6 +98,9 @@ pub struct Subscription {
 pub fn channel(interests: Interests, capacity: usize) -> (Publisher, Subscription) {
     let capacity = capacity.clamp(1, 1024);
     let (tx, rx) = mpsc::sync_channel(capacity);
+    // Reset barriers coalesce, loss summaries must not. Keep the slow
+    // subscriber bounded even across arbitrarily many clears.
+    let (loss_tx, losses) = mpsc::sync_channel(64);
     let shared = Arc::<Shared>::default();
     (
         Publisher {
@@ -92,8 +110,10 @@ pub fn channel(interests: Interests, capacity: usize) -> (Publisher, Subscriptio
             interests,
             generation: 0,
             missed: None,
+            generation_loss: None,
+            losses: loss_tx,
         },
-        Subscription { rx, shared },
+        Subscription { rx, shared, losses },
     )
 }
 
@@ -106,6 +126,20 @@ impl Subscription {
 
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn end_reason(&self) -> Option<EndReason> {
+        self.shared.end.get().copied()
+    }
+
+    /// One total for each ended generation with missed events. These count
+    /// the same losses as `dropped`, not additional dropped packets.
+    pub fn try_generation_loss(&self) -> Result<MissedEvents, TryRecvError> {
+        self.losses.try_recv()
+    }
+
+    pub fn lost_generation_summaries(&self) -> u64 {
+        self.shared.lost_summaries.load(Ordering::Relaxed)
     }
 
     /// A final gap cannot be attached to a subsequent packet. Available
@@ -141,6 +175,12 @@ impl Drop for Publisher {
         if let Some(gap) = self.missed {
             let _ = self.shared.trailing_loss.set(gap);
         }
+        self.close_generation();
+        self.end(if std::thread::panicking() {
+            EndReason::Failed
+        } else {
+            EndReason::Cancelled
+        });
     }
 }
 
@@ -156,7 +196,21 @@ impl Publisher {
         self.interests.statistics
     }
 
+    fn close_generation(&mut self) {
+        if let Some(loss) = self.generation_loss.take() {
+            if self.losses.try_send(loss).is_err() {
+                self.shared.lost_summaries.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.missed = None;
+    }
+
+    pub(crate) fn end(&self, reason: EndReason) {
+        let _ = self.shared.end.set(reason);
+    }
+
     pub(crate) fn reset(&mut self, after_frame: u64) {
+        self.close_generation();
         self.generation += 1;
         if self.statistics() {
             *self.shared.latest.lock().unwrap() = None;
@@ -190,13 +244,16 @@ impl Publisher {
     }
 
     fn missed(&mut self, id: u64) {
-        let gap = self.missed.get_or_insert(MissedEvents {
-            first_frame: id,
-            last_frame: id,
-            count: 0,
-        });
-        gap.last_frame = id;
-        gap.count += 1;
+        for gap in [&mut self.missed, &mut self.generation_loss] {
+            let gap = gap.get_or_insert(MissedEvents {
+                generation: self.generation,
+                first_frame: id,
+                last_frame: id,
+                count: 0,
+            });
+            gap.last_frame = id;
+            gap.count += 1;
+        }
         self.shared.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -296,22 +353,28 @@ mod tests {
             (EVENT_VERSION, 2, 8)
         );
         assert_eq!(
-            event.missed_before,
-            Some(MissedEvents {
+            rx.try_generation_loss().unwrap(),
+            MissedEvents {
+                generation: 0,
                 first_frame: 2,
                 last_frame: 5,
                 count: 2
-            })
+            }
         );
+        assert!(event.missed_before.is_none());
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_eq!(rx.end_reason(), Some(EndReason::Complete));
         assert_eq!(
             rx.trailing_loss(),
             Some(MissedEvents {
+                generation: 2,
                 first_frame: 10,
                 last_frame: 10,
                 count: 1
             })
         );
+        assert_eq!(rx.try_generation_loss().ok(), rx.trailing_loss());
+        assert_eq!(rx.lost_generation_summaries(), 0);
         assert_eq!(rx.dropped(), 3);
         let final_stats = rx.statistics().unwrap();
         assert_eq!(

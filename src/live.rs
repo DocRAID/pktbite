@@ -9,7 +9,7 @@ use crate::{
     function::{self, CaptureConfig, KernelStats, OpenDevice},
     model::{AnalysisLevel, Frame, Packet},
     pcap_io::{Playback, Recording},
-    spill::{SpillStats, SpillStore},
+    spill::{SpillStats, SpillStore, Tail},
 };
 pub use queue::{FrameSender, Pressure};
 use std::{
@@ -56,7 +56,27 @@ pub struct Status {
     pub cleared: u64,
     pub warning: Option<Arc<str>>,
     pub fatal: Option<Arc<str>>,
+    pub recording_error: Option<Arc<str>>,
+    pub analysis_error: Option<Arc<str>>,
     pub stats: Arc<Snapshot>,
+}
+
+/// Terminal status and rescuable originals must be returned together, even
+/// when the recording is incomplete. Only failure to join loses the owner.
+#[must_use = "check status.fatal and save unconfirmed frames before dropping the tail"]
+pub struct Completion {
+    pub status: Status,
+    pub spill: Option<SpillStore>,
+    pub tail: Tail,
+    /// Unconfirmed recording IDs unavailable from RAM or spill. These are
+    /// not the same as ordinary live-window evictions or driver drops.
+    pub missing: Vec<std::ops::RangeInclusive<u64>>,
+}
+
+enum Fault {
+    Capture,
+    Recording,
+    Analysis,
 }
 
 struct Publication {
@@ -66,6 +86,7 @@ struct Publication {
 
 struct Shared {
     published: Mutex<Publication>,
+    emergency: Mutex<std::collections::VecDeque<Frame>>,
     stop: AtomicBool,
     clear: AtomicBool,
     dashboard: AtomicBool,
@@ -73,10 +94,24 @@ struct Shared {
 }
 
 impl Shared {
-    fn fail(&self, message: String) {
+    fn fail(&self, fault: Fault, message: String) {
         self.stop.store(true, Ordering::Release);
         let mut p = self.published.lock().expect("capture publication");
-        p.status.fatal.get_or_insert_with(|| message.into());
+        let message: Arc<str> = message.into();
+        match fault {
+            Fault::Recording => {
+                p.status
+                    .recording_error
+                    .get_or_insert_with(|| message.clone());
+            }
+            Fault::Analysis => {
+                p.status
+                    .analysis_error
+                    .get_or_insert_with(|| message.clone());
+            }
+            Fault::Capture => {}
+        }
+        p.status.fatal.get_or_insert(message);
     }
 }
 
@@ -85,6 +120,8 @@ struct Ingest {
     recorder: Option<Recording>,
     spill: Option<SpillStore>,
     spill_failed: bool,
+    last_spilled: u64,
+    cleared_through: u64,
     discarded: u64,
     evicted: Vec<Arc<Packet>>,
     analyzer: Analyzer,
@@ -132,6 +169,8 @@ impl Ingest {
                     p.status.warning =
                         Some(format!("spill disabled after write failure: {err}").into());
                     self.discarded += 1;
+                } else {
+                    self.last_spilled = old.frame.id;
                 }
             } else {
                 self.discarded += 1;
@@ -170,6 +209,7 @@ impl Ingest {
     }
 
     fn clear(&mut self) {
+        self.cleared_through = self.sequence;
         self.analyzer.reset(MAX_FLOWS, self.sequence);
         self.analyzer.publish_progress();
         let empty = Arc::default();
@@ -209,9 +249,10 @@ impl Ingest {
                             frames.push(frame);
                         }
                         Err(err) => {
-                            self.shared.fail(format!(
-                                "cannot replay recorded packets for analysis: {err}"
-                            ));
+                            self.shared.fail(
+                                Fault::Analysis,
+                                format!("cannot replay recorded packets for analysis: {err}"),
+                            );
                             self.flush();
                             return;
                         }
@@ -270,7 +311,7 @@ impl Ingest {
                         recorder::run(state, writer, rx, output, &local, sequence)
                     });
                 if let Err(e) = result {
-                    shared.fail(format!("start recording worker: {e}"));
+                    shared.fail(Fault::Recording, format!("start recording worker: {e}"));
                     return;
                 }
                 analysis
@@ -286,11 +327,11 @@ impl Ingest {
                     .spawn_scoped(scope, move || {
                         let _guard = StopOnDrop(&state.stop);
                         if let Err(e) = (input.pump)(&state.stop, output, &state.kernel[index].1) {
-                            state.fail(format!("{name}: {e}"));
+                            state.fail(Fault::Capture, format!("{name}: {e}"));
                         }
                     });
                 if let Err(e) = result {
-                    shared.fail(format!("start capture worker: {e}"));
+                    shared.fail(Fault::Capture, format!("start capture worker: {e}"));
                     break;
                 }
             }
@@ -351,6 +392,7 @@ impl Session {
                 ring: PacketBuffer::new(options.capacity),
                 status: Status::default(),
             }),
+            emergency: Mutex::default(),
             stop: AtomicBool::new(false),
             clear: AtomicBool::new(false),
             dashboard: AtomicBool::new(false),
@@ -370,6 +412,8 @@ impl Session {
             recorder,
             spill: options.spill_dir.clone().map(SpillStore::new),
             spill_failed: false,
+            last_spilled: 0,
+            cleared_through: 0,
             discarded: 0,
             evicted: Vec::new(),
             analyzer: Analyzer::configured(MAX_FLOWS, options.analysis, events),
@@ -500,7 +544,7 @@ impl Session {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> io::Result<Option<SpillStore>> {
+    pub fn finish(&mut self) -> io::Result<Completion> {
         self.stop()?;
         let mut owner = self
             .idle
@@ -508,9 +552,10 @@ impl Session {
             .ok_or_else(|| io::Error::other("capture owner unavailable"))?;
         if let Some(w) = &mut owner.recorder {
             if let Err(err) = w.finish() {
-                self.shared.fail(format!(
-                    "recording failed; capture may be incomplete: {err}"
-                ));
+                self.shared.fail(
+                    Fault::Recording,
+                    format!("recording failed; capture may be incomplete: {err}"),
+                );
             }
         }
         if let Some(spill) = &mut owner.spill {
@@ -519,16 +564,31 @@ impl Session {
             }
         }
         owner.publish(false);
-        let stats = self
-            .shared
-            .published
-            .lock()
-            .expect("capture publication")
-            .status
-            .stats
-            .clone();
-        owner.analyzer.finish_events(Some(&stats));
-        Ok(owner.spill.take())
+        let mut window = Window::default();
+        let status = self.refresh(Some(&mut window));
+        let reason = if status.fatal.is_some() {
+            crate::extension::EndReason::Failed
+        } else {
+            crate::extension::EndReason::Complete
+        };
+        owner.analyzer.finish_events(Some(&status.stats), reason);
+        let emergency = std::mem::take(&mut *self.shared.emergency.lock().unwrap());
+        let mut retired = status.synced.max(owner.cleared_through);
+        if status.spill.pending == 0 && status.spill.retained == status.spill.synced {
+            retired = retired.max(owner.last_spilled);
+        }
+        let tail = Tail::recover(window, emergency, retired);
+        let missing = if owner.recorder.is_some() {
+            tail.gaps(retired, status.received)
+        } else {
+            Vec::new()
+        };
+        Ok(Completion {
+            status,
+            tail,
+            missing,
+            spill: owner.spill.take(),
+        })
     }
 }
 

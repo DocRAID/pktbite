@@ -496,7 +496,14 @@ pub struct Analyzer {
 
 impl Drop for Analyzer {
     fn drop(&mut self) {
-        self.finish_events(None);
+        self.finish_events(
+            None,
+            if std::thread::panicking() {
+                crate::extension::EndReason::Failed
+            } else {
+                crate::extension::EndReason::Complete
+            },
+        );
     }
 }
 
@@ -646,7 +653,11 @@ impl Analyzer {
         }
     }
 
-    pub(crate) fn finish_events(&mut self, snapshot: Option<&Snapshot>) {
+    pub(crate) fn finish_events(
+        &mut self,
+        snapshot: Option<&Snapshot>,
+        reason: crate::extension::EndReason,
+    ) {
         let Some(feed) = self.events.take() else {
             return;
         };
@@ -656,6 +667,7 @@ impl Analyzer {
                 None => feed.finish(&self.snapshot(0, 0)),
             }
         }
+        feed.end(reason);
         // Dropping the sole publisher disconnects only after the final sample.
     }
 

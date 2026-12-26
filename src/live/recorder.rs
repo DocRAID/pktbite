@@ -1,9 +1,10 @@
 use super::{
-    queue::{Receiver, BATCH},
-    FrameSender, Pressure, Shared, Status,
+    queue::{self, Receiver, BATCH},
+    Fault, FrameSender, Pressure, Shared, Status,
 };
-use crate::{function, pcap_io::Recording};
+use crate::{function, model::Frame, pcap_io::Recording};
 use std::{
+    collections::VecDeque,
     net::IpAddr,
     time::{Duration, Instant},
 };
@@ -14,6 +15,30 @@ pub(super) fn counters(status: &mut Status, writer: &Recording) {
     status.synced = writer.synced();
     status.files = writer.files();
     status.bytes = writer.written_bytes();
+}
+
+/// Keep only references to unconfirmed wire data, never a second byte copy.
+/// A failed replay can abandon an entire RAM queue, including frames handed
+/// off successfully *before* the recorder detects a disk failure.
+#[derive(Default)]
+struct Emergency {
+    frames: VecDeque<Frame>,
+    bytes: usize,
+}
+
+impl Emergency {
+    fn retain(&mut self, batch: &[Frame], synced: u64, budget: usize) {
+        while self.frames.front().is_some_and(|f| f.id <= synced) {
+            self.bytes -= queue::cost(&self.frames.pop_front().unwrap());
+        }
+        for frame in batch.iter().filter(|f| f.id > synced) {
+            self.bytes += queue::cost(frame);
+            self.frames.push_back(frame.clone());
+            while self.bytes > budget {
+                self.bytes -= queue::cost(&self.frames.pop_front().unwrap());
+            }
+        }
+    }
 }
 
 /// The recording head writes in queue order *before* handing ownership to
@@ -34,9 +59,10 @@ pub(super) fn run(
         counters(&mut p.status, writer);
     };
     let fail = |err| {
-        shared.fail(format!(
-            "recording failed; capture may be incomplete: {err}"
-        ))
+        shared.fail(
+            Fault::Recording,
+            format!("recording failed; capture may be incomplete: {err}"),
+        )
     };
     let mut failed = false;
     let mut batch = Vec::with_capacity(BATCH);
@@ -45,17 +71,18 @@ pub(super) fn run(
     let mut update = checkpoint;
     let mut pressure = Pressure::default();
     let mut connected = true;
+    let mut emergency = Emergency::default();
     while let Some(delivery) = input.receive(&mut batch) {
         pressure = delivery.pressure;
-        received += batch.len() as u64;
         let start = writer.position();
-        if !failed {
-            for frame in &mut batch {
-                function::annotate_record(frame, local);
+        for frame in &mut batch {
+            received += 1;
+            frame.id = received;
+            function::annotate_record(frame, local);
+            if !failed {
                 if let Err(e) = writer.write(frame) {
                     failed = true;
                     fail(e);
-                    break;
                 }
             }
         }
@@ -78,6 +105,7 @@ pub(super) fn run(
             publish(received, pressure, writer);
             update = Instant::now();
         }
+        emergency.retain(&batch, writer.synced(), queue::BUDGET);
         if batch.is_empty() {
             continue;
         }
@@ -101,7 +129,10 @@ pub(super) fn run(
                 })
             };
             if let Err(e) = queued {
-                shared.fail(format!("analysis queue closed before capture drained: {e}"));
+                shared.fail(
+                    Fault::Analysis,
+                    format!("analysis queue closed before capture drained: {e}"),
+                );
                 connected = false;
             }
         }
@@ -113,5 +144,26 @@ pub(super) fn run(
             fail(e);
         }
     }
+    if writer.synced() < received {
+        *shared.emergency.lock().unwrap() = emergency.frames;
+    }
     publish(received, pressure, writer);
+}
+
+#[test]
+fn rescue_retains_the_newest_unconfirmed_ids_under_pressure() {
+    let frames: Vec<_> = (1..=5)
+        .map(|id| Frame {
+            id,
+            ..Frame::default()
+        })
+        .collect();
+    let mut rescue = Emergency::default();
+    let budget = 2 * queue::cost(&frames[0]);
+    rescue.retain(&frames, 1, budget);
+    assert_eq!(rescue.frames.front().unwrap().id, 4);
+    assert_eq!(rescue.frames.back().unwrap().id, 5);
+    rescue.retain(&[], 4, budget);
+    assert_eq!(rescue.frames.len(), 1);
+    assert_eq!(rescue.frames[0].id, 5);
 }

@@ -6,7 +6,11 @@ use clap::Parser;
 use cli::Cli;
 use dialoguer::{Input, Select};
 use pktbite::{
-    buffer::Window, export, function, live::Session, offline::Offline, spill::SpillStore, testall,
+    export, function,
+    live::Session,
+    offline::Offline,
+    spill::{SpillStore, Tail},
+    testall,
     view::Store,
 };
 use std::{
@@ -87,18 +91,33 @@ fn run(cli: Cli) -> io::Result<()> {
     // Even initialization, draw and input errors must drain the ingest queue.
     let result = tui_set::run(&mut app);
     if let (Some(session), Store::Live(window)) = (&mut app.session, &mut app.store) {
-        let spill = session.finish();
-        let final_status = session.refresh(Some(window));
+        let (spill, final_status, tail) = match session.finish() {
+            Ok(done) => {
+                for ids in done.missing {
+                    notice!(
+                        "No confirmed recording or recovery copy: frames #{}–#{} ({} packets)",
+                        ids.start(),
+                        ids.end(),
+                        ids.end() - ids.start() + 1
+                    );
+                }
+                (Ok(done.spill), done.status, done.tail)
+            }
+            Err(err) => {
+                let status = session.refresh(Some(window));
+                (Err(err), status, Tail::from(std::mem::take(window)))
+            }
+        };
         let recovery = recover(
             spill,
             recovery_dir,
-            window,
+            &tail,
             final_status.synced,
             result.is_ok() && !shutdown::requested() && io::stderr().is_terminal(),
         );
         notice!("Received {} | recorder accepted {} / flushed {} / synced {} in {} file(s) | in memory {} | spill flushed {} / synced {} / unconfirmed {} | pruned {} | discarded {} | cleared {}",
             final_status.received, final_status.accepted, final_status.written, final_status.synced, final_status.files,
-            window.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
+            tail.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
             final_status.spill.pruned, final_status.discarded, final_status.cleared);
         for (name, stats) in session.kernel() {
             if stats.available {
@@ -116,6 +135,14 @@ fn run(cli: Cli) -> io::Result<()> {
         if let Some(message) = final_status.warning {
             notice!("Warning: {message}");
         }
+        for error in [final_status.recording_error, final_status.analysis_error]
+            .into_iter()
+            .flatten()
+        {
+            if Some(&error) != final_status.fatal.as_ref() {
+                notice!("Additional failure: {error}");
+            }
+        }
         if let Some(error) = &final_status.fatal {
             notice!("Capture stopped: {error}");
         }
@@ -130,7 +157,7 @@ fn run(cli: Cli) -> io::Result<()> {
 fn recover(
     finished: io::Result<Option<SpillStore>>,
     recovery_dir: Option<PathBuf>,
-    tail: &Window,
+    tail: &Tail,
     synced: u64,
     interactive: bool,
 ) -> io::Result<()> {
@@ -150,7 +177,7 @@ fn recover(
 
 fn handle_spill(
     store: Option<SpillStore>,
-    tail: &Window,
+    tail: &Tail,
     unsaved: bool,
     interactive: bool,
 ) -> io::Result<()> {
@@ -166,7 +193,7 @@ fn handle_spill(
     }
     if unsaved {
         notice!(
-            "{} packets in the live window; recording of this window is not confirmed.",
+            "{} packets available for recovery; not all are confirmed in the recording.",
             tail.len()
         );
     }
@@ -183,7 +210,7 @@ fn handle_spill(
     Ok(())
 }
 
-fn save_automatically(store: &mut SpillStore, tail: &Window, enabled: bool) -> io::Result<()> {
+fn save_automatically(store: &mut SpillStore, tail: &Tail, enabled: bool) -> io::Result<()> {
     if !enabled {
         return Err(io::Error::other("live tail not saved: --no-spill forbids automatic recovery and interactive output is unavailable"));
     }
@@ -196,27 +223,27 @@ fn save_automatically(store: &mut SpillStore, tail: &Window, enabled: bool) -> i
 /// retained segments. A failed merge never consumes the window or store.
 fn choose_recovery(
     store: &mut SpillStore,
-    tail: &Window,
+    tail: &Tail,
     auto_save: bool,
     unsaved: bool,
 ) -> io::Result<bool> {
     loop {
         let mut choices = vec!["Back up all retained packets to a NEW directory"];
         if !tail.is_empty() {
-            choices.push("Save only live window to a NEW .pcapng file; keep segments");
+            choices.push("Save recovery tail to a NEW .pcapng file; keep segments");
         }
         if auto_save && unsaved {
-            choices.insert(0, "Save live window beside retained segments");
+            choices.insert(0, "Save recovery tail beside retained segments");
         }
         let keep = choices.len();
         choices.push(if unsaved {
-            "Discard live window; keep existing segments"
+            "Discard recovery tail; keep existing segments"
         } else {
             "Keep segments in place"
         });
         if store.directory().is_some() {
             choices.push(if unsaved {
-                "Discard live window and DELETE overflow segments"
+                "Discard recovery tail and DELETE overflow segments"
             } else {
                 "Delete overflow segments"
             });
@@ -305,16 +332,17 @@ mod tests {
             &mut vec![],
         );
         let store = || Some(SpillStore::new(parent.path().into()));
-        handle_spill(store(), &ring.window, false, false).unwrap();
-        assert!(handle_spill(None, &ring.window, true, false).is_err());
+        let tail = Tail::from(ring.window);
+        handle_spill(store(), &tail, false, false).unwrap();
+        assert!(handle_spill(None, &tail, true, false).is_err());
         let failed = || Err(io::Error::other("capture worker panicked"));
-        let err = recover(failed(), None, &ring.window, 0, false).unwrap_err();
+        let err = recover(failed(), None, &tail, 0, false).unwrap_err();
         assert!(err.to_string().contains("--no-spill"));
         let path = || Some(parent.path().to_owned());
-        let err = recover(failed(), path(), &ring.window, 1, false).unwrap_err();
+        let err = recover(failed(), path(), &tail, 1, false).unwrap_err();
         assert_eq!(err.to_string(), "capture worker panicked");
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
-        let err = recover(failed(), path(), &ring.window, 0, true).unwrap_err();
+        let err = recover(failed(), path(), &tail, 0, true).unwrap_err();
         assert_eq!(err.to_string(), "capture worker panicked");
         let dir = fs::read_dir(parent.path())
             .unwrap()
