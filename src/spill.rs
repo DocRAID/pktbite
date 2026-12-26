@@ -210,7 +210,10 @@ impl SpillStore {
             drop(copy);
             let mut reader = CaptureReader::new(BufReader::new(File::open(dest.path())?))?;
             let before = merged.count();
-            while let Some((frame, _)) = reader.next_frame()? {
+            while let Some((mut frame, _)) = reader.next_frame()? {
+                // IDB 0 belongs to this temporary segment, not to the live
+                // source. A new section here would split a physical device.
+                frame.first_iface = None;
                 merged.write(&frame)?;
             }
             if merged.count() - before != segment.count {
