@@ -22,9 +22,11 @@ impl Applications {
     }
 
     pub(super) fn observe(&mut self, p: &mut Packet, side: usize) {
-        let Some(tcp) = p.parsed.tcp else { return };
+        let Some(flags) = p.parsed.tcp_flags() else {
+            return;
+        };
         let session = p.analysis.session;
-        if tcp.rst() {
+        if flags & 4 != 0 {
             for direction in 0..2 {
                 if let Some(state) = self.0.touch(&(session, direction)) {
                     *state = State::default();
@@ -32,10 +34,15 @@ impl Applications {
             }
             return;
         }
-        if !tcp.syn() && tcp.payload_len == 0 {
+        if flags & 2 == 0 && p.parsed.tcp.is_none_or(|tcp| tcp.payload_len == 0) {
             return;
         }
         let Some(state) = self.0.touch(&(session, side)) else {
+            return;
+        };
+        let Some(tcp) = p.parsed.tcp else {
+            // Captured SYN and SEQ, but not enough header to infer an extent.
+            state.sequence.anchor_syn(p.parsed.tcp_seq().unwrap());
             return;
         };
         let ports = [p.parsed.src_port.unwrap(), p.parsed.dst_port.unwrap()];
@@ -55,8 +62,9 @@ impl Applications {
             }
         });
         if let Err(reason) = result.and(parsed) {
-            *state = State::default();
-            Messages::unavailable(p, reason, true);
+            state.sequence = Sequence::default();
+            state.decoder.reset_framing();
+            messages.failed(p, reason, opaque_tls);
         } else if delivered {
             messages.apply(p, opaque_tls);
         } else if !p.payload().is_empty() {

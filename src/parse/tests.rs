@@ -492,6 +492,48 @@ fn stream_syn(port: u16) -> Frame {
 }
 
 #[test]
+fn clipped_reset_clears_both_directions_only_when_flags_were_captured() {
+    fn reverse(mut f: Frame) -> Frame {
+        let bytes = std::sync::Arc::make_mut(&mut f.data);
+        bytes[12..20].rotate_left(4);
+        bytes[20..24].rotate_left(2);
+        f
+    }
+
+    for n in [13, 14, 15, 20] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        a.process(stream_segment(8080, 100, 1, b"GET /"), &[]);
+        a.process(reverse(stream_segment(8080, 500, 2, b"HTTP/1.")), &[]);
+        let mut reset = stream_segment(8080, 105, 3, b"");
+        std::sync::Arc::make_mut(&mut reset.data)[33] = 4;
+        reset.data = reset.data[..20 + n].into();
+        a.process(reset, &[]);
+        let request = a.process(stream_segment(8080, 105, 4, b" HTTP/1.1\r\n"), &[]);
+        let response = a.process(reverse(stream_segment(8080, 507, 5, b"1 204 OK\r\n")), &[]);
+        for (p, first) in [(request, 1), (response, 2)] {
+            assert_eq!(p.parsed.application, (n < 14).then_some("HTTP"), "{n}");
+            assert_eq!(p.tcp_reassembled_from(), (n < 14).then_some(first));
+        }
+    }
+}
+
+#[test]
+fn clipped_syn_anchors_the_gap_without_claiming_unseen_payload() {
+    for n in [14, 15] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        let mut syn = stream_segment(8080, u32::MAX, 1, b"GET /");
+        std::sync::Arc::make_mut(&mut syn.data)[33] = 2;
+        syn.data = syn.data[..20 + n].into();
+        let start = a.process(syn, &[]);
+        assert!(start.parsed.tcp.is_none());
+        a.process(stream_segment(8080, 5, 2, b" HTTP/1.1\r\n"), &[]);
+        let filled = a.process(stream_segment(8080, 0, 3, b"GET /"), &[]);
+        assert_eq!(filled.parsed.info, "GET HTTP/1.1");
+        assert_eq!(filled.tcp_reassembled_from(), Some(2));
+    }
+}
+
+#[test]
 fn queued_segments_keep_packet_only_dissections() {
     for (port, bytes, app, key, value) in [
         (
@@ -701,6 +743,61 @@ fn tls_after_change_cipher_spec_has_only_record_details_live_and_on_replay() {
 }
 
 #[test]
+fn bad_tls_record_length_preserves_completed_hello_and_field_origins() {
+    let mut bytes = hello()[40..].to_vec();
+    let end = bytes.len();
+    bytes.extend_from_slice(&[22, 3, 3, 0xff, 0xff]);
+    for cut in [0, 2, end - 1] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        if cut != 0 {
+            a.process(stream_segment(443, 100, 1, &bytes[..cut]), &[]);
+        }
+        let p = a.process(stream_segment(443, 100 + cut as u32, 2, &bytes[cut..]), &[]);
+        assert_eq!(p.parsed.info, "ClientHello SNI=example.org");
+        assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(1));
+        let sni = field(&p, "Server name (SNI)");
+        assert_eq!(sni.value, "example.org");
+        let problem = field(&p, "Problem");
+        assert_eq!(problem.value, "Invalid TLS record length");
+        assert_eq!(p.parsed.problem.as_deref(), Some(problem.value.as_str()));
+        if cut == 0 {
+            assert_eq!(&p.frame.data[sni.range], b"example.org");
+            assert_eq!(problem.range, 40 + end + 3..40 + end + 5);
+        } else {
+            assert_eq!(sni.range, 0..0);
+            assert_eq!(problem.range, 0..0);
+        }
+    }
+}
+
+#[test]
+fn malformed_tls_record_does_not_reenable_handshake_dissection() {
+    let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+    let ccs = [20, 3, 3, 0, 1, 1];
+    let fake = hello();
+    let mut damaged = fake[40..].to_vec();
+    damaged.extend_from_slice(&[22, 3, 3, 0xff, 0xff]);
+    a.process(stream_segment(443, 100, 1, &ccs), &[]);
+    let seq = 100 + ccs.len() as u32;
+    let bad = a.process(stream_segment(443, seq, 2, &damaged), &[]);
+    assert_eq!(
+        bad.parsed.problem.as_deref(),
+        Some("Invalid TLS record length")
+    );
+    let next = a.process(
+        stream_segment(443, seq + damaged.len() as u32, 3, &fake[40..]),
+        &[],
+    );
+    for p in [bad, next] {
+        assert_eq!(p.parsed.application, Some("TLS"));
+        assert!(!p.parsed.info.contains("Hello"));
+        let tree = layers(&p);
+        assert!(tree.iter().any(|l| l.name == "TLS record"));
+        assert!(!tree.iter().any(|l| l.name.starts_with("TLS handshake")));
+    }
+}
+
+#[test]
 fn each_handshake_in_a_record_counts_toward_the_message_budget() {
     let chunk = record(&[14, 0, 0, 0].repeat(64));
     let mut bytes = chunk.repeat(4);
@@ -717,28 +814,30 @@ fn each_handshake_in_a_record_counts_toward_the_message_budget() {
 }
 
 #[test]
-fn tentative_tls_body_bytes_do_not_consume_the_next_http_response() {
+fn tentative_body_bytes_do_not_consume_the_next_http_response() {
     let headers = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
     let next = b"HTTP/1.1 204 No Content\r\n\r\n";
-    for cut in [0, 1, 8] {
-        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
-        a.process(stream_segment(80, 100, 1, headers), &[]);
-        let seq = 100 + headers.len() as u32;
-        let body = a.process(stream_segment(80, seq, 2, &[22]), &[]);
-        assert!(body.parsed.application.is_none());
-        if cut != 0 {
-            a.process(stream_segment(80, seq + 1, 3, &next[..cut]), &[]);
-        }
-        let p = a.process(
-            stream_segment(80, seq + 1 + cut as u32, 4, &next[cut..]),
-            &[],
-        );
-        assert_eq!(p.parsed.application, Some("HTTP"));
-        assert_eq!(p.parsed.info, "HTTP/1.1 204");
-        assert!(p.parsed.problem.is_none());
-        assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(3));
-        if cut == 0 {
-            assert_eq!(field(&p, "Status").value, "204");
+    for prefix in [22, b'H'] {
+        for cut in [0, 1, 8] {
+            let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+            a.process(stream_segment(80, 100, 1, headers), &[]);
+            let seq = 100 + headers.len() as u32;
+            let body = a.process(stream_segment(80, seq, 2, &[prefix]), &[]);
+            assert!(body.parsed.application.is_none());
+            if cut != 0 {
+                a.process(stream_segment(80, seq + 1, 3, &next[..cut]), &[]);
+            }
+            let p = a.process(
+                stream_segment(80, seq + 1 + cut as u32, 4, &next[cut..]),
+                &[],
+            );
+            assert_eq!(p.parsed.application, Some("HTTP"));
+            assert_eq!(p.parsed.info, "HTTP/1.1 204");
+            assert!(p.parsed.problem.is_none());
+            assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(3));
+            if cut == 0 {
+                assert_eq!(field(&p, "Status").value, "204");
+            }
         }
     }
 }
@@ -813,6 +912,77 @@ fn deep_dns_limit_preserves_the_same_valid_prefix_as_standard() {
         );
         assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(1));
         assert!(last.matches(&p));
+    }
+}
+
+#[test]
+fn dns_limit_skips_excess_but_keeps_the_last_partial_message() {
+    let mut dns = (DNS.len() as u16).to_be_bytes().to_vec();
+    dns.extend_from_slice(DNS);
+    let mut next = dns.clone();
+    next[2..4].copy_from_slice(&0x5678u16.to_be_bytes());
+    for (skipped, cut) in [(0, 1), (2, 2), (1, next.len() - 1)] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        let mut bytes = dns.repeat(256 + skipped);
+        bytes.extend_from_slice(&next[..cut]);
+        let first = a.process(stream_segment(53, 100, 1, &bytes), &[]);
+        assert_eq!(first.parsed.dns.len(), 256);
+        assert_eq!(
+            first.parsed.problem.as_deref(),
+            Some("DNS message analysis limit reached")
+        );
+        let last = a.process(
+            stream_segment(53, 100 + bytes.len() as u32, 2, &next[cut..]),
+            &[],
+        );
+        assert_eq!(last.parsed.dns.len(), 1);
+        assert_eq!(last.parsed.dns[0].id, 0x5678);
+        assert_eq!(last.tcp_reassembled_from(), Some(1));
+        assert!(last.parsed.problem.is_none());
+    }
+}
+
+#[test]
+fn queued_dns_tail_cannot_exceed_the_gap_fillers_budget() {
+    let mut dns = (DNS.len() as u16).to_be_bytes().to_vec();
+    dns.extend_from_slice(DNS);
+    let mut bytes = dns.repeat(256);
+    bytes.push(dns[0]);
+    let mut queued = dns[1..].to_vec();
+    queued.push(dns[0]);
+    let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+    a.process(stream_syn(53), &[]);
+    let seq = 100 + bytes.len() as u32;
+    a.process(stream_segment(53, seq, 2, &queued), &[]);
+    let filled = a.process(stream_segment(53, 100, 3, &bytes), &[]);
+    assert_eq!(filled.parsed.dns.len(), 256);
+    assert_eq!(
+        filled.parsed.problem.as_deref(),
+        Some("DNS message analysis limit reached")
+    );
+    assert_eq!(filled.tcp_reassembled_from(), None);
+    let last = a.process(
+        stream_segment(53, seq + queued.len() as u32, 4, &dns[1..]),
+        &[],
+    );
+    assert_eq!(last.parsed.dns[0].id, 0x1234);
+    assert_eq!(last.tcp_reassembled_from(), Some(2));
+}
+
+#[test]
+fn complete_malformed_dns_has_a_diagnostic_not_an_incomplete_label() {
+    for (port, label) in [(53, "DNS"), (5355, "LLMNR")] {
+        let mut a = crate::flow::Analyzer::new(4, AnalysisLevel::Deep);
+        let head = a.process(stream_segment(port, 100, 1, &[0]), &[]);
+        assert!(head.parsed.info.contains("incomplete"));
+        assert!(head.parsed.problem.is_none());
+        let p = a.process(stream_segment(port, 101, 2, &[3, 0x12, 0x34, 0]), &[]);
+        assert_eq!(p.tcp_reassembled_from(), Some(1));
+        assert_eq!(p.parsed.info, format!("{label} message (malformed)"));
+        assert!(p.parsed.dns.is_empty());
+        let problem = field(&p, "Problem");
+        assert_eq!(problem.value, "Truncated DNS header");
+        assert_eq!(problem.range, 0..0);
     }
 }
 

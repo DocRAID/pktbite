@@ -27,6 +27,11 @@ impl Piece {
 }
 
 impl Sequence {
+    pub(super) fn anchor_syn(&mut self, seq: u32) {
+        // A repeated SYN must not rewind bytes already delivered.
+        self.next.get_or_insert(seq.wrapping_add(1));
+    }
+
     pub(super) fn waiting(&self) -> bool {
         !self.queued.is_empty()
     }

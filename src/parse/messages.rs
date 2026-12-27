@@ -56,7 +56,12 @@ impl Messages {
             return;
         }
         if self.parsed.info.is_empty() {
-            self.parsed.info = format!("{} segment (incomplete)", kind.label().unwrap_or("TCP"));
+            let label = kind.label().unwrap_or("TCP");
+            self.parsed.info = if complete {
+                format!("{label} message (malformed)")
+            } else {
+                format!("{label} segment (incomplete)")
+            };
         }
         d.replace_application(
             StreamInfo {
@@ -69,6 +74,16 @@ impl Messages {
             self.parsed.problem,
             self.parsed.dns,
         );
+    }
+
+    pub(crate) fn failed(mut self, p: &mut Packet, reason: &'static str, opaque_tls: bool) {
+        if self.completed.is_none() {
+            Self::unavailable(p, reason, true);
+            return;
+        }
+        // A bad header invalidates the suffix, not earlier complete messages.
+        self.parsed.problem.get_or_insert_with(|| reason.into());
+        self.apply(p, opaque_tls);
     }
 
     pub(crate) fn opaque_retry(p: &mut Packet) {
@@ -126,6 +141,9 @@ pub(super) fn layers(packet: &Packet, stream: StreamInfo, layers: &mut Vec<Layer
         synthetic("First contributing frame", stream.first.to_string()),
         synthetic("Summary", d.info.clone()),
     ];
+    if let Some(problem) = &d.problem {
+        fields.push(synthetic("Problem", problem.clone()));
+    }
     if stream.kind == MessageKind::Tls {
         if let Some((_, sni)) = d.info.split_once(" SNI=") {
             fields.push(synthetic("Server name (SNI)", sni.to_string()));
@@ -200,6 +218,16 @@ impl Decoder {
         self.handshakes.opaque()
     }
 
+    pub(crate) fn reset_framing(&mut self) {
+        if self.opaque_tls() {
+            // Ciphertext remains opaque until a session reset. Only the
+            // record prefix can be pending once handshakes are disabled.
+            self.pending.clear();
+        } else {
+            *self = Self::default();
+        }
+    }
+
     /// The wire walker already decoded these common complete messages. There
     /// is no need to construct a second parse tree or copy their summaries.
     pub(crate) fn standalone(&self, packet: &Packet) -> bool {
@@ -227,17 +255,20 @@ impl Decoder {
         out: &mut Messages,
     ) -> Result<(), &'static str> {
         while !data.is_empty() {
-            if out.count >= MAX_MESSAGES {
-                // Exhausting this frame's budget is not a framing failure.
-                // Keep the same decoded prefix and warning as the wire walker.
-                let reason = match self.kind {
-                    Some(MessageKind::Dns | MessageKind::Llmnr) => {
-                        "DNS message analysis limit reached"
-                    }
-                    _ => "Application message analysis limit reached",
+            let limited = out.count >= MAX_MESSAGES;
+            if limited {
+                let dns = matches!(self.kind, Some(MessageKind::Dns | MessageKind::Llmnr));
+                let reason = if dns {
+                    "DNS message analysis limit reached"
+                } else {
+                    "Application message analysis limit reached"
                 };
                 out.parsed.problem.get_or_insert_with(|| reason.into());
-                return Ok(());
+                if !dns {
+                    return Ok(());
+                }
+                // Only walk length prefixes beyond the DNS budget. The last
+                // partial message can still complete in a later frame.
             }
             let kind = match self.kind {
                 Some(kind) => kind,
@@ -261,8 +292,13 @@ impl Decoder {
                 self.start = self.start.min(source);
             }
             if kind == MessageKind::Http {
-                self.http_line(data, out);
-                return Ok(());
+                let had_prefix = !self.pending.is_empty();
+                if self.http_line(data, out) || !had_prefix {
+                    return Ok(());
+                }
+                // The old probe was body data. Retry this piece once with
+                // an empty prefix and its own frame as the origin.
+                continue;
             }
             let header = if kind == MessageKind::Tls { 5 } else { 2 };
             if kind == MessageKind::Tls
@@ -291,7 +327,9 @@ impl Decoder {
             if self.pending.is_empty() && data.len() >= header {
                 let n = packet_size(kind, data)?;
                 if let Some(whole) = data.get(..n) {
-                    self.decode(kind, whole, out);
+                    if !limited {
+                        self.decode(kind, whole, out);
+                    }
                     data = &data[n..];
                     continue;
                 }
@@ -303,7 +341,14 @@ impl Decoder {
             }
             if self.pending.len() >= header {
                 let size = packet_size(kind, &self.pending)?;
-                let n = data.len().min(size - self.pending.len());
+                let missing = size - self.pending.len();
+                if limited && missing <= data.len() {
+                    // A queued piece can finish a skipped message in this frame.
+                    self.pending.clear();
+                    data = &data[missing..];
+                    continue;
+                }
+                let n = data.len().min(missing);
                 self.pending.extend_from_slice(&data[..n]);
                 data = &data[n..];
                 if self.pending.len() == size {
@@ -384,7 +429,8 @@ impl Decoder {
         out.parsed = parser.p;
     }
 
-    fn http_line(&mut self, data: &[u8], out: &mut Messages) {
+    fn http_line(&mut self, data: &[u8], out: &mut Messages) -> bool {
+        let mut accepted = false;
         let available = MAX_LINE - self.pending.len();
         let line = &data[..available.min(data.len())];
         if let Some(n) = line.iter().position(|&v| v == b'\n') {
@@ -403,15 +449,17 @@ impl Decoder {
             if parser.http(0, bytes) {
                 out.complete(MessageKind::Http, self.start, 1);
                 out.parsed = parser.p;
+                accepted = true;
             }
         } else if line.len() < available {
             self.pending.extend_from_slice(line);
             if http_prefix(&self.pending) {
                 self.kind = Some(MessageKind::Http);
-                return;
+                return true;
             }
         }
         self.pending.clear();
         self.kind = None;
+        accepted
     }
 }
