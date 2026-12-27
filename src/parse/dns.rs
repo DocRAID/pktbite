@@ -6,10 +6,12 @@ use std::{
 };
 
 static QUESTION_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+mod rdata;
 #[cfg(test)]
 mod tests;
 
 pub(super) const MAX_MESSAGES: usize = 256;
+const MAX_DISPLAY_FIELDS: usize = 512;
 
 fn rcode_name(code: u16) -> &'static str {
     match code {
@@ -60,7 +62,7 @@ struct Name<'a> {
 }
 
 impl Name<'_> {
-    fn visit(self, mut emit: impl FnMut(&[u8])) -> Option<usize> {
+    fn visit(self, compression: bool, mut emit: impl FnMut(&[u8])) -> Option<usize> {
         let mut i = self.start;
         let mut bound = self.msg.len();
         let mut consumed = None;
@@ -81,7 +83,7 @@ impl Name<'_> {
                     emit(&self.msg[i + 1..i + 1 + n]);
                     i += n + 1;
                 }
-                192..=255 => {
+                192..=255 if compression => {
                     if i + 2 > bound || jumps == 64 {
                         return None;
                     }
@@ -104,7 +106,7 @@ impl Display for Name<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut sep = "";
         let mut status = Ok(());
-        self.visit(|label| {
+        self.visit(true, |label| {
             status = status.and_then(|_| write!(f, "{sep}{}", Text(label)));
             sep = ".";
         });
@@ -132,6 +134,7 @@ fn dns_type(t: u16) -> &'static str {
         46 => "RRSIG",
         47 => "NSEC",
         48 => "DNSKEY",
+        52 => "TLSA",
         64 => "SVCB",
         65 => "HTTPS",
         252 => "AXFR",
@@ -176,10 +179,24 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         self.bad("DNS message analysis limit reached", 0..0);
     }
 
+    // Limit detail allocations, not validation: one TXT RR alone can contain
+    // thousands of empty strings. Keep diagnostics and the final RCODE visible.
+    fn dns_field(&mut self, name: &'static str, span: Range<usize>, value: impl Display) {
+        if DETAIL {
+            match self.layers.last().unwrap().fields.len() {
+                n if n < MAX_DISPLAY_FIELDS => self.field(name, span, value),
+                MAX_DISPLAY_FIELDS => {
+                    self.field("DNS display limit", 0..0, "Further record fields omitted")
+                }
+                _ => (),
+            }
+        }
+    }
+
     fn edns(&mut self, b: &[u8], header: usize, mut pos: usize, end: usize) -> bool {
-        self.field("Extended RCODE", header + 4..header + 5, b[header + 4]);
-        self.field("EDNS version", header + 5..header + 6, b[header + 5]);
-        self.field(
+        self.dns_field("Extended RCODE", header + 4..header + 5, b[header + 4]);
+        self.dns_field("EDNS version", header + 5..header + 6, b[header + 5]);
+        self.dns_field(
             "DNSSEC OK",
             header + 6..header + 7,
             b[header + 6] & 128 != 0,
@@ -194,8 +211,15 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 self.bad("Invalid EDNS option length", pos + 2..pos + 4);
                 return false;
             }
-            self.field("EDNS option", pos..pos + 2, u16be(b, pos));
-            self.field("EDNS option length", pos + 2..pos + 4, stop - pos - 4);
+            self.dns_field("EDNS option", pos..pos + 2, u16be(b, pos));
+            self.dns_field("EDNS option length", pos + 2..pos + 4, stop - pos - 4);
+            if stop > pos + 4 {
+                self.dns_field(
+                    "EDNS option data",
+                    pos + 4..stop,
+                    rdata::Binary(&b[pos + 4..stop]),
+                );
+            }
             pos = stop;
         }
         true
@@ -224,7 +248,9 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         let id = u16be(b, 0);
         let response = b[2] & 128 != 0;
         let opcode = (b[2] >> 3) & 15;
-        let update = opcode == 5 && !response;
+        let mdns = self.p.application == Some("mDNS");
+        // UPDATE replies can omit all sections or echo the request (RFC 2136 §3.8).
+        let update = opcode == 5 && (!response || u16be(b, 4) != 0);
         let mut zone = 0;
         if update && u16be(b, 4) != 1 {
             self.bad("DNS UPDATE must specify one zone", 4..6);
@@ -234,7 +260,6 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         let mut opt = false;
         let mut summary = None;
         let mut i = 12;
-        let mut remaining = 512;
         let mut questions = (u16be(b, 4) != 0).then(|| QUESTION_KEYS.build_hasher());
         let sections = if update {
             ["Zone", "Prerequisite", "Update", "Additional"]
@@ -243,29 +268,25 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         };
         for (idx, section) in sections.into_iter().enumerate() {
             for _ in 0..u16be(b, 4 + idx * 2) {
-                if remaining == 0 {
-                    self.bad("DNS record analysis limit reached", i..b.len());
-                    return;
-                }
                 let name = Name { msg: b, start: i };
                 let end = if idx == 0 {
                     // Fold ASCII on expanded labels. Keep the label lengths so
                     // embedded dots cannot be confused with label boundaries.
                     let key = questions.as_mut().unwrap();
-                    name.visit(|label| {
+                    name.visit(true, |label| {
                         key.write_u8(label.len() as u8);
                         for byte in label {
                             key.write_u8(byte.to_ascii_lowercase());
                         }
                     })
                 } else {
-                    name.visit(|_| {})
+                    name.visit(true, |_| {})
                 };
                 let Some(j) = end else {
                     self.bad("Invalid DNS name or pointer", i..b.len());
                     return;
                 };
-                self.field(section, i..j, name);
+                self.dns_field(section, i..j, name);
                 let fixed = if idx == 0 { 4 } else { 10 };
                 if j + fixed > b.len() {
                     self.bad("Truncated DNS record", j..b.len());
@@ -273,7 +294,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                 }
                 let ty = u16be(b, j);
                 let kind = dns_type(ty);
-                if remaining == 512 {
+                if summary.is_none() {
                     summary = Some((kind, name));
                 }
                 let class = u16be(b, j + 2);
@@ -281,9 +302,22 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     self.bad("Invalid or duplicate EDNS OPT record", i..j + 2);
                     return;
                 }
-                remaining -= 1;
-                self.field("Type", j..j + 2, format_args!("{kind} ({ty})"));
-                self.field(
+                self.dns_field("Type", j..j + 2, format_args!("{kind} ({ty})"));
+                let class = if mdns && ty != 41 {
+                    self.dns_field(
+                        if idx == 0 {
+                            "Unicast response requested"
+                        } else {
+                            "Cache flush"
+                        },
+                        j + 2..j + 3,
+                        class & 0x8000 != 0,
+                    );
+                    class & 0x7fff
+                } else {
+                    class
+                };
+                self.dns_field(
                     if ty == 41 { "EDNS UDP size" } else { "Class" },
                     j + 2..j + 4,
                     class,
@@ -302,7 +336,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     }
                     continue;
                 }
-                self.field(
+                self.dns_field(
                     if ty == 41 {
                         "EDNS flags / version / extended code"
                     } else {
@@ -312,64 +346,37 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                     u32be(b, j + 4),
                 );
                 let n = usize::from(u16be(b, j + 8));
-                self.field("Data length", j + 8..i, n);
+                self.dns_field("Data length", j + 8..i, n);
                 if n > b.len() - i {
                     self.bad("Truncated DNS record data", i..b.len());
                     return;
                 }
                 let end = i + n;
-                if update && matches!(idx, 1 | 2) {
+                let class = if update && matches!(idx, 1 | 2) {
                     match update_rule(idx, zone, class, ty, u32be(b, j + 4), n) {
                         Ok(true) => {
-                            self.field("RRset without RDATA", j + 8..i, true);
+                            self.dns_field("RRset without RDATA", j + 8..i, true);
                             i = end;
                             continue;
                         }
-                        Ok(false) => (),
+                        Ok(false) => zone,
                         Err(message) => {
                             self.bad(message, j..end);
                             return;
                         }
                     }
-                }
-                match ty {
-                    41 => {
-                        if !self.edns(b, j, i, end) {
-                            return;
-                        }
-                        opt = true;
-                        rcode |= u16::from(b[j + 4]) << 4;
-                    }
-                    1 if n == 4 => self.field("IPv4 address", i..end, ip4(b, i)),
-                    28 if n == 16 => self.field("IPv6 address", i..end, ip6(b, i)),
-                    1 | 28 => {
-                        self.bad("Invalid DNS address length", i..end);
+                } else {
+                    class
+                };
+                if ty == 41 {
+                    if !self.edns(b, j, i, end) {
                         return;
                     }
-                    2 | 5 | 12 | 15 | 33 => {
-                        let offset = match ty {
-                            15 => 2,
-                            33 => 6,
-                            _ => 0,
-                        };
-                        let target = Name {
-                            msg: b,
-                            start: i + offset,
-                        };
-                        if offset >= n || target.visit(|_| {}) != Some(end) {
-                            self.bad("Invalid DNS target name", i..end);
-                            return;
-                        }
-                        if offset >= 2 {
-                            self.field("Priority", i..i + 2, u16be(b, i));
-                        }
-                        if offset == 6 {
-                            self.field("Weight", i + 2..i + 4, u16be(b, i + 2));
-                            self.field("Port", i + 4..i + 6, u16be(b, i + 4));
-                        }
-                        self.field("Target", i + offset..end, target);
-                    }
-                    _ => self.field("Record data (bytes)", i..end, n),
+                    opt = true;
+                    rcode |= u16::from(b[j + 4]) << 4;
+                } else if let Err((message, span)) = self.dns_rdata(&b[..end], i, ty, class, mdns) {
+                    self.bad(message, span);
+                    return;
                 }
                 i = end;
             }
