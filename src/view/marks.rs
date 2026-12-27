@@ -40,6 +40,11 @@ impl Marks {
         self.index(id).is_ok()
     }
 
+    pub(super) fn next(&self, from: u64) -> Option<u64> {
+        let i = self.entries.partition_point(|m| m.id < from);
+        self.entries.get(i).map(|m| m.id)
+    }
+
     pub(super) fn toggle(&mut self, id: u64, marked_only: bool, next: u64) -> bool {
         let i = match self.index(id) {
             Err(i) => {

@@ -14,8 +14,10 @@ use std::{
 
 mod marks;
 mod matches;
+mod visibility;
 use marks::Marks;
 use matches::Matches;
+use visibility::Visibility;
 
 pub enum Store {
     Live(Window),
@@ -76,14 +78,23 @@ struct Selection {
     index: usize,
 }
 
+struct Focus {
+    key: FlowKey,
+    visible: Visibility,
+    // A completion can touch widely separated cold pages. Leave `next` on
+    // that packet and resume at this contributor, not the first one.
+    resolved: usize,
+}
+
 // A display edit keeps the committed rank index by ownership, not by copying
 // packet IDs or re-reading the file. Subsequent edits share the same checkpoint.
 struct Checkpoint {
     filter: DisplayFilter,
     matches: Matches,
     next: u64,
-    focus: Option<FlowKey>,
+    focus: Option<Box<Focus>>,
     marked_only: bool,
+    marks_changed: bool,
     selection: Option<Selection>,
     restore: Option<u64>,
     top: usize,
@@ -95,7 +106,7 @@ pub struct View {
     first: u64,
     next: u64,
     filter: DisplayFilter,
-    focus: Option<FlowKey>,
+    focus: Option<Box<Focus>>,
     marked_only: bool,
     marks: Marks,
     matches: Matches,
@@ -128,7 +139,7 @@ impl View {
         &self.filter
     }
     pub fn focus(&self) -> Option<&FlowKey> {
-        self.focus.as_ref()
+        self.focus.as_ref().map(|f| &f.key)
     }
     pub fn marked_only(&self) -> bool {
         self.marked_only
@@ -148,13 +159,15 @@ impl View {
     pub fn pending(&self, store: &Store) -> bool {
         self.next < store.ids().end
     }
-    fn narrowed(&self) -> bool {
-        !self.filter.is_empty() || self.focus.is_some() || self.marked_only
+    fn sparse_marks(&self) -> bool {
+        self.marked_only && self.focus.is_none()
     }
     pub fn len(&self) -> usize {
-        if self.marked_only {
+        if let Some(focus) = &self.focus {
+            focus.visible.len()
+        } else if self.marked_only {
             self.marks.visible()
-        } else if self.narrowed() {
+        } else if !self.filter.is_empty() {
             self.matches.len()
         } else {
             self.scanned() as usize
@@ -164,9 +177,14 @@ impl View {
         self.len() == 0
     }
     pub fn id(&mut self, index: usize) -> io::Result<Option<u64>> {
-        if self.marked_only {
+        if let Some(focus) = &mut self.focus {
+            match focus.visible.candidate(index)? {
+                Some(slot) => self.matches.id(slot),
+                None => Ok(None),
+            }
+        } else if self.marked_only {
             Ok(self.marks.id(index, self.next))
-        } else if self.narrowed() {
+        } else if !self.filter.is_empty() {
             self.matches.id(index)
         } else {
             Ok((index < self.len()).then(|| self.first + index as u64))
@@ -176,9 +194,14 @@ impl View {
         if !(self.first..self.next).contains(&id) {
             return Ok(None);
         }
-        if self.marked_only {
+        if let Some(focus) = &mut self.focus {
+            match self.matches.position(id)? {
+                Some(slot) => focus.visible.position(slot),
+                None => Ok(None),
+            }
+        } else if self.marked_only {
             Ok(self.marks.position(id))
-        } else if self.narrowed() {
+        } else if !self.filter.is_empty() {
             self.matches.position(id)
         } else {
             Ok(Some((id - self.first) as usize))
@@ -239,8 +262,15 @@ impl View {
                 filter: old.unwrap_or_else(|| self.filter.clone()),
                 matches: std::mem::take(&mut self.matches),
                 next: self.next,
-                focus: self.focus.clone(),
+                focus: self.focus.as_mut().map(|f| {
+                    Box::new(Focus {
+                        key: f.key.clone(),
+                        visible: std::mem::take(&mut f.visible),
+                        resolved: std::mem::take(&mut f.resolved),
+                    })
+                }),
                 marked_only: self.marked_only,
+                marks_changed: false,
                 selection: self.selection,
                 restore: self.restore,
                 top: self.top,
@@ -262,9 +292,9 @@ impl View {
         self.follow = saved.follow;
         self.matches = saved.matches;
         self.next = saved.next;
-        // Marks can change even while a pass is in progress. Restore their
-        // ranks from the current sparse mark list, never a stale copy of it.
-        if self.marked_only {
+        // Sparse mark ranks are shared between passes; a saved focus owns
+        // its ranks and can reuse them unless a mark actually changed.
+        if self.marked_only && (self.focus.is_none() || saved.marks_changed) {
             self.rebuild();
         }
         self.top = saved.top;
@@ -274,6 +304,10 @@ impl View {
     fn rebuild(&mut self) {
         self.next = self.first;
         self.matches = Matches::default();
+        if let Some(focus) = &mut self.focus {
+            focus.visible = Visibility::default();
+            focus.resolved = 0;
+        }
         self.marks.reset();
         // Until a pass reaches the requested ID, row zero is only provisional.
         // Explicit navigation clears restore in select().
@@ -291,7 +325,13 @@ impl View {
     }
     pub fn focus_on(&mut self, flow: Option<FlowKey>) {
         self.begin_change(None);
-        self.focus = flow;
+        self.focus = flow.map(|key| {
+            Box::new(Focus {
+                key,
+                visible: Visibility::default(),
+                resolved: 0,
+            })
+        });
         self.follow = false;
     }
     pub fn toggle_marked_only(&mut self) {
@@ -299,10 +339,33 @@ impl View {
         self.marked_only = !self.marked_only;
         self.follow = false;
     }
-    pub fn toggle_mark(&mut self) -> Option<bool> {
-        let selection = self.selection?;
-        let marked = self.marks.toggle(selection.id, self.marked_only, self.next);
-        if self.marked_only {
+    pub fn toggle_mark(&mut self) -> io::Result<Option<bool>> {
+        let Some(selection) = self.selection else {
+            return Ok(None);
+        };
+        let sparse = self.sparse_marks();
+        if self.marked_only && !sparse {
+            // Resolve the replacement before modifying either the mark or the
+            // visibility bit. Both candidate and rank pages can be on disk.
+            let row = if selection.index + 1 < self.len() {
+                self.row(selection.index + 1)?.map(|s| Selection {
+                    index: selection.index,
+                    ..s
+                })
+            } else if selection.index > 0 {
+                self.row(selection.index - 1)?
+            } else {
+                None
+            };
+            let slot = self.matches.position(selection.id)?.unwrap();
+            self.focus.as_mut().unwrap().visible.set(slot, false)?;
+            self.select(row);
+        }
+        let marked = self.marks.toggle(selection.id, sparse, self.next);
+        if let Some(saved) = &mut self.checkpoint {
+            saved.marks_changed = true;
+        }
+        if sparse {
             let index = selection.index.min(self.len().saturating_sub(1));
             self.select(
                 self.marks
@@ -310,7 +373,7 @@ impl View {
                     .map(|id| Selection { id, index }),
             );
         }
-        Some(marked)
+        Ok(Some(marked))
     }
     pub fn clear(&mut self) {
         self.checkpoint = None;
@@ -322,43 +385,87 @@ impl View {
         self.rebuild();
     }
 
-    fn accepts(filter: &DisplayFilter, focus: Option<&FlowKey>, p: &Packet) -> bool {
-        focus.is_none_or(|key| p.in_flow(key)) && filter.matches(p)
-    }
-
-    fn observe(&mut self, p: &Packet) -> io::Result<()> {
-        // Newly indexed packets can't have been marked yet.
-        if !self.marked_only
-            && self.narrowed()
-            && Self::accepts(&self.filter, self.focus.as_ref(), p)
-        {
-            self.matches.push(p.frame.id)?;
+    fn observe(&mut self, p: &Packet, started: Instant) -> io::Result<()> {
+        let id = p.frame.id;
+        if let Some(focus) = &mut self.focus {
+            let direct = p.in_flow(&focus.key);
+            // The completion resolves the tuple even if this particular
+            // frame is filtered out or unmarked. Older candidates have
+            // already passed the display filter on their own packet.
+            if direct && !p.parsed.ip_fragment_frames().is_empty() {
+                for (i, &prior) in p
+                    .parsed
+                    .ip_fragment_frames()
+                    .iter()
+                    .enumerate()
+                    .skip(focus.resolved)
+                {
+                    if prior < self.first
+                        || prior == id
+                        || (self.marked_only && !self.marks.contains(prior))
+                    {
+                        continue;
+                    }
+                    if let Some(slot) = self.matches.position(prior)? {
+                        if focus.visible.set(slot, true)? {
+                            if let Some(s) = self.selection.as_mut().filter(|s| prior < s.id) {
+                                s.index += 1;
+                            }
+                        }
+                    }
+                    if started.elapsed() >= Duration::from_millis(8) {
+                        focus.resolved = i + 1;
+                        return Ok(());
+                    }
+                }
+                focus.resolved = 0;
+            }
+            if (direct || p.parsed.fragment.is_some())
+                && (!self.marked_only || self.marks.contains(id))
+                && self.filter.matches(p)
+            {
+                focus.visible.push(&mut self.matches, id, direct)?;
+            }
+        } else if !self.marked_only && !self.filter.is_empty() && self.filter.matches(p) {
+            self.matches.push(id)?;
         }
-        self.next = p.frame.id + 1;
+        self.next = id + 1;
         Ok(())
     }
 
     fn scan(&mut self, store: &mut Store, end: u64) -> io::Result<()> {
-        if !self.narrowed() {
-            self.next = end;
-        } else if self.marked_only {
+        if self.sparse_marks() {
             let filter = &self.filter;
-            let focus = self.focus.as_ref();
             self.marks.scan(&mut self.next, end, |id| {
-                if filter.is_empty() && focus.is_none() {
+                if filter.is_empty() {
                     return Ok(true);
                 }
                 let mut matched = false;
                 store.visit(id, None, |p| {
-                    matched = Self::accepts(filter, focus, p);
+                    matched = filter.matches(p);
                     Ok(())
                 })?;
                 Ok(matched)
             })?;
+        } else if self.focus.is_none() && self.filter.is_empty() {
+            self.next = end;
         } else {
             let start = Instant::now();
             while self.next < end {
-                store.visit(self.next, None, |p| self.observe(p))?;
+                // Unmarked frames matter only if a hidden marked fragment
+                // could be resolved by a subsequent completion.
+                if self.marked_only
+                    && self
+                        .focus
+                        .as_ref()
+                        .is_some_and(|f| f.resolved == 0 && self.matches.len() == f.visible.len())
+                {
+                    self.next = self.marks.next(self.next).unwrap_or(end).min(end);
+                    if self.next == end {
+                        break;
+                    }
+                }
+                store.visit(self.next, None, |p| self.observe(p, start))?;
                 if start.elapsed() >= Duration::from_millis(8) {
                     break;
                 }
@@ -380,12 +487,23 @@ impl View {
             self.first = range.start;
             self.next = range.start;
             self.matches = Matches::default();
+            if let Some(focus) = &mut self.focus {
+                focus.visible = Visibility::default();
+                focus.resolved = 0;
+            }
             self.marks = Marks::default();
             self.selection = None;
         } else if self.first != range.start {
             self.marks
-                .evict_before(range.start, self.marked_only, self.next);
+                .evict_before(range.start, self.sparse_marks(), self.next);
+            let previous = self.matches.len();
             self.matches.evict_before(range.start);
+            if let Some(focus) = &mut self.focus {
+                focus.visible.evict(previous - self.matches.len());
+                if self.next < range.start {
+                    focus.resolved = 0;
+                }
+            }
             self.first = range.start;
             self.next = self.next.max(range.start);
             if let Some(id) = self.selected() {
@@ -401,12 +519,13 @@ impl View {
         if advance_source && self.next == range.end {
             if let Store::Offline(file) = store {
                 if file.loading() {
-                    // Offline::step has an infallible observer. Leave `next` at
-                    // the first failed packet, even if indexing moves past it.
+                    // An infallible observer cannot stop the reader. Leave
+                    // `next` at the first failed or partially resolved packet.
                     let mut observed = Ok(());
+                    let started = Instant::now();
                     let indexed = file.step(|p| {
-                        if observed.is_ok() {
-                            observed = self.observe(p);
+                        if observed.is_ok() && self.next == p.frame.id {
+                            observed = self.observe(p, started);
                         }
                     });
                     observed?;
@@ -424,8 +543,11 @@ impl View {
                 if wanted < self.next || self.next >= range.end {
                     if let Some(index) = self.position(wanted)? {
                         self.selection = Some(Selection { id: wanted, index });
+                        self.restore = None;
+                    } else if self.focus.is_none() || (!self.pending(store) && !store.loading()) {
+                        // A later completion may still expose the wanted row.
+                        self.restore = None;
                     }
-                    self.restore = None;
                 }
             }
             if self.selection.is_none() {
@@ -608,6 +730,190 @@ mod tests {
         }
     }
 
+    fn udp_frames() -> [Frame; 8] {
+        let frame = |id, set: u8, flags: u16, data: &[u8]| {
+            let mut ip = vec![
+                0x45, 0, 0, 0, 0, set, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+            ];
+            ip[2..4].copy_from_slice(&(20 + data.len() as u16).to_be_bytes());
+            ip[6..8].copy_from_slice(&flags.to_be_bytes());
+            ip.extend_from_slice(data);
+            Frame {
+                id,
+                iface: "capture".into(),
+                linktype: 101,
+                original_len: ip.len() as u32,
+                data: ip.into(),
+                ..Frame::default()
+            }
+        };
+        let udp = [0x11, 0x5c, 0x15, 0xb3, 0, 16, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let tail = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4];
+        [
+            frame(1, 7, 1, &tail),
+            frame(2, 8, 1, b"separate"),
+            frame(3, 7, 1, &tail), // Exact IPv4 duplicate: a distinct wire frame.
+            frame(4, 9, 0, &udp),
+            frame(5, 7, 0x2000, &udp[..8]),
+            frame(6, 8, 0x2000, &[0x11, 0x5c, 0x15, 0xb4, 0, 16, 0, 0]),
+            frame(7, 10, 0x2000, &udp[..8]), // Already matches before completion.
+            frame(8, 10, 1, &udp[8..]),
+        ]
+    }
+
+    fn assert_rows(view: &mut View, ids: &[u64]) {
+        assert_eq!(view.len(), ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(view.id(i).unwrap(), Some(id));
+            assert_eq!(view.position(id).unwrap(), Some(i));
+        }
+        assert_eq!(view.id(ids.len()).unwrap(), None);
+    }
+
+    #[test]
+    fn offline_focus_resolves_only_its_datagrams_and_filters_original_frames() {
+        use crate::pcap_io::Recording;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fragments.pcapng");
+        let frames = udp_frames();
+        let key = crate::parse::decode(frames[3].clone(), AnalysisLevel::Deep)
+            .flow_key()
+            .unwrap();
+        let mut recording = Recording::create(&path, &[], 0, 0).unwrap();
+        for f in &frames {
+            recording.write(f).unwrap();
+        }
+        recording.finish().unwrap();
+        let file = Offline::open(&path, vec![], AnalysisLevel::Deep).unwrap();
+        let mut store = Store::Offline(Box::new(file));
+        let mut view = View::new(DisplayFilter::default(), false);
+        view.focus_on(Some(key.clone()));
+        while store.loading() || view.pending(&store) {
+            view.sync(&mut store, true).unwrap();
+        }
+        assert_rows(&mut view, &[1, 3, 4, 5, 7, 8]);
+        assert!(!view.select_id(2).unwrap());
+        assert!(view.select_id(8).unwrap());
+        for (backwards, wanted) in [(false, 1), (true, 3)] {
+            let mut find = Find::new(Search::parse("hex:de ad be ef").unwrap(), &view, backwards);
+            while find.step(&mut view, &mut store).unwrap().is_none() {}
+            assert_eq!(view.selected(), Some(wanted));
+        }
+
+        view.set_filter("frame.number < 4", AnalysisLevel::Deep)
+            .unwrap();
+        while view.next < 5 {
+            view.scan(&mut store, 5).unwrap();
+        }
+        assert!(view.is_empty());
+        // Force a yield inside #5. The first revealed row is navigable
+        // while the completion is pending, and the whole pass can be dropped.
+        let expired = Instant::now() - Duration::from_secs(1);
+        store.visit(5, None, |p| view.observe(p, expired)).unwrap();
+        assert_eq!(view.next, 5);
+        assert_rows(&mut view, &[1]);
+        view.focus_on(None);
+        assert!(view.cancel_rebuild());
+        assert_eq!(view.focus(), Some(&key));
+        assert_eq!((view.selected(), view.current()), (Some(3), Some(1)));
+        assert_rows(&mut view, &[1, 3, 4, 5, 7, 8]);
+
+        // Replayed notes must resolve #1/#3 even though #5 fails the filter.
+        view.set_filter("frame.number < 4", AnalysisLevel::Deep)
+            .unwrap();
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[1, 3]);
+        view.set_filter("port 5555", AnalysisLevel::Deep).unwrap();
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[4, 5, 7, 8]);
+        view.focus_on(None);
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[4, 5, 7, 8]);
+    }
+
+    #[test]
+    fn live_focus_keeps_retained_contributors_and_adjusts_selection_on_late_insertion() {
+        let mut analyzer = crate::flow::Analyzer::new(8, AnalysisLevel::Deep);
+        let mut ring = PacketBuffer::new(4);
+        let mut frames = udp_frames().into_iter();
+        let mut push = |ring: &mut PacketBuffer| {
+            let packet = analyzer.process(frames.next().unwrap(), &[]);
+            ring.push(Arc::new(packet), &mut Vec::new());
+        };
+        for _ in 0..4 {
+            push(&mut ring);
+        }
+        let mut store = Store::Live(ring.window.clone());
+        let mut view = View::new(DisplayFilter::default(), false);
+        view.focus_on(ring.window.get(4).unwrap().flow_key());
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[4]);
+        push(&mut ring);
+        store = Store::Live(ring.window.clone());
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[3, 4, 5]);
+        assert_eq!((view.selected(), view.current()), (Some(4), Some(1)));
+        view.move_by(-1).unwrap();
+        assert_eq!(view.selected(), Some(3));
+        push(&mut ring);
+        push(&mut ring);
+        store = Store::Live(ring.window.clone());
+        assert_eq!(view.sync(&mut store, false).unwrap(), Some(3));
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[4, 5, 7]);
+        assert_eq!(view.selected(), Some(4));
+        view.end(true).unwrap();
+        push(&mut ring);
+        store = Store::Live(ring.window);
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[5, 7, 8]);
+        assert_eq!((view.selected(), view.current()), (Some(8), Some(2)));
+    }
+
+    #[test]
+    fn focused_marks_resolve_through_unmarked_completions_and_survive_cancel() {
+        let mut analyzer = crate::flow::Analyzer::new(8, AnalysisLevel::Deep);
+        let mut ring = PacketBuffer::new(8);
+        for f in udp_frames() {
+            ring.push(Arc::new(analyzer.process(f, &[])), &mut Vec::new());
+        }
+        let key = ring.window.get(5).unwrap().flow_key();
+        let mut store = Store::Live(ring.window);
+        let mut view = View::new(DisplayFilter::default(), false);
+        finish(&mut view, &mut store);
+        for id in [4, 1] {
+            assert!(view.select_id(id).unwrap());
+            assert_eq!(view.toggle_mark().unwrap(), Some(true));
+        }
+        view.toggle_marked_only();
+        view.focus_on(key);
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[1, 4]);
+        assert_eq!(view.selected(), Some(1));
+        view.toggle_marked_only();
+        while view.next < 6 {
+            view.scan(&mut store, 6).unwrap();
+        }
+        assert!(view.select_id(3).unwrap());
+        assert_eq!(view.toggle_mark().unwrap(), Some(true));
+        assert!(view.cancel_rebuild());
+        finish(&mut view, &mut store);
+        assert_rows(&mut view, &[1, 3, 4]);
+        assert_eq!(view.selected(), Some(1));
+        assert_eq!(view.toggle_mark().unwrap(), Some(false));
+        assert_eq!((view.selected(), view.current()), (Some(3), Some(0)));
+        view.set_filter("frame.number == 4", AnalysisLevel::Deep)
+            .unwrap();
+        assert!(view.cancel_rebuild());
+        assert!(!view.pending(&store));
+        assert_rows(&mut view, &[3, 4]);
+        view.end(false).unwrap();
+        assert_eq!(view.toggle_mark().unwrap(), Some(false));
+        assert_eq!(view.selected(), Some(3));
+        assert_eq!(view.toggle_mark().unwrap(), Some(false));
+        assert_eq!((view.selected(), view.mark_count()), (None, 0));
+    }
+
     #[test]
     fn cancelling_superseded_passes_recovers_ranks_and_current_marks_without_rescanning() {
         let mut ring = PacketBuffer::new(64);
@@ -618,13 +924,13 @@ mod tests {
         let mut v = View::new(DisplayFilter::parse("tcp").unwrap(), false);
         finish(&mut v, &mut store);
         v.select_id(49).unwrap();
-        v.toggle_mark();
+        v.toggle_mark().unwrap();
         v.viewport(5);
         let top = v.top;
         v.set_filter("udp", AnalysisLevel::Standard).unwrap();
         v.scan(&mut store, 11).unwrap();
         v.select_id(8).unwrap();
-        v.toggle_mark();
+        v.toggle_mark().unwrap();
         v.set_filter("frame.number < 4", AnalysisLevel::Standard)
             .unwrap();
         v.scan(&mut store, 7).unwrap();
@@ -660,7 +966,7 @@ mod tests {
         finish(&mut v, &mut store);
         for id in [1, 7] {
             v.select_id(id).unwrap();
-            v.toggle_mark();
+            v.toggle_mark().unwrap();
         }
         v.set_filter("tcp", AnalysisLevel::Standard).unwrap();
         // Stop before #7, as sync does when a filtering quantum runs out.
@@ -702,7 +1008,7 @@ mod tests {
         finish(&mut view, &mut store);
         for id in [11, 6, 8, 7, 13, 14, 9] {
             assert!(view.select_id(id).unwrap());
-            assert_eq!(view.toggle_mark(), Some(true));
+            assert_eq!(view.toggle_mark().unwrap(), Some(true));
         }
         assert!(!view.follow);
         view.toggle_marked_only();
@@ -714,7 +1020,7 @@ mod tests {
             (10, 4, Some(9))
         );
         assert!(!view.select_id(8).unwrap());
-        assert_eq!(view.toggle_mark(), Some(false));
+        assert_eq!(view.toggle_mark().unwrap(), Some(false));
         assert_eq!((view.current(), view.selected()), (Some(1), Some(11)));
         view.move_by(isize::MIN).unwrap();
         assert_eq!(view.selected(), Some(7));
@@ -832,20 +1138,20 @@ mod tests {
         let mut store = Store::Live(ring.window);
         let mut view = View::new(DisplayFilter::default(), true);
         view.sync(&mut store, true).unwrap();
-        view.toggle_mark();
+        view.toggle_mark().unwrap();
         let mut find = Find::new(Search::parse("hex:02").unwrap(), &view, false);
         assert_eq!(find.step(&mut view, &mut store).unwrap(), Some(true));
         assert_eq!(view.selected(), Some(2));
-        view.toggle_mark();
+        view.toggle_mark().unwrap();
         view.toggle_marked_only();
         view.sync(&mut store, true).unwrap();
         assert_eq!(
             (view.len(), view.id(0).unwrap(), view.id(1).unwrap()),
             (2, Some(2), Some(8))
         );
-        view.toggle_mark();
+        view.toggle_mark().unwrap();
         assert_eq!((view.len(), view.selected()), (1, Some(8)));
-        view.toggle_mark();
+        view.toggle_mark().unwrap();
         assert!(view.is_empty() && view.selected().is_none());
     }
 }

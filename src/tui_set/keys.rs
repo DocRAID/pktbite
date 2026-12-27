@@ -196,7 +196,7 @@ impl App {
                 }
             }
             Char('m' | ' ') => {
-                if self.view.toggle_mark().is_none() {
+                if self.view.toggle_mark()?.is_none() {
                     self.note("No packet selected");
                 }
             }
