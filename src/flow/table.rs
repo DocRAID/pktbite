@@ -2,8 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 
-// Slots never move relative to one another. Relinking an existing key on a hit
-// needs neither a second hash lookup nor an allocation.
+// Relinking an existing key on a hit needs neither a second hash lookup
+// nor an allocation. Only explicit removal can move another slot.
 struct Slot<K, V> {
     key: K,
     value: V,
@@ -49,6 +49,29 @@ impl<K: Clone + Eq + Hash, V: Default> Table<K, V> {
         } else {
             self.newest = older;
         }
+    }
+
+    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+        let i = self.index.remove(key)?;
+        self.detach(i);
+        let removed = self.slots.swap_remove(i);
+        // The old last slot now occupies i. Repair its index and both links
+        // without counting an eviction or changing the recency of survivors.
+        if let Some(slot) = self.slots.get(i) {
+            *self.index.get_mut(&slot.key).expect("indexed slot") = i;
+            let (older, newer) = (slot.older, slot.newer);
+            if let Some(j) = older {
+                self.slots[j].newer = Some(i);
+            } else {
+                self.oldest = Some(i);
+            }
+            if let Some(j) = newer {
+                self.slots[j].older = Some(i);
+            } else {
+                self.newest = Some(i);
+            }
+        }
+        Some(removed.value)
     }
 
     pub fn touch(&mut self, key: &K) -> Option<&mut V> {
@@ -121,5 +144,37 @@ impl<K: Clone + Eq + Hash, V: Default> Table<K, V> {
                 row(&slot.key, &slot.value)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_preserves_victims_and_moved_slot_lookups() {
+        let mut table = Table::new(4);
+        for key in 1u64..=4 {
+            *table.touch(&key).unwrap() = key;
+        }
+        // Recency 1,2,4,3: removing 1 moves 4, which has two neighbors.
+        assert_eq!(*table.touch(&3).unwrap(), 3);
+        assert_eq!(table.remove(&1), Some(1));
+        assert_eq!(table.remove(&1), None);
+        assert_eq!(*table.touch(&4).unwrap(), 4);
+        *table.touch(&5).unwrap() = 5;
+        assert_eq!(table.evictions, 0);
+        *table.touch(&6).unwrap() = 6;
+        assert_eq!(table.evictions, 1);
+        assert_eq!(table.top(4, |v| *v, |k, _| *k), [6, 5, 4, 3]);
+
+        // Removing 6 moves the new newest slot; removing 5 moves the oldest.
+        assert_eq!(table.remove(&6), Some(6));
+        assert_eq!(table.remove(&5), Some(5));
+        assert_eq!(table.remove(&4), Some(4));
+        assert_eq!(table.remove(&3), Some(3));
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.evictions, 1);
+        assert_eq!(*table.touch(&1).unwrap(), 0);
     }
 }

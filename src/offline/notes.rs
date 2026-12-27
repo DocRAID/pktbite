@@ -22,7 +22,8 @@ pub(super) struct Notes {
 
 type Note = (
     Vec<DnsMeta>,
-    Option<(u64, bool)>,
+    Vec<Option<std::num::NonZeroU64>>,
+    Option<(u64, bool, Box<[u64]>)>,
     Option<StreamInfo>,
     String,
     Option<String>,
@@ -42,10 +43,24 @@ impl Notes {
         let start = self.pending.len();
         let offset = self.flushed + start as u64;
         self.pending.resize(start + HEADER, 0);
-        let context = ip.map(|ip| (ip.first, d.fragment.as_ref().unwrap().pseudo_known));
+        let context = ip.map(|ip| {
+            (
+                ip.first,
+                d.fragment.as_ref().unwrap().pseudo_known,
+                &ip.frames,
+            )
+        });
+        // Public DNS serialization intentionally hides the per-process key.
+        // Keep it in a separate private sequence without copying the DNS list.
+        struct Keys<'a>(&'a [DnsMeta]);
+        impl serde::Serialize for Keys<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|m| m.question_key))
+            }
+        }
         serde_json::to_writer(
             &mut self.pending,
-            &(&d.dns, context, d.stream, &d.info, &d.problem),
+            &(&d.dns, Keys(&d.dns), context, d.stream, &d.info, &d.problem),
         )?;
         let len = self.pending.len() - start - HEADER;
         let bytes = ip.map_or(&[][..], |ip| &ip.bytes[..]);
@@ -103,11 +118,15 @@ impl Notes {
         }
         self.buffer.resize(len, 0);
         disk.read(payload, &mut self.buffer)?;
-        let (dns, context, stream, info, problem): Note = serde_json::from_slice(&self.buffer)?;
-        if let Some((first, pseudo_known)) = context {
+        let (mut dns, keys, context, stream, info, problem): Note =
+            serde_json::from_slice(&self.buffer)?;
+        for (message, key) in dns.iter_mut().zip(keys) {
+            message.question_key = key;
+        }
+        if let Some((first, pseudo_known, frames)) = context {
             let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, count).collect();
             disk.read(payload + len as u64, Arc::get_mut(&mut bytes).unwrap())?;
-            parse::attach_datagram(packet, first, bytes, pseudo_known);
+            parse::attach_datagram(packet, first, bytes, pseudo_known, frames);
         }
         if let Some(s) = stream {
             packet.parsed.stream = Some(s);
@@ -140,6 +159,7 @@ mod tests {
                 DnsMeta {
                     id: id + 1,
                     response_ns: Some(id as u64),
+                    question_key: std::num::NonZeroU64::new(id as u64),
                     ..Default::default()
                 },
             ];

@@ -90,9 +90,14 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         };
         self.p.tcp = Some(meta);
         if b.len() < size {
+            if meta.syn() && self.level >= AnalysisLevel::Standard {
+                self.p.tcp_options = Some(Box::default());
+            }
             return;
         }
-        self.tcp_options(b);
+        if b.len() > 20 {
+            self.tcp_options(b);
+        }
         self.p.payload = seg.start + size..seg.end;
         if !seg.more && !meta.rst() && meta.payload_len != 0 {
             self.application(true, meta.payload_len as usize);
@@ -113,6 +118,11 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
     }
 
     fn tcp_options(&mut self, b: &[u8]) {
+        let mut options = TcpOptions {
+            complete: true,
+            ..Default::default()
+        };
+        let track = self.level >= AnalysisLevel::Standard && !DETAIL;
         let mut i = 20;
         while i < b.len() {
             let kind = b[i];
@@ -127,6 +137,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             }
             let n = usize::from(b.get(i + 1).copied().unwrap_or(0));
             if n < 2 || i + n > b.len() {
+                options.complete = false;
                 self.bad("Invalid TCP option length", i..b.len());
                 break;
             }
@@ -141,18 +152,26 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                         format_args!("{shift} (×{})", 1u32 << shift.min(14)),
                     );
                     if shift > 14 {
+                        options.complete = false;
                         self.bad("TCP window scale exceeds 14", i + 2..end);
+                    } else if options.window_scale.replace(shift).is_some() {
+                        options.complete = false;
+                        self.bad("Duplicate TCP window scale option", i..end);
                     }
                 }
-                (4, 2) => self.field("SACK permitted", i..end, true),
+                (4, 2) => {
+                    self.field("SACK permitted", i..end, true);
+                    options.sack_permitted = true;
+                }
                 (5, n) if n >= 10 && n % 8 == 2 => {
-                    if DETAIL {
-                        for j in (i + 2..end).step_by(8) {
-                            self.field(
-                                "SACK block",
-                                j..j + 8,
-                                format_args!("{}..{}", u32be(b, j), u32be(b, j + 4)),
-                            );
+                    for j in (i + 2..end).step_by(8) {
+                        let (left, right) = (u32be(b, j), u32be(b, j + 4));
+                        self.field("SACK block", j..j + 8, format_args!("{left}..{right}"));
+                        if right.wrapping_sub(left) as i32 <= 0 {
+                            options.complete = false;
+                            self.bad("Invalid SACK block extent", j..j + 8);
+                        } else if track {
+                            options.sacks.push((left, right));
                         }
                     }
                 }
@@ -160,10 +179,21 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                     self.field("Timestamp value", i + 2..i + 6, u32be(b, i + 2));
                     self.field("Timestamp echo", i + 6..end, u32be(b, i + 6));
                 }
-                (2..=5 | 8, _) => self.bad("Unexpected TCP option size", i..end),
+                (2..=5 | 8, _) => {
+                    options.complete = false;
+                    self.bad("Unexpected TCP option size", i..end);
+                }
                 _ => self.field("TCP option", i..end, format_args!("kind {kind}, {n} bytes")),
             }
             i = end;
+        }
+        if track
+            && (!options.complete
+                || options.window_scale.is_some()
+                || options.sack_permitted
+                || !options.sacks.is_empty())
+        {
+            self.p.tcp_options = Some(Box::new(options));
         }
     }
 
@@ -199,6 +229,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
             17,
             6,
         );
+        self.p.udp_payload_len = Some((declared - 8) as u32);
         self.p.payload = seg.start + 8..end;
         if !seg.more && declared > 8 {
             self.application(false, declared - 8);

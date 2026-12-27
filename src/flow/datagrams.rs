@@ -3,6 +3,9 @@ use super::Traffic;
 const TIMEOUT: u64 = 60 * super::SECOND;
 const MAX_FRAME_DISTANCE: u64 = 65_536;
 const MAX_FRAGMENTS: usize = 256;
+// Keep a separate budget for wire frames: IPv4 duplicates need IDs but
+// consume no range slots. Allow a full set to be seen twice.
+const MAX_FRAMES: usize = 2 * MAX_FRAGMENTS;
 
 pub(super) struct Part<'a> {
     pub(super) frame: u64,
@@ -18,6 +21,7 @@ pub(super) struct Part<'a> {
 
 pub(super) struct Completed {
     pub(super) first: u64,
+    pub(super) frames: Box<[u64]>,
     pub(super) traffic: Traffic,
     pub(super) prior_findings: u64,
     pub(super) bytes: Vec<u8>,
@@ -72,35 +76,30 @@ impl Datagram {
             });
         }
         let fragments = self.fragments.as_mut().ok_or("Discarded IP fragment set")?;
-        // Exact IPv4 duplicates contribute traffic but not payload coverage.
-        fragments.traffic.add(part.wire_len);
-        let warning = part.warning;
-        match fragments.insert(part) {
+        let complete = match fragments.insert(&part) {
+            Ok(complete) => complete,
             Err(reason) => {
                 self.fragments = None;
-                Err(reason)
+                return Err(reason);
             }
-            Ok(false) => {
-                fragments.prior_findings += u64::from(warning);
-                Ok(None)
-            }
-            Ok(true) => {
-                let first = self.window.take().expect("active fragment window").first;
-                let fragments = self.fragments.take().expect("complete fragments");
-                Ok(Some(Completed {
-                    first,
-                    traffic: fragments.traffic,
-                    prior_findings: fragments.prior_findings,
-                    bytes: fragments.assemble(),
-                }))
-            }
+        };
+        // Exact IPv4 duplicates contribute traffic and frame IDs but no coverage.
+        fragments.traffic.add(part.wire_len);
+        fragments.frames.push(part.frame);
+        if !complete {
+            fragments.prior_findings += u64::from(part.warning);
+            return Ok(None);
         }
+        let first = self.window.take().expect("active fragment window").first;
+        let fragments = self.fragments.take().expect("complete fragments");
+        Ok(Some(fragments.complete(first)))
     }
 }
 
 #[derive(Default)]
 struct Fragments {
     traffic: Traffic,
+    frames: Vec<u64>,
     prior_findings: u64,
     ipv6: bool,
     final_end: Option<usize>,
@@ -127,7 +126,10 @@ impl Span {
 }
 
 impl Fragments {
-    fn insert(&mut self, part: Part<'_>) -> Result<bool, &'static str> {
+    fn insert(&mut self, part: &Part<'_>) -> Result<bool, &'static str> {
+        if self.frames.len() == MAX_FRAMES {
+            return Err("Too many IP fragment frames");
+        }
         if self.ipv6 != part.ipv6 {
             return Err("Inconsistent IP fragment version");
         }
@@ -206,15 +208,23 @@ impl Fragments {
         Ok(self.final_end == Some(needed))
     }
 
-    fn assemble(self) -> Vec<u8> {
-        if !self.reorder {
-            return self.bytes;
+    fn complete(self, first: u64) -> Completed {
+        let bytes = if self.reorder {
+            let mut ordered = Vec::with_capacity(self.bytes.len());
+            for range in self.ranges {
+                ordered.extend_from_slice(range.stored(&self.bytes));
+            }
+            ordered
+        } else {
+            self.bytes
+        };
+        Completed {
+            first,
+            frames: self.frames.into_boxed_slice(),
+            traffic: self.traffic,
+            prior_findings: self.prior_findings,
+            bytes,
         }
-        let mut ordered = Vec::with_capacity(self.bytes.len());
-        for range in self.ranges {
-            ordered.extend_from_slice(range.stored(&self.bytes));
-        }
-        ordered
     }
 }
 
@@ -247,6 +257,7 @@ mod tests {
             let middle = part(first + 2, 8, true, b"ijklmnop");
             let done = d.push(middle).unwrap().unwrap();
             assert_eq!(done.first, first);
+            assert_eq!(&*done.frames, &[first, first + 1, first + 2]);
             assert_eq!(&done.bytes[..16], b"abcdefghijklmnop");
             assert_eq!(&done.bytes[16..], tail);
         }
@@ -264,6 +275,7 @@ mod tests {
         let done = d.push(part(5, 8, true, b"ijklmnop")).unwrap().unwrap();
         assert_eq!(done.first, 1);
         assert_eq!((done.traffic.packets, done.traffic.bytes), (5, 126));
+        assert_eq!(&*done.frames, &[1, 2, 3, 4, 5]);
         assert_eq!(done.bytes, b"abcdefghijklmnopq");
     }
 
@@ -285,6 +297,10 @@ mod tests {
         assert!(d.push(tail(1 + MAX_FRAME_DISTANCE)).unwrap().is_none());
         let done = d.push(head(2 + MAX_FRAME_DISTANCE)).unwrap().unwrap();
         assert_eq!(done.first, 1 + MAX_FRAME_DISTANCE);
+        assert_eq!(
+            &*done.frames,
+            &[1 + MAX_FRAME_DISTANCE, 2 + MAX_FRAME_DISTANCE]
+        );
         assert_eq!(done.bytes, b"abcdefghend");
     }
 
@@ -364,6 +380,26 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_flood_cannot_publish_partial_frame_lists() {
+        let mut d = Datagram::default();
+        let head = |frame| part(frame, 0, true, b"abcdefgh");
+        let tail = |frame| part(frame, 8, false, b"end");
+        let limit = MAX_FRAMES as u64;
+        for frame in 1..limit {
+            assert!(d.push(head(frame)).unwrap().is_none());
+        }
+        let done = d.push(tail(limit)).unwrap().unwrap();
+        assert_eq!(done.traffic.packets, limit);
+        assert!(done.frames.iter().copied().eq(1..=limit));
+
+        for frame in limit + 1..=2 * limit {
+            assert!(d.push(head(frame)).unwrap().is_none());
+        }
+        assert!(d.push(tail(2 * limit + 1)).is_err());
+        assert!(d.push(head(2 * limit + 2)).is_err());
+    }
+
+    #[test]
     fn timestamp_expiry_is_not_extended_by_intermediate_fragments() {
         let mut d = Datagram::default();
         let timed = |timestamp, p| Part {
@@ -379,6 +415,7 @@ mod tests {
             let new = timed(TIMEOUT + 1, part(4, 0, true, b"fresh fresh data"));
             let done = d.push(new).unwrap().unwrap();
             assert_eq!(done.first, 3);
+            assert_eq!(&*done.frames, &[3, 4]);
             assert_eq!((done.traffic.packets, done.traffic.bytes), (2, 59));
             assert_eq!(done.bytes, b"fresh fresh dataend");
         }

@@ -24,7 +24,7 @@ mod notes;
 const PAGE: usize = 65_536;
 const CACHE_PACKETS: usize = 512;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
-const INDEX_SIZE: usize = 56;
+const INDEX_SIZE: usize = 64;
 type Row = [u8; INDEX_SIZE];
 
 struct Location {
@@ -72,6 +72,14 @@ impl Location {
             Direction::Local => 3,
             Direction::Unknown => 0,
         };
+        row[54] = a.window_scale.unwrap_or(u8::MAX);
+        row[55] = u8::from(a.relative_seq.is_some())
+            | (u8::from(a.relative_ack.is_some()) << 1)
+            | (u8::from(a.fully_retransmitted) << 2)
+            | (u8::from(a.fast_retransmission) << 3)
+            | (u8::from(a.sack_gap) << 4);
+        row[56..60].copy_from_slice(&a.relative_seq.unwrap_or(0).to_ne_bytes());
+        row[60..64].copy_from_slice(&a.relative_ack.unwrap_or(0).to_ne_bytes());
         row
     }
 
@@ -96,6 +104,12 @@ impl Location {
             analysis: Analysis {
                 session: long(16),
                 retransmission: flags & 1 != 0,
+                window_scale: (row[54] != u8::MAX).then_some(row[54]),
+                relative_seq: (row[55] & 1 != 0).then(|| word(56)),
+                relative_ack: (row[55] & 2 != 0).then(|| word(60)),
+                fully_retransmitted: row[55] & 4 != 0,
+                fast_retransmission: row[55] & 8 != 0,
+                sack_gap: row[55] & 16 != 0,
                 duplicate_ack: flags & 2 != 0,
                 out_of_order: flags & 4 != 0,
                 zero_window: flags & 8 != 0,
@@ -107,7 +121,7 @@ impl Location {
 }
 
 /// Keep the entire current page addressable, including the bytes before a
-/// lookup. A backward scan must not refill 128 KiB for every 56-byte row.
+/// lookup. A backward scan must not refill 128 KiB for every index row.
 struct ReaderAt {
     input: BufReader<File>,
     page: Option<u64>,
@@ -584,6 +598,12 @@ mod tests {
                         analysis: Analysis {
                             session: i / 11,
                             duplicate_ack: true,
+                            relative_seq: Some(0),
+                            relative_ack: Some(u32::MAX),
+                            window_scale: Some(0),
+                            fast_retransmission: i % 2 == 0,
+                            sack_gap: true,
+                            fully_retransmitted: true,
                             dns_ns: Some(0),
                             ..Analysis::default()
                         },
@@ -608,6 +628,11 @@ mod tests {
                 (i / 11, Some(0), None)
             );
             assert!(loc.analysis.duplicate_ack);
+            assert_eq!(loc.analysis.relative_seq, Some(0));
+            assert_eq!(loc.analysis.relative_ack, Some(u32::MAX));
+            assert_eq!(loc.analysis.window_scale, Some(0));
+            assert_eq!(loc.analysis.fast_retransmission, i % 2 == 0);
+            assert!(loc.analysis.sack_gap && loc.analysis.fully_retransmitted);
             assert_eq!(loc.timestamp_missing, i % 3 == 0);
         }
     }

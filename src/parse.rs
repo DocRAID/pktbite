@@ -97,12 +97,15 @@ pub(crate) fn attach_datagram(
     first: u64,
     bytes: std::sync::Arc<[u8]>,
     pseudo_known: bool,
+    frames: Box<[u64]>,
 ) {
     let d = &mut packet.parsed;
     let decoded = datagram_parser::<false>(d, &bytes, pseudo_known).p;
     d.src_port = decoded.src_port;
     d.dst_port = decoded.dst_port;
     d.tcp = decoded.tcp;
+    d.tcp_options = decoded.tcp_options;
+    d.udp_payload_len = decoded.udp_payload_len;
     d.tcp_prefix = decoded.tcp_prefix;
     d.transport_checksum = decoded.transport_checksum;
     d.protocol = decoded.protocol;
@@ -117,6 +120,7 @@ pub(crate) fn attach_datagram(
     f.pseudo_known = pseudo_known;
     f.complete = Some(Datagram {
         first,
+        frames,
         bytes,
         payload: decoded.payload,
     });
@@ -149,6 +153,11 @@ pub fn layers(packet: &Packet) -> Vec<Layer> {
                     range: 0..0,
                 },
                 Field {
+                    name: "Contributing frames",
+                    value: format!("{:?}", ip.frames),
+                    range: 0..0,
+                },
+                Field {
                     name: "Reassembled bytes",
                     value: ip.bytes.len().to_string(),
                     range: 0..0,
@@ -165,6 +174,44 @@ pub fn layers(packet: &Packet) -> Vec<Layer> {
     }
     if let Some(stream) = stream.filter(|s| !s.opaque_tls) {
         messages::layers(packet, stream, &mut layers);
+    }
+    let a = packet.analysis;
+    if packet.parsed.protocol == Protocol::Tcp && a.session != 0 {
+        let mut fields = Vec::new();
+        for (name, value) in [
+            ("Relative sequence", a.relative_seq),
+            ("Relative acknowledgment", a.relative_ack),
+            ("Effective window shift", a.window_scale.map(u32::from)),
+            ("Calculated window (bytes)", packet.tcp_window_bytes()),
+        ] {
+            if let Some(value) = value {
+                fields.push(Field {
+                    name,
+                    value: value.to_string(),
+                    range: 0..0,
+                });
+            }
+        }
+        for (name, present) in [
+            ("SACK gap", a.sack_gap),
+            ("Suspected fast retransmission", a.fast_retransmission),
+            ("Fully retransmitted", a.fully_retransmitted),
+        ] {
+            if present {
+                fields.push(Field {
+                    name,
+                    value: "true".into(),
+                    range: 0..0,
+                });
+            }
+        }
+        if !fields.is_empty() {
+            layers.push(Layer {
+                name: "TCP analysis".into(),
+                fields,
+                range: 0..0,
+            });
+        }
     }
     let mut messages = packet.parsed.dns.iter();
     for layer in &mut layers {

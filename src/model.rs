@@ -221,6 +221,16 @@ impl fmt::Display for VlanStack {
     }
 }
 
+/// Retained only when SYN negotiation or SACK evidence is present, or
+/// option truncation makes the absence of an offer inconclusive.
+#[derive(Debug, Clone, Default)]
+pub struct TcpOptions {
+    pub complete: bool,
+    pub window_scale: Option<u8>,
+    pub sack_permitted: bool,
+    pub sacks: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TcpPrefix {
     pub seq: Option<u32>,
@@ -244,6 +254,7 @@ pub struct IpFragment {
 #[derive(Debug, Clone)]
 pub(crate) struct Datagram {
     pub first: u64,
+    pub frames: Box<[u64]>,
     pub bytes: Arc<[u8]>,
     pub payload: Range<usize>,
 }
@@ -289,6 +300,9 @@ pub struct Parsed {
     pub vlans: VlanStack,
     pub if_index: Option<u32>,
     pub tcp: Option<TcpMeta>,
+    pub tcp_options: Option<Box<TcpOptions>>,
+    /// Includes the effective Jumbo Payload extension, excludes the UDP header.
+    pub udp_payload_len: Option<u32>,
     /// Header fields captured before the window; never sufficient to infer sequence extent.
     pub tcp_prefix: Option<Box<TcpPrefix>>,
     pub fragment: Option<Box<IpFragment>>,
@@ -325,6 +339,9 @@ impl Parsed {
     }
     pub fn ip_reassembled_from(&self) -> Option<u64> {
         Some(self.datagram()?.first)
+    }
+    pub fn ip_fragment_frames(&self) -> &[u64] {
+        self.datagram().map_or(&[], |ip| &ip.frames)
     }
 
     pub fn tcp_seq(&self) -> Option<u32> {
@@ -402,6 +419,12 @@ pub struct Analysis {
     /// ID of the first observed frame of this transport session (0 if not applicable).
     pub session: u64,
     pub retransmission: bool,
+    pub fully_retransmitted: bool,
+    pub fast_retransmission: bool,
+    pub sack_gap: bool,
+    pub window_scale: Option<u8>,
+    pub relative_seq: Option<u32>,
+    pub relative_ack: Option<u32>,
     pub duplicate_ack: bool,
     pub out_of_order: bool,
     pub zero_window: bool,
@@ -417,6 +440,10 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub fn tcp_window_bytes(&self) -> Option<u32> {
+        u32::from(self.parsed.tcp?.window).checked_shl(u32::from(self.analysis.window_scale?))
+    }
+
     pub fn tcp_reassembled_from(&self) -> Option<u64> {
         self.parsed
             .stream
@@ -467,7 +494,14 @@ impl Packet {
 
     pub(crate) fn retained_bytes(&self) -> usize {
         self.frame.data.len()
-            + self.parsed.datagram().map_or(0, |d| d.bytes.len())
+            + self
+                .parsed
+                .datagram()
+                .map_or(0, |d| d.bytes.len() + std::mem::size_of_val(&*d.frames))
+            + self.parsed.tcp_options.as_ref().map_or(0, |o| {
+                std::mem::size_of::<TcpOptions>()
+                    + o.sacks.capacity() * std::mem::size_of::<(u32, u32)>()
+            })
             + self.parsed.dns.capacity() * std::mem::size_of::<DnsMeta>()
             + self.parsed.info.capacity()
             + self.parsed.problem.as_ref().map_or(0, String::capacity)
