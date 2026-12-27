@@ -2,6 +2,7 @@
 //! endpoint, interface or finding leaves its bounded working set.
 mod applications;
 mod datagrams;
+mod dns;
 mod fragments;
 mod segments;
 mod table;
@@ -20,8 +21,6 @@ use tcp::Connection;
 const SECOND: u64 = 1_000_000_000;
 const HISTORY: usize = 60;
 const RATE_SLICES: usize = 100;
-const DNS_PENDING: usize = 32;
-const DNS_TIMEOUT: u64 = 30 * SECOND;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Traffic {
@@ -97,6 +96,8 @@ pub struct Counters {
     pub sessions: u64,
     pub tcp_packets: u64,
     pub retransmissions: u64,
+    pub fast_retransmissions: u64,
+    pub sack_gaps: u64,
     pub out_of_order: u64,
     pub duplicate_acks: u64,
     pub zero_windows: u64,
@@ -105,6 +106,10 @@ pub struct Counters {
     pub dns_queries: u64,
     pub dns_responses: u64,
     pub dns_errors: u64,
+    pub dns_pending: u64,
+    pub dns_timeouts: u64,
+    pub last_dns_timeout: Option<u64>,
+    pub dns_evictions: u64,
     pub dns_latency: Latency,
     pub problems: u64,
     pub truncated: u64,
@@ -122,6 +127,8 @@ impl Counters {
         self.tcp_packets +=
             u64::from(p.parsed.protocol == Protocol::Tcp && fragments::transport_ready(p));
         self.retransmissions += u64::from(a.retransmission);
+        self.fast_retransmissions += u64::from(a.fast_retransmission);
+        self.sack_gaps += u64::from(a.sack_gap);
         self.out_of_order += u64::from(a.out_of_order);
         self.duplicate_acks += u64::from(a.duplicate_ack);
         self.zero_windows += u64::from(a.zero_window);
@@ -151,6 +158,7 @@ pub struct Finding {
     checksum: bool,
     reset: bool,
     retransmission: bool,
+    fast_retransmission: bool,
     out_of_order: bool,
     duplicate_ack: bool,
     zero_window: bool,
@@ -172,6 +180,7 @@ impl Finding {
             reset: fragments::transport_ready(p)
                 && p.parsed.tcp_flags().is_some_and(|flags| flags & 4 != 0),
             retransmission: p.analysis.retransmission,
+            fast_retransmission: p.analysis.fast_retransmission,
             out_of_order: p.analysis.out_of_order,
             duplicate_ack: p.analysis.duplicate_ack,
             zero_window: p.analysis.zero_window,
@@ -207,7 +216,14 @@ impl Finding {
             (self.truncated, "Capture truncated"),
             (self.checksum, "Suspect checksum (possible offload)"),
             (self.reset, "TCP reset"),
-            (self.retransmission, "Suspected TCP retransmission"),
+            (
+                self.fast_retransmission,
+                "Suspected TCP fast retransmission",
+            ),
+            (
+                self.retransmission && !self.fast_retransmission,
+                "Suspected TCP retransmission",
+            ),
             (self.out_of_order, "TCP out-of-order segment"),
             (self.duplicate_ack, "TCP duplicate ACK"),
             (self.zero_window, "TCP zero window"),
@@ -365,15 +381,6 @@ impl Bin {
     }
 }
 
-struct Query {
-    id: u16,
-    opcode: u8,
-    question_key: Option<std::num::NonZeroU64>,
-    side: usize,
-    ts: u64,
-    repeated: bool,
-}
-
 #[derive(Default)]
 struct Flow {
     activity: Activity,
@@ -381,7 +388,6 @@ struct Flow {
     session: u64,
     last_ts: Option<u64>,
     tcp: Option<Box<Connection>>,
-    queries: VecDeque<Query>,
 }
 
 impl Flow {
@@ -415,7 +421,6 @@ impl Flow {
             self.session = p.frame.id;
             self.session_activity = None;
             self.tcp = None;
-            self.queries.clear();
             self.last_ts = now;
         }
         self.last_ts = self.last_ts.max(now);
@@ -428,54 +433,11 @@ impl Flow {
                 applications.observe(p, side);
             }
         }
-        for d in &mut p.parsed.dns {
-            d.response_ns = self.dns(side, *d, now);
-            p.analysis.dns_ns = p.analysis.dns_ns.or(d.response_ns);
-        }
-    }
-
-    fn dns(&mut self, side: usize, d: DnsMeta, now: Option<u64>) -> Option<u64> {
-        let sender = if d.response { 1 - side } else { side };
-        if let Some(t) = now {
-            self.queries
-                .retain(|q| t.saturating_sub(q.ts) <= DNS_TIMEOUT);
-        }
-        // A late duplicate must not consume a newer question that reused the
-        // transaction ID. Questionless traffic only matches its own cohort.
-        let index = self.queries.iter().position(|q| {
-            q.id == d.id
-                && q.side == sender
-                && q.opcode == d.opcode
-                && q.question_key == d.question_key
-        });
-        // An untimed reply consumes the outstanding query. An untimed retry
-        // also invalidates it; neither establishes a new timing reference.
-        if d.response || now.is_none() {
-            let q = self.queries.remove(index?)?;
-            let now = now?;
-            return now
-                .checked_sub(q.ts)
-                .filter(|&elapsed| !q.repeated && elapsed <= DNS_TIMEOUT);
-        }
-        let now = now?;
-        if let Some(i) = index {
-            self.queries.remove(i);
-        } else if self.queries.len() == DNS_PENDING {
-            self.queries.pop_front();
-        }
-        self.queries.push_back(Query {
-            id: d.id,
-            opcode: d.opcode,
-            question_key: d.question_key,
-            side,
-            ts: now,
-            repeated: index.is_some(),
-        });
-        None
     }
 }
 
 pub struct Analyzer {
+    dns: dns::Transactions,
     events: Option<Publisher>,
     level: AnalysisLevel,
     first_timestamp: Option<u64>,
@@ -531,6 +493,7 @@ impl Analyzer {
         Self {
             events,
             level,
+            dns: dns::Transactions::default(),
             first_timestamp: None,
             latest: 0,
             total: Traffic::default(),
@@ -606,6 +569,11 @@ impl Analyzer {
             }
             return;
         }
+        if self.counters.dns_pending > 0 {
+            if let Some(now) = p.frame.timestamp() {
+                self.dns.expire(now, &mut self.counters);
+            }
+        }
         let frame = Traffic { packets: 1, bytes };
         let ready = if self.level == AnalysisLevel::Deep && p.parsed.fragment.is_some() {
             self.fragments.accept(p, bytes)
@@ -617,6 +585,9 @@ impl Analyzer {
             let side = usize::from(p.parsed.source() != Some(key.a));
             let flow = self.flows.touch(&key)?;
             flow.analyze(p, side, self.applications.as_mut());
+            if !p.parsed.dns.is_empty() {
+                self.dns.observe(p, side, &mut self.counters);
+            }
             Some((flow, side, traffic, prior_findings))
         });
         let finding = Finding::new(p);

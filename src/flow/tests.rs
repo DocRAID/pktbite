@@ -145,6 +145,14 @@ fn reassembly_charges_every_wire_frame_to_one_transport_observation() {
             let p = a.process(f, &[]);
             let complete = i + 1 == order.len();
             assert_eq!(p.analysis.session, u64::from(complete));
+            if complete {
+                assert_eq!(
+                    p.parsed.ip_fragment_frames(),
+                    (2..=i as u64 + 2).collect::<Vec<_>>()
+                );
+            } else {
+                assert!(p.parsed.ip_fragment_frames().is_empty());
+            }
             let issue = expert(&p).unwrap();
             assert!(issue.contains("Capture truncated"));
             assert_eq!(issue.contains("TCP reset"), complete);
@@ -314,6 +322,143 @@ fn untimed_segments_contribute_bytes_but_never_create_timing_samples() {
     r.frame.id = 6;
     a.observe(&mut r);
     assert_eq!(r.analysis.dns_ns, Some(0));
+}
+
+#[test]
+fn dns_ambiguity_and_timeouts_follow_the_capture_clock_not_traffic_on_one_tuple() {
+    for level in [AnalysisLevel::Standard, AnalysisLevel::Deep] {
+        for initial_timed in [false, true] {
+            let mut a = Analyzer::new(4, level);
+            let mut exchange = |id, response, timed: bool| {
+                let mut p = packet(id, SECOND * id, response, Protocol::Udp);
+                p.frame.timestamp_missing = !timed;
+                p.parsed.dns.push(DnsMeta {
+                    id: 14,
+                    response,
+                    ..Default::default()
+                });
+                a.observe(&mut p);
+                p.analysis.dns_ns
+            };
+            if initial_timed {
+                exchange(1, false, true);
+            }
+            exchange(2, false, false);
+            exchange(3, false, true);
+            assert_eq!(exchange(4, true, true), None);
+            exchange(5, false, true);
+            assert_eq!(exchange(6, true, true), Some(SECOND));
+            exchange(7, false, true);
+            a.observe(&mut packet(8, 37 * SECOND, false, Protocol::Tcp));
+            assert_eq!(a.snapshot(0, 0).counters.dns_pending, 1);
+            a.observe(&mut packet(9, 37 * SECOND + 1, false, Protocol::Tcp));
+            let c = a.snapshot(0, 0).counters;
+            assert_eq!(
+                (c.dns_pending, c.dns_timeouts, c.last_dns_timeout),
+                (0, 1, Some(7))
+            );
+            assert_eq!(c.dns_latency.samples, 1);
+        }
+    }
+}
+
+#[test]
+fn standard_tcp_retransmissions_remain_inspectable_without_double_timing_dns() {
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+    for (n, reverse, seq) in [
+        (1, false, 10),
+        (2, true, 200),
+        (3, false, 10),
+        (4, true, 200),
+        (5, false, 24),
+        (6, true, 214),
+    ] {
+        let mut p = packet(n, n * 5, reverse, Protocol::Tcp);
+        p.parsed.tcp = Some(TcpMeta {
+            seq,
+            payload_len: 14,
+            ..Default::default()
+        });
+        p.parsed.dns.push(DnsMeta {
+            id: 9,
+            response: reverse,
+            ..Default::default()
+        });
+        a.observe(&mut p);
+        assert_eq!(p.analysis.fully_retransmitted, matches!(n, 3 | 4));
+        assert_eq!(p.parsed.dns[0].response_ns, matches!(n, 2 | 6).then_some(5));
+    }
+    assert_eq!(a.snapshot(0, 0).counters.dns_latency.samples, 2);
+}
+
+#[test]
+fn negotiated_options_survive_wire_dissection_filters_and_detail() {
+    use crate::filter::DisplayFilter;
+    let mut a = Analyzer::new(4, AnalysisLevel::Standard);
+    for (n, reverse, seq, ack, flags, shift) in
+        [(1, false, 100, 0, 2, 5), (2, true, 300, 101, 18, 3)]
+    {
+        let mut tcp = tcp_bytes(reverse, seq, ack, flags);
+        tcp[12] = 0x70;
+        tcp[20..28].copy_from_slice(&[3, 3, shift, 4, 2, 1, 1, 0]);
+        let p = a.process(ip_frame(n, false, reverse, 0, false, &tcp[..28]), &[]);
+        assert_eq!(p.tcp_window_bytes(), Some(4096));
+    }
+    let tcp = tcp_bytes(false, 101, 301, 16);
+    let p = a.process(ip_frame(3, false, false, 0, false, &tcp[..20]), &[]);
+    assert_eq!(p.tcp_window_bytes(), Some(131072));
+    let f = DisplayFilter::parse(
+        "tcp.window_bytes == 131072 and tcp.relative_seq == 1 and tcp.relative_ack == 1",
+    )
+    .unwrap();
+    assert!(f.matches(&p));
+    assert!(f.validate_level(AnalysisLevel::Lightweight).is_err());
+    let layers = crate::parse::layers(&p);
+    assert!(layers
+        .iter()
+        .flat_map(|l| &l.fields)
+        .any(|f| f.name == "Calculated window (bytes)"
+            && f.value == "131072"
+            && f.range.is_empty()));
+    let mut sack = tcp_bytes(true, 301, 101, 16);
+    sack[12] = 0x80;
+    sack[20..32].copy_from_slice(&[5, 10, 0, 0, 0, 111, 0, 0, 0, 121, 0, 0]);
+    let p = a.process(ip_frame(4, false, true, 0, false, &sack), &[]);
+    assert_eq!(p.parsed.tcp_options.unwrap().sacks, vec![(111, 121)]);
+}
+
+#[test]
+fn indexed_fragments_export_all_wire_ids_without_converting_them_to_transport_frames() {
+    use crate::{export, filter::DisplayFilter, offline::Offline, pcap_io::Recording};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("fragments.pcapng");
+    let mut recording = Recording::create(&input, &[], 0, 0).unwrap();
+    let tcp = tcp_bytes(false, 10, 0, 2);
+    for mut f in [
+        ip_frame(1, false, false, 24, false, &tcp[24..]),
+        ip_frame(2, false, false, 0, true, &tcp[..24]),
+    ] {
+        f.iface = "lan".into();
+        recording.write(&f).unwrap();
+    }
+    recording.finish().unwrap();
+    drop(recording);
+    let mut file = Offline::open(&input, vec![], AnalysisLevel::Deep).unwrap();
+    while file.loading() {
+        file.step(|_| {}).unwrap();
+    }
+    assert_eq!(file.packet(2).unwrap().parsed.ip_fragment_frames(), &[1, 2]);
+    assert!(file.packet(1).unwrap().parsed.src_port.is_none());
+    let output = dir.path().join("result.json");
+    let filter = DisplayFilter::parse("ip.reassembled").unwrap();
+    assert_eq!(
+        export::convert(&input, &output, &filter, &[], AnalysisLevel::Deep).unwrap(),
+        1
+    );
+    let data: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(output).unwrap()).unwrap();
+    assert_eq!(data[0]["number"], 2);
+    assert_eq!(data[0]["ip_fragment_frames"], serde_json::json!([1, 2]));
 }
 
 #[test]

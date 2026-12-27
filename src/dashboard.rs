@@ -485,8 +485,8 @@ fn latency(f: &mut Frame, a: Rect, s: &Snapshot) {
         a,
         6,
         format!(
-            "Retransmissions {}    Out of order {}",
-            c.retransmissions, c.out_of_order
+            "Retransmissions {} (fast {})   Out of order {}   SACK gaps {}",
+            c.retransmissions, c.fast_retransmissions, c.out_of_order, c.sack_gaps
         ),
         Color::Gray,
     );
@@ -509,6 +509,24 @@ fn latency(f: &mut Frame, a: Rect, s: &Snapshot) {
             c.dns_queries, c.dns_responses, c.dns_errors
         ),
         Color::Cyan,
+    );
+    line(
+        f,
+        a,
+        8,
+        format!(
+            "DNS pending {}   timeouts {}{}   evicted {}",
+            c.dns_pending,
+            c.dns_timeouts,
+            c.last_dns_timeout
+                .map_or_else(String::new, |id| format!(" (last #{id})")),
+            c.dns_evictions
+        ),
+        if c.dns_timeouts > 0 {
+            Color::Yellow
+        } else {
+            Color::Gray
+        },
     );
     if s.level == AnalysisLevel::Deep {
         line(
@@ -533,7 +551,7 @@ fn latency(f: &mut Frame, a: Rect, s: &Snapshot) {
         f,
         a,
         12,
-        "DNS: reverse tuple + ID within 30s, excluding retries.",
+        "DNS: session, ID, opcode and questions within 30s; retries excluded.",
         Color::Gray,
     );
     line(

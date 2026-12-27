@@ -27,7 +27,7 @@ fn direction<S: serde::Serializer>(
 }
 
 #[derive(Serialize)]
-struct Summary<'a, V, D> {
+struct Summary<'a, V, D, F> {
     number: u64,
     timestamp_ns: Option<u64>,
     interface: &'a str,
@@ -46,6 +46,7 @@ struct Summary<'a, V, D> {
     vlan_stack: V,
     interface_index: Option<u32>,
     ip_reassembled_from: Option<u64>,
+    ip_fragment_frames: F,
     tcp_reassembled_from: Option<u64>,
     network_checksum: Option<Checksum>,
     transport_checksum: Option<Checksum>,
@@ -54,6 +55,13 @@ struct Summary<'a, V, D> {
     tcp_ack: Option<u32>,
     tcp_flags: Option<u16>,
     tcp_window: Option<u16>,
+    tcp_window_scale: Option<u8>,
+    tcp_window_bytes: Option<u32>,
+    tcp_relative_seq: Option<u32>,
+    tcp_relative_ack: Option<u32>,
+    fully_retransmitted: bool,
+    fast_retransmission: bool,
+    sack_gap: bool,
     retransmission: bool,
     duplicate_ack: bool,
     out_of_order: bool,
@@ -67,8 +75,8 @@ struct Summary<'a, V, D> {
     expert: Option<String>,
 }
 
-impl<'a, V, D> Summary<'a, V, D> {
-    fn new(p: &'a Packet, vlan_stack: V, dns_messages: D) -> Self {
+impl<'a, V, D, F> Summary<'a, V, D, F> {
+    fn new(p: &'a Packet, vlan_stack: V, dns_messages: D, ip_fragment_frames: F) -> Self {
         let d = &p.parsed;
         let a = p.analysis;
         // The packet list reports the first measurable response. Keep all
@@ -96,6 +104,7 @@ impl<'a, V, D> Summary<'a, V, D> {
             vlan_stack,
             interface_index: d.if_index,
             ip_reassembled_from: d.ip_reassembled_from(),
+            ip_fragment_frames,
             tcp_reassembled_from: p.tcp_reassembled_from(),
             network_checksum: d.network_checksum,
             transport_checksum: d.transport_checksum,
@@ -104,6 +113,13 @@ impl<'a, V, D> Summary<'a, V, D> {
             tcp_ack: d.tcp_ack(),
             tcp_flags: d.tcp_flags(),
             tcp_window: d.tcp.map(|t| t.window),
+            tcp_window_scale: a.window_scale,
+            tcp_window_bytes: p.tcp_window_bytes(),
+            tcp_relative_seq: a.relative_seq,
+            tcp_relative_ack: a.relative_ack,
+            fully_retransmitted: a.fully_retransmitted,
+            fast_retransmission: a.fast_retransmission,
+            sack_gap: a.sack_gap,
             retransmission: a.retransmission,
             duplicate_ack: a.duplicate_ack,
             out_of_order: a.out_of_order,
@@ -119,8 +135,13 @@ impl<'a, V, D> Summary<'a, V, D> {
     }
 }
 
-fn summary(p: &Packet) -> Summary<'_, &[u16], &[DnsMeta]> {
-    Summary::new(p, p.parsed.vlans.ids(), &p.parsed.dns)
+fn summary(p: &Packet) -> Summary<'_, &[u16], &[DnsMeta], &[u64]> {
+    Summary::new(
+        p,
+        p.parsed.vlans.ids(),
+        &p.parsed.dns,
+        p.parsed.ip_fragment_frames(),
+    )
 }
 
 pub fn packet_text(packet: &Packet) -> io::Result<String> {
@@ -197,12 +218,19 @@ impl Exporter {
         match &mut self.output {
             Output::Capture(w) => w.write(&p.frame)?,
             Output::Csv(w) => {
-                let messages = if p.parsed.dns.is_empty() {
-                    Cow::Borrowed("[]")
-                } else {
-                    Cow::Owned(serde_json::to_string(&p.parsed.dns)?)
-                };
-                w.serialize(Summary::new(p, p.parsed.vlans.to_string(), messages))?
+                fn list<T: Serialize>(values: &[T]) -> io::Result<Cow<'static, str>> {
+                    Ok(if values.is_empty() {
+                        Cow::Borrowed("[]")
+                    } else {
+                        Cow::Owned(serde_json::to_string(values)?)
+                    })
+                }
+                w.serialize(Summary::new(
+                    p,
+                    p.parsed.vlans.to_string(),
+                    list(&p.parsed.dns)?,
+                    list(p.parsed.ip_fragment_frames())?,
+                ))?
             }
             Output::Json(w) => {
                 w.write_all(if self.count == 0 { b"\n" } else { b",\n" })?;

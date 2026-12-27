@@ -375,6 +375,9 @@ fn number_field(name: &str) -> Option<Number> {
         "tcp.seq" => Number::Seq,
         "tcp.ack" => Number::Ack,
         "tcp.window_size_value" | "tcp.window_size" | "tcp.window" => Number::Window,
+        "tcp.window_bytes" => Number::WindowBytes,
+        "tcp.relative_seq" => Number::RelativeSeq,
+        "tcp.relative_ack" => Number::RelativeAck,
         "tcp.len" => Number::TcpLen,
         "tcp.analysis.ack_rtt" | "tcp.rtt" | "tcp.rtt_ms" | "rtt" | "rtt_ms" => Number::Rtt,
         "dns.id" => Number::DnsId,
@@ -402,6 +405,9 @@ fn flag_field(name: &str) -> Option<Flag> {
         "tcp.analysis.duplicate_ack" | "tcp.duplicate_ack" | "duplicate_ack" | "dupack" | "dup" => {
             Flag::DuplicateAck
         }
+        "tcp.analysis.fast_retransmission" => Flag::FastRetransmission,
+        "tcp.analysis.fully_retransmitted" => Flag::FullyRetransmitted,
+        "tcp.analysis.sack_gap" => Flag::SackGap,
         "tcp.analysis.out_of_order" | "out_of_order" => Flag::OutOfOrder,
         "tcp.analysis.zero_window" | "zero_window" => Flag::ZeroWindow,
         "dns.flags.response" | "dns.response" => Flag::DnsResponse,

@@ -94,6 +94,9 @@ impl Expr {
                 _,
                 Test::Number(
                     Number::Stream
+                    | Number::WindowBytes
+                    | Number::RelativeSeq
+                    | Number::RelativeAck
                     | Number::Rtt
                     | Number::DnsId
                     | Number::DnsTime
@@ -106,6 +109,9 @@ impl Expr {
                 _,
                 Test::Flag(
                     Flag::Retransmission
+                    | Flag::FastRetransmission
+                    | Flag::FullyRetransmitted
+                    | Flag::SackGap
                     | Flag::OutOfOrder
                     | Flag::ZeroWindow
                     | Flag::DuplicateAck
@@ -240,6 +246,9 @@ enum Number {
     Seq,
     Ack,
     Window,
+    WindowBytes,
+    RelativeSeq,
+    RelativeAck,
     TcpLen,
     Rtt,
     DnsId,
@@ -267,6 +276,9 @@ impl Number {
             Self::Seq => d.tcp_seq().map(u64::from),
             Self::Ack => d.tcp_ack().map(u64::from),
             Self::Window => d.tcp.map(|t| t.window.into()),
+            Self::WindowBytes => p.tcp_window_bytes().map(u64::from),
+            Self::RelativeSeq => p.analysis.relative_seq.map(u64::from),
+            Self::RelativeAck => p.analysis.relative_ack.map(u64::from),
             Self::TcpLen => d.tcp.map(|t| t.payload_len.into()),
             Self::Rtt => p.analysis.rtt_ns,
         };
@@ -281,6 +293,9 @@ enum Flag {
     Checksum,
     Tcp(u16),
     Retransmission,
+    FastRetransmission,
+    FullyRetransmitted,
+    SackGap,
     DuplicateAck,
     OutOfOrder,
     ZeroWindow,
@@ -299,6 +314,9 @@ impl Flag {
                     .is_some_and(|flags| (flags & mask != 0) == (expected == (op == Op::Eq)))
             }
             Self::Retransmission => p.analysis.retransmission,
+            Self::FastRetransmission => p.analysis.fast_retransmission,
+            Self::FullyRetransmitted => p.analysis.fully_retransmitted,
+            Self::SackGap => p.analysis.sack_gap,
             Self::DuplicateAck => p.analysis.duplicate_ack,
             Self::OutOfOrder => p.analysis.out_of_order,
             Self::ZeroWindow => p.analysis.zero_window,

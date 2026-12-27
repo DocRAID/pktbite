@@ -74,6 +74,8 @@ pub struct ProtocolAnalysis {
     pub transport_checksum: Option<Checksum>,
     pub tcp_flags: Option<u16>,
     pub ip_reassembled_from: Option<u64>,
+    pub ip_fragment_frames: Box<[u64]>,
+    pub tcp_window_bytes: Option<u32>,
     pub stream: Option<StreamInfo>,
     pub analysis: Analysis,
     pub dns: Box<[DnsMeta]>,
@@ -89,6 +91,8 @@ impl From<&Packet> for ProtocolAnalysis {
             transport_checksum: d.transport_checksum,
             tcp_flags: d.tcp_flags(),
             ip_reassembled_from: d.ip_reassembled_from(),
+            ip_fragment_frames: d.ip_fragment_frames().into(),
+            tcp_window_bytes: p.tcp_window_bytes(),
             stream: d.stream,
             analysis: p.analysis,
             dns: d
