@@ -14,6 +14,18 @@ target/release/pktbite --testall
 
 For Windows live capture, install Npcap, put the matching Npcap SDK library directory (for example `Lib\x64` for 64-bit MSVC) on the linker's `LIB` path, and build with `cargo build --release --locked --features npcap`. The driver must also be available at runtime.
 
+Without Npcap, use Windows [Packet Monitor](https://learn.microsoft.com/windows-server/networking/technologies/pktmon/pktmon) in an elevated terminal, then open the converted capture with the default build:
+
+```powershell
+pktmon start --capture --comp nics --pkt-size 0 --file-name trace.etl
+# Stop when the desired interval has been captured.
+pktmon stop
+pktmon etl2pcap trace.etl --out trace.pcapng
+pktbite -r trace.pcapng
+```
+
+This is offline analysis, not a live Pktbite interface. [Conversion](https://learn.microsoft.com/windows-server/administration/windows-commands/pktmon-etl2pcap) loses drop reasons and component context. If several components observed the same traffic, use `--component-id` during conversion to isolate one observation point.
+
 Live capture needs permission to open the selected devices. Use only interfaces you are authorized to monitor. Offline analysis and `--testall` need no capture privileges. The self-check uses temporary local traffic records, not your network.
 
 ## Quick start
@@ -94,7 +106,11 @@ Direction uses capture metadata, cooked link headers or known local IP addresses
 
 TCP retransmission, out-of-order, duplicate ACK, zero-window and ACK RTT observations are estimates from the packets seen. A repeated opening SYN does not by itself start a new session. A short capture can still supply sequence numbers and connection flags, but cannot establish missing payload lengths. Follow Stream excludes probes before the SYN data boundary.
 
+`tcp.window` is the raw header value. `tcp.window_bytes` uses negotiated scaling when known; SYN windows are never scaled. `tcp.relative_seq` and `tcp.relative_ack` need an observed initial sequence number for the corresponding direction. `tcp.analysis.sack_gap`, `tcp.analysis.fast_retransmission` and `tcp.analysis.fully_retransmitted` expose selective acknowledgment and retransmission evidence. A gap need not imply network loss.
+
 DNS timing matches the request direction, transaction ID, opcode and ordered questions (case-insensitive names, types and classes). A message without questions can match only another questionless message. Retries, missing timestamps and ambiguous or expired queries do not produce latency samples. In a packet with multiple messages, `dns_time` and the scalar DNS export columns use the first measured reply when available. `dns_messages` preserves the individual results.
+
+TCP / DNS distinguishes pending requests, requests still unanswered after 30 seconds of observed capture time, and state evictions (32 pending questions per session, 32,768 total). Untimed requests can mark a retry ambiguous but cannot start a timer. No timeout is inferred just because a file ends. DNS details decode address, name, MX, SOA, SRV, TXT, OPT, CAA, TLSA and SVCB/HTTPS record data; malformed RDATA cannot borrow bytes from the next record.
 
 Packet loss, missing directions, offload and mid-session captures affect these estimates. Session tracking and rankings are bounded; the dashboard is not a complete historical flow database.
 
@@ -148,6 +164,7 @@ Use `name:width` (3–256 cells) to override a width. Clipped values end in `…
 - `--rotate-bytes` and `--rotate-seconds` apply to `--write`. The first limit reached starts the next file on a whole-packet boundary, using packet timestamps. `trace.pcapng` is followed by `trace.0002.pcapng`, `trace.0003.pcapng`, etc. A single large packet can exceed the size threshold. Rotation does not delete older recordings.
 - With `-w`, recording precedes analysis. If the 32 MiB analysis queue fills, analysis catches up from flushed records in order, including across rotations. `K` shows the current lag and how many frames were deferred. Do not move, edit or delete the active recording or its rotated parts until analysis drains. A read failure stops capture with an error; the recorder still drains frames already acquired. A slow disk or a full capture queue can still cause driver drops.
 - Accepted, flushed and synced counts are distinct: only synced packets have passed a file synchronization checkpoint. Stop drains acquired packets; clearing the live window does not truncate the file or reuse packet IDs.
+- When recording, a bounded 32 MiB emergency window retains references to the newest unconfirmed originals separately from the analysis queue. Recovery combines these with the live window without repeating overlapping frames. A storage failure during replay reports both failures and any unconfirmed frame ranges no longer available for recovery.
 - The live window defaults to 10,000 packets (`--buffer-size`, maximum 1,000,000) with a 256 MiB budget for captured bytes, reassembled datagrams and variable analysis data. This is not a process memory limit. `--snaplen` defaults to 262,144 bytes and `--kernel-buffer` to 4 MiB per interface. `--promisc` is opt-in.
 - By default, evictions spill to a private directory under the system temporary directory. `--spill-dir DIR` changes the parent; `--no-spill` disables this without disabling `--write`. Spill is rolling storage, **not a lossless archive**. It uses roughly 8 MiB segments, budgets up to 10% of the volume and prunes oldest segments under space pressure. The UI reports retained, pruned and discarded counts.
 - On exit, back up retained segments plus the live window into a new directory (`merged.pcapng`), save just the window to a new pcapng file, or explicitly discard it. A failed backup leaves the originals available for retry. On terminal loss, an interrupted worker or an external shutdown request, Pktbite attempts to save an unconfirmed window as `tail.pcapng` in private spill storage before printing exit statistics. Unix handles HUP, INT, TERM and QUIT. Windows console close is best effort within the OS deadline. Forced termination and power failure cannot guarantee recovery. `--no-spill` forbids automatic recovery; without an interactive save or complete `--write` recording those packets can be lost.
@@ -165,12 +182,15 @@ Deep mode can complete IPv4 and IPv6 datagrams, length-prefixed TCP DNS/LLMNR, T
 
 A completed datagram contributes all of its observed fragment frames and wire lengths to conversation and session totals, with one transport observation. A later incomplete message does not change the reported origin of a completed message. A DNS-over-TCP analysis limit keeps the first 256 decoded messages and reports the limit. Encrypted TLS handshake records remain opaque in packet details.
 
+A completed datagram lists its contributing frame numbers (`ip_fragment_frames`, a JSON array in JSON or CSV). Conversation focus includes retained contributors, still subject to the display filter and marks. Individual IP filters and capture exports do not invent transport fields on earlier fragments. Reassembly tracks up to 512 wire frames per set including duplicates.
+
 ## Local analysis consumers
 
 The Rust library offers `extension::channel` with opt-in packet metadata, session activity, protocol results, expert findings and aggregate statistics. Supply the publisher to `Analyzer::with_events`, `Offline::open_with_events` or `Session::start_with_events`.
 
 - Events and statistics carry `EVENT_VERSION` and a clear generation. Enable `Interests::resets` and use `Subscription::try_reset()` to receive the latest clear boundary, independent of queue pressure. Multiple clears can coalesce. Events already queued keep their original generation.
 - `Subscription::dropped()` counts missed subscribed events, **not** captured packet loss. `Event::missed_before` reports the count and bounding frame IDs of a gap; `Subscription::trailing_loss()` reports an outstanding gap at disconnect. With statistics enabled, `statistics()` retains the final aggregate even if the event queue was full. Offline feeds end when indexing ends, not when the file view closes.
+- In event version 2, packet gaps are scoped to a single generation. `try_generation_loss()` yields totals for ended generations with losses; these are not additional drops. A separate queue holds up to 64 unread summaries; `lost_generation_summaries()` counts summaries that could not be queued. `end_reason()` distinguishes completion, a recoverable partial capture, cancellation and failure. `Session::finish()` returns terminal status, any spill store, the rescue tail and any unprotected recording ID ranges together.
 - Metadata excludes addresses, ports, VLANs and interface names and indices unless both `metadata` and `identifiers` are explicitly enabled. Only request identifiers with the operator's consent. Raw bytes never enter the feed. Hand off an exact wire range separately with `SelectedBytes::new` or `Detail::selected_bytes`. Pktbite does not invoke AI services or send data to a remote analyzer.
 
 ## License
