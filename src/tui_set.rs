@@ -166,6 +166,11 @@ impl App {
             .view
             .selected()
             .ok_or_else(|| io::Error::other("no packet selected"))?;
+        if self.mode == Mode::Detail {
+            if let Store::Offline(file) = &mut self.store {
+                file.pin_selection(Some(id))?;
+            }
+        }
         self.store.packet(id)
     }
     fn refresh_live(&mut self) -> io::Result<()> {

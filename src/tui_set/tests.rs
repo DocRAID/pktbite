@@ -365,6 +365,37 @@ fn opening_detail_anchors_selection_and_stops_tail_following() {
 }
 
 #[test]
+fn navigating_in_detail_keeps_the_current_oversized_frame_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jumbo.pcapng");
+    let bytes = 8 * 1024 * 1024 + 1;
+    let mut w = Recording::create(&path, &[], 0, 0).unwrap();
+    for n in [1, 2] {
+        w.write(&Frame {
+            id: n,
+            original_len: bytes,
+            linktype: 101,
+            iface: "big".into(),
+            data: vec![n as u8; bytes as usize].into(),
+            ..Frame::default()
+        })
+        .unwrap();
+    }
+    w.finish().unwrap();
+    drop(w);
+    let mut app = open_trace(&path);
+    idle(&mut app);
+    send(&mut app, Enter);
+    for (key, expected) in [('n', 2), ('N', 1)] {
+        send(&mut app, Char(key));
+        let first = app.current().unwrap();
+        assert_eq!(first.frame.data[0], expected);
+        paint(&mut app, 90, 16);
+        assert!(Arc::ptr_eq(&first, &app.current().unwrap()));
+    }
+}
+
+#[test]
 fn copy_uses_captured_bytes_and_never_includes_adjacent_field_data() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 2);
