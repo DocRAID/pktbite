@@ -251,13 +251,8 @@ impl Data {
         if len != 0 {
             run.append(Chunk::new(p, 0..len), &mut self.chunks);
         }
-        // The UDP length includes its eight-byte header. A zero length in
-        // IPv6 jumbograms supplies no usable bound for the missing tail.
-        let (storage, payload) = p.payload_storage();
-        let start = payload.start;
-        if let Some(&[hi, lo]) = storage.get(start - 4..start - 2) {
-            let declared = usize::from(u16::from_be_bytes([hi, lo]));
-            run.gap = declared.saturating_sub(8 + len) as u64;
+        if let Some(declared) = p.parsed.udp_payload_len {
+            run.gap = u64::from(declared).saturating_sub(len as u64);
         }
         self.push(run);
     }

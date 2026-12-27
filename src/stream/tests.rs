@@ -47,6 +47,7 @@ fn udp(id: u64, payload: &[u8], declared: u16) -> Packet {
     packet.parsed.protocol = Protocol::Udp;
     packet.parsed.tcp = None;
     packet.parsed.payload = 8..frame.len();
+    packet.parsed.udp_payload_len = Some(u32::from(declared));
     packet.frame.data = frame.into();
     packet
 }
@@ -251,6 +252,19 @@ fn partial_start_before_zero_and_overlapping_cross_chunk_search() {
     assert!(view.start_search("hex:7").is_err());
     assert!(view.start_search("hex: ").is_err());
     assert!(view.start_search("hex:zz").is_err());
+}
+
+#[test]
+fn udp_jumbo_missing_bytes_exclude_both_extension_and_udp_headers() {
+    let mut data = vec![0; 56];
+    data[0] = 0x60;
+    data[40..44].copy_from_slice(&[17, 0, 194, 4]);
+    data[44..48].copy_from_slice(&70_008u32.to_be_bytes());
+    data[48..52].copy_from_slice(&[0x10, 0x01, 0x20, 0x02]);
+    let packet = crate::flow::Analyzer::new(4, AnalysisLevel::Deep).process(frame, &[]);
+    let view = follow(&[packet]);
+    assert_eq!(view.data.missing, [69_992, 0]);
+    assert_eq!(view.data.captured, [0, 0]);
 }
 
 #[test]
