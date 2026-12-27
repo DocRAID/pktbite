@@ -49,6 +49,11 @@ pub struct KernelStats {
 }
 
 impl KernelStats {
+    /// Failed sampling does not erase counters observed on this or earlier opens.
+    pub fn has_totals(&self) -> bool {
+        self.available || self.received != 0 || self.dropped != 0 || self.interface_dropped != 0
+    }
+
     #[cfg(any(unix, feature = "npcap", test))]
     fn sample(&mut self, previous: &mut [u32; 3], next: [u32; 3]) {
         // libpcap counters are per-open, wrapping 32-bit quantities. The public

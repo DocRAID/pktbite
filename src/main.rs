@@ -120,7 +120,8 @@ fn run(cli: Cli) -> io::Result<()> {
             tail.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
             final_status.spill.pruned, final_status.discarded, final_status.cleared);
         for (name, stats) in session.kernel() {
-            if stats.available {
+            if stats.has_totals() {
+                let label = if stats.available { "" } else { "last known " };
                 notice!(
                     "{name}: driver received {} | kernel drops {} | interface drops {}",
                     stats.received,

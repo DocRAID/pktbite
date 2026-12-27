@@ -247,10 +247,8 @@ impl App {
         let mut unknown = self.kernel.is_empty();
         for (_, s) in &self.kernel {
             unknown |= !s.available || s.error.is_some();
-            if s.available {
-                kernel = kernel.saturating_add(s.dropped);
-                interface = interface.saturating_add(s.interface_dropped);
-            }
+            kernel = kernel.saturating_add(s.dropped);
+            interface = interface.saturating_add(s.interface_dropped);
         }
         (kernel, interface, unknown)
     }
@@ -501,9 +499,10 @@ impl App {
             for (name, k) in &self.kernel {
                 lines.push(String::new());
                 lines.push(name.clone());
-                if k.available {
+                if k.has_totals() {
+                    let label = if k.available { "" } else { "last known " };
                     lines.push(format!(
-                        "  driver received {}    kernel dropped {}    interface dropped {}",
+                        "  {label}driver received {}    kernel dropped {}    interface dropped {}",
                         k.received, k.dropped, k.interface_dropped
                     ));
                 } else {
