@@ -7,7 +7,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     Frame,
 };
-use std::{fmt::Write, ops::Range, time::Duration};
+use std::{fmt::Write, ops::Range};
 
 pub const MAX_COPY_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -583,10 +583,10 @@ pub fn preview(f: &mut Frame, mut area: Rect, p: &Packet) {
     );
     text.clear();
     if let Some(ns) = p.analysis.rtt_ns {
-        write!(text, "RTT {:?}  ", Duration::from_nanos(ns)).unwrap();
+        write!(text, "RTT {}  ", crate::dashboard::duration(Some(ns))).unwrap();
     }
     if let Some(ns) = p.analysis.dns_ns {
-        write!(text, "DNS {:?}  ", Duration::from_nanos(ns)).unwrap();
+        write!(text, "DNS {}  ", crate::dashboard::duration(Some(ns))).unwrap();
     }
     let alert = expert.as_deref().or(parsed.problem.as_deref());
     let diagnostic = !text.is_empty() || alert.is_some();

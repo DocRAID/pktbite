@@ -335,6 +335,8 @@ pub struct Snapshot {
     pub counters: Counters,
     /// One-second bins oldest first, including the current partial second.
     pub history: Vec<Traffic>,
+    /// True when this is a totals-only publication, not an empty ranking.
+    pub rankings_pending: bool,
     pub flow_count: usize,
     pub endpoint_count: usize,
     pub interface_count: usize,
@@ -677,6 +679,7 @@ impl Analyzer {
             directions: self.directions,
             counters: self.counters,
             history,
+            rankings_pending: limit == 0,
             flow_count: self.flows.len(),
             endpoint_count: self.endpoints.len(),
             interface_count: self.interfaces.len(),

@@ -163,6 +163,9 @@ impl Dashboard {
             }
             _ => {}
         }
+        if snap.rankings_pending {
+            return Action::None;
+        }
         let c = &mut self.cursors[tab as usize];
         c.sync(tab, snap);
         if c.selected.is_none() {
@@ -212,6 +215,7 @@ impl Dashboard {
         match self.tab {
             Tab::Overview => overview(f, body, snap),
             Tab::Latency => latency(f, body, snap),
+            _ if snap.rankings_pending => line(f, body, 0, "Loading rankings...", Color::Yellow),
             tab => {
                 let c = &mut self.cursors[tab as usize];
                 c.sync(tab, snap);
@@ -275,7 +279,7 @@ fn tabs(f: &mut Frame, a: Rect, active: Tab) {
     }
 }
 
-fn compact(value: u64) -> String {
+pub fn compact(value: u64) -> String {
     if value < 1_000_000 {
         return value.to_string();
     }
@@ -289,13 +293,13 @@ fn compact(value: u64) -> String {
     unreachable!("u64 fits in exa units")
 }
 
-fn duration(ns: Option<u64>) -> String {
+pub fn duration(ns: Option<u64>) -> String {
     match ns {
         None => "-".to_owned(),
         Some(n) if n < 1_000 => format!("{n}ns"),
-        Some(n) if n < 1_000_000 => format!("{:.1}us", n as f64 / 1e3),
-        Some(n) if n < 1_000_000_000 => format!("{:.1}ms", n as f64 / 1e6),
-        Some(n) => format!("{}s", compact(n / 1_000_000_000)),
+        Some(n) if n < 1_000_000 => format!("{:.3}us", n as f64 / 1e3),
+        Some(n) if n < 1_000_000_000 => format!("{:.3}ms", n as f64 / 1e6),
+        Some(n) => format!("{:.3}s", n as f64 / 1e9),
     }
 }
 
@@ -935,12 +939,28 @@ mod tests {
             ..Snapshot::default()
         };
         d.key(KeyCode::Down, &s);
+        let pending = Snapshot {
+            rankings_pending: true,
+            ..Snapshot::default()
+        };
+        for key in [KeyCode::Enter, KeyCode::End, KeyCode::Down] {
+            assert!(matches!(d.key(key, &pending), Action::None));
+        }
         s.flows.swap(0, 1);
         assert!(matches!(d.key(KeyCode::Enter, &s), Action::Focus(k) if k.a.port() == 101));
         d.key(KeyCode::Char('j'), &s);
         assert!(matches!(d.key(KeyCode::Enter, &s), Action::Focus(k) if k.a.port() == 100));
         s.flows.clear();
         assert!(matches!(d.key(KeyCode::Enter, &s), Action::None));
+    }
+
+    #[test]
+    fn timing_keeps_fractional_seconds_and_a_missing_sample_is_not_zero() {
+        assert_eq!(duration(Some(1_900_000_000)), "1.900s");
+        assert_eq!(duration(Some(1_235_000)), "1.235ms");
+        assert_eq!(duration(Some(1_234)), "1.234us");
+        assert_eq!(duration(Some(0)), "0ns");
+        assert_eq!(duration(None), "-");
     }
 
     #[test]
