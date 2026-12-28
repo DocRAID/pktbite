@@ -261,6 +261,13 @@ fn udp_jumbo_missing_bytes_exclude_both_extension_and_udp_headers() {
     data[40..44].copy_from_slice(&[17, 0, 194, 4]);
     data[44..48].copy_from_slice(&70_008u32.to_be_bytes());
     data[48..52].copy_from_slice(&[0x10, 0x01, 0x20, 0x02]);
+    let frame = Frame {
+        id: 1,
+        linktype: 229,
+        original_len: 70_048,
+        data: data.into(),
+        ..Default::default()
+    };
     let packet = crate::flow::Analyzer::new(4, AnalysisLevel::Deep).process(frame, &[]);
     let view = follow(&[packet]);
     assert_eq!(view.data.missing, [69_992, 0]);
@@ -426,6 +433,12 @@ fn save_cancellation_and_destination_races_never_publish_partial_data() {
     assert!(cancelled.step(&mut view).unwrap().is_none());
     assert!(!path.exists());
     drop(cancelled);
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    let mut syncing = view.start_save(&path).unwrap();
+    assert!(syncing.step(&mut view).unwrap().is_none());
+    assert!(syncing.step(&mut view).unwrap().is_none());
+    drop(syncing);
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 
     let mut save = view.start_save(&path).unwrap();

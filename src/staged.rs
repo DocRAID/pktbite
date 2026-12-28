@@ -4,7 +4,48 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    thread::{self, JoinHandle},
 };
+
+/// The worker can return a closed file but cannot decide to publish it.
+/// Cancellation owns the worker until the last handle to the stage is closed.
+#[must_use]
+pub struct SyncJob<T>(Option<JoinHandle<io::Result<T>>>);
+
+impl<T> SyncJob<T> {
+    pub(crate) fn start(sync: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<Self>
+    where
+        T: Send + 'static,
+    {
+        Ok(Self(Some(
+            thread::Builder::new()
+                .name("pktbite-sync".into())
+                .spawn(sync)?,
+        )))
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.0.as_ref().unwrap().is_finished()
+    }
+
+    pub fn finish(mut self) -> io::Result<T> {
+        self.0
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("file sync worker panicked"))?
+    }
+}
+
+impl<T> Drop for SyncJob<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            // Dropping a bare JoinHandle would detach the worker, potentially
+            // leaving a private raw capture on disk on immediate process exit.
+            let _ = worker.join();
+        }
+    }
+}
 
 pub(crate) struct StagedFile {
     target: PathBuf,

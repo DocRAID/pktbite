@@ -1,10 +1,9 @@
 use super::{search::Search, StreamView, STEP_BYTES, STEP_RUNS};
-use crate::staged::StagedFile;
+use crate::staged::{StagedFile, SyncJob};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
-    thread::{self, JoinHandle},
 };
 
 /// Advance with the originating view and direction. Dropping an unfinished
@@ -15,7 +14,7 @@ enum Work {
     Search(Search),
     Save(Save),
     Sync {
-        worker: JoinHandle<io::Result<StagedFile>>,
+        worker: SyncJob<StagedFile>,
         written: u64,
     },
     Done,
@@ -84,6 +83,11 @@ impl StreamJob {
         Self(Work::Search(search))
     }
 
+    /// There is no runnable work until the background flush completes.
+    pub fn waiting(&self) -> bool {
+        matches!(&self.0, Work::Sync { worker, .. } if !worker.is_finished())
+    }
+
     pub fn progress(&self) -> String {
         match &self.0 {
             Work::Search(search) => search.progress(),
@@ -110,7 +114,7 @@ impl StreamJob {
                     // Sync can stall for much longer than a write slice. The
                     // worker never publishes, even if cancelled during sync.
                     let written = save.written;
-                    let worker = thread::Builder::new().spawn(move || save.sync())?;
+                    let worker = SyncJob::start(move || save.sync())?;
                     Work::Sync { worker, written }
                 } else {
                     Work::Save(save)
@@ -118,10 +122,7 @@ impl StreamJob {
             }
             Work::Sync { worker, written } => {
                 if worker.is_finished() {
-                    let stage = worker
-                        .join()
-                        .map_err(|_| io::Error::other("Stream sync worker failed"))??;
-                    stage.publish()?;
+                    worker.finish()?.publish()?;
                     return Ok(Some(format!("Saved {written} stream bytes")));
                 }
                 Work::Sync { worker, written }
