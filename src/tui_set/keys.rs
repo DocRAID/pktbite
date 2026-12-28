@@ -13,14 +13,12 @@ impl App {
         if self.job.is_some() {
             match code {
                 Esc => {
-                    if let Some(Job::Search(cancelled)) = self.job.take() {
-                        self.last_find = Some(cancelled.query);
-                    }
+                    self.cancel_job();
                     self.note("Cancelled");
                     return Ok(());
                 }
                 // Drop pending work, then let the pane handle its normal back key.
-                Char('q') => self.job = None,
+                Char('q') => self.cancel_job(),
                 _ => return Ok(()),
             }
         }
@@ -309,6 +307,14 @@ impl App {
     }
     fn apply(&mut self, kind: Input, text: &str) -> io::Result<()> {
         let path = Path::new(text.trim());
+        if matches!(kind, Input::Export | Input::StreamSave) {
+            self.reap_cleanup();
+            if self.cleanup.is_some() {
+                return Err(io::Error::other(
+                    "Previous save is still closing; retry after cleanup",
+                ));
+            }
+        }
         match kind {
             Input::Filter => {
                 self.view

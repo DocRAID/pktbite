@@ -207,6 +207,55 @@ fn narrow_columns_never_display_a_partial_port_or_address_as_a_complete_value() 
     assert!(wide.contains("2050") && wide.contains("10.0.0.1:2049"));
 }
 #[test]
+fn cancelling_a_sync_removes_staging_even_if_the_app_immediately_exits() {
+    for stream in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = trace(dir.path(), 3);
+        idle(&mut app);
+        if stream {
+            send(&mut app, Char('s'));
+            idle(&mut app);
+        }
+        let target = dir
+            .path()
+            .join(if stream { "output.bin" } else { "output.json" });
+        submit_path(&mut app, if stream { 'w' } else { 'e' }, &target);
+        app.advance().unwrap();
+        let screen = text(&mut app, 110, 20);
+        assert!(screen.contains("Syncing") && screen.contains("Esc cancel"));
+        app.key(Esc.into()).unwrap();
+        drop(app);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn ui_export_revalidates_source_after_the_last_write_before_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = capture(dir.path(), 3, 1);
+    let mut app = open_trace(&source);
+    idle(&mut app);
+    let target = dir.path().join("output.json");
+    submit_path(&mut app, 'e', &target);
+    app.advance().unwrap();
+    assert!(matches!(app.job, Some(Job::SyncExport(_))));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(source)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    while app.job.is_some() {
+        app.advance().unwrap();
+        std::thread::yield_now();
+    }
+    assert!(app.message.as_ref().unwrap().1);
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn damaged_tail_keeps_warning_visible_through_prefix_export() {
     let dir = tempfile::tempdir().unwrap();
     let path = capture(dir.path(), 3, 1);

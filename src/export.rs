@@ -165,6 +165,8 @@ enum Output {
     Json(BufWriter<File>),
 }
 
+pub type ExportSync = crate::staged::SyncJob<PendingExport>;
+
 pub struct Exporter {
     output: Output,
     staging: StagedFile,
@@ -243,6 +245,11 @@ impl Exporter {
 
     pub fn count(&self) -> u64 {
         self.count
+    }
+
+    /// Synchronize off the UI thread. The caller retains the publication decision.
+    pub fn start_sync(self) -> io::Result<ExportSync> {
+        crate::staged::SyncJob::start(move || self.sync())
     }
 
     /// Flush, synchronize and close the writer without exposing the target.

@@ -53,6 +53,7 @@ enum Mode {
 enum Job {
     Search(Find),
     Export(Box<Exporter>),
+    SyncExport(export::ExportSync),
     StreamWork(Box<stream::StreamJob>),
     Stream {
         builder: Box<StreamBuilder>,
@@ -60,6 +61,16 @@ enum Job {
         start: u64,
         next: u64,
     },
+}
+
+impl Job {
+    fn waiting(&self) -> bool {
+        match self {
+            Self::SyncExport(worker) => !worker.is_finished(),
+            Self::StreamWork(work) => work.waiting(),
+            _ => false,
+        }
+    }
 }
 
 pub struct App {
@@ -82,6 +93,8 @@ pub struct App {
     from_detail: bool,
     editor: Option<Editor>,
     job: Option<Job>,
+    // Only one file sync may be outstanding, including cancelled work.
+    cleanup: Option<Job>,
     last_find: Option<Search>,
     frozen: bool,
     message: Option<(String, bool)>,
@@ -113,6 +126,7 @@ impl App {
             from_detail: false,
             editor: None,
             job: None,
+            cleanup: None,
             last_find: None,
             frozen: false,
             message: None,
@@ -205,6 +219,30 @@ impl App {
         }
         Ok(())
     }
+    fn cancel_job(&mut self) {
+        match self.job.take() {
+            Some(Job::Search(search)) => self.last_find = Some(search.query),
+            Some(job) if job.waiting() => self.cleanup = Some(job),
+            _ => {}
+        }
+    }
+
+    fn reap_cleanup(&mut self) {
+        if self.cleanup.as_ref().is_some_and(|job| !job.waiting()) {
+            self.cleanup = None;
+        }
+    }
+
+    fn wait_duration(&self, until_tick: Duration) -> Duration {
+        if self.exit || self.job.as_ref().is_some_and(Job::waiting) {
+            until_tick.min(Duration::from_millis(25))
+        } else if self.busy() {
+            Duration::ZERO
+        } else {
+            until_tick
+        }
+    }
+
     fn advance(&mut self) -> io::Result<()> {
         if let Some(job) = self.job.take() {
             match self.advance_job(job) {
@@ -256,7 +294,18 @@ impl App {
                 let Job::Export(writer) = job else {
                     unreachable!()
                 };
-                let count = writer.finish()?;
+                return Ok(Some(Job::SyncExport(writer.start_sync()?)));
+            }
+            Job::SyncExport(worker) => {
+                if !worker.is_finished() {
+                    return Ok(Some(job));
+                }
+                let Job::SyncExport(worker) = job else {
+                    unreachable!()
+                };
+                let pending = worker.finish()?;
+                self.store.check_source()?;
+                let count = pending.publish()?;
                 self.note(format!("Exported {count} packets"));
                 return Ok(None);
             }
@@ -326,13 +375,33 @@ pub fn run(app: &mut App) -> io::Result<()> {
     let mut tick = Instant::now();
     let mut dirty = true;
     let mut was_busy = false;
-    while !app.exit && !crate::shutdown::requested() {
+    while !crate::shutdown::requested() {
         let due = Instant::now() >= tick;
-        if due && app.session.is_some() {
+        app.reap_cleanup();
+        if app.exit {
+            app.cancel_job();
+            app.editor = None;
+            if let Some(session) = &app.session {
+                session.request_stop();
+            }
+        }
+        if (due || app.exit && dirty) && app.session.is_some() {
             app.refresh_live()?;
         }
-        let busy = app.busy();
-        if busy || dirty || due && app.session.is_some() {
+        if app.exit {
+            if app.cleanup.is_none() && !app.live_status.as_ref().is_some_and(|s| s.running) {
+                break;
+            }
+            if dirty || due {
+                app.note(if app.cleanup.is_some() {
+                    "Closing: waiting for cancelled file sync and cleanup"
+                } else {
+                    "Closing: draining capture and synchronizing files"
+                });
+            }
+        }
+        let busy = !app.exit && app.busy();
+        if !app.exit && (busy || dirty || due && app.session.is_some()) {
             app.advance()?;
         }
         let done = was_busy && !app.busy();
@@ -343,16 +412,11 @@ pub fn run(app: &mut App) -> io::Result<()> {
             drawn?;
             dirty = false;
         }
-        was_busy = app.busy();
+        was_busy = !app.exit && app.busy();
         if due {
             tick = Instant::now() + FRAME;
         }
-        let wait = if was_busy {
-            Duration::ZERO
-        } else {
-            // An idle file view still needs to observe external shutdown.
-            tick.saturating_duration_since(Instant::now())
-        };
+        let wait = app.wait_duration(tick.saturating_duration_since(Instant::now()));
         let ready = event::poll(wait);
         if crate::shutdown::requested() {
             break;
@@ -361,7 +425,7 @@ pub fn run(app: &mut App) -> io::Result<()> {
             continue;
         }
         match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            Event::Key(key) if !app.exit && key.kind != KeyEventKind::Release => {
                 dirty = true;
                 if let Err(e) = app.key(key) {
                     app.error(e);

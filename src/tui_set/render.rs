@@ -281,6 +281,7 @@ impl App {
                     self.store.ids().end - start
                 ),
                 Job::Export(w) => format!("Exporting {} / {}", w.count(), self.view.len()),
+                Job::SyncExport(_) => "Syncing export".into(),
             };
             (format!("{name}  •  Esc cancel").into(), Color::Yellow)
         } else if let Some((text, error)) = &self.message {
