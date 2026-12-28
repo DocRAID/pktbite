@@ -117,12 +117,14 @@ impl Cli {
                 .add_rule(rule, self.analysis)
                 .map_err(io::Error::other)?;
         }
-        let filter = DisplayFilter::parse(
-            self.display_filter
-                .as_deref()
-                .unwrap_or(profile.initial_filter()),
-        )
-        .map_err(io::Error::other)?;
+        let input = self
+            .display_filter
+            .as_deref()
+            .unwrap_or(profile.initial_filter());
+        if self.export.is_none() {
+            pktbite::profile::validate_input(input, 0).map_err(io::Error::other)?;
+        }
+        let filter = DisplayFilter::parse(input).map_err(io::Error::other)?;
         profile
             .validate_level(self.analysis)
             .map_err(io::Error::other)?;
@@ -130,8 +132,7 @@ impl Cli {
             .validate_level(self.analysis)
             .map_err(io::Error::other)?;
         if self.export.is_none() {
-            pktbite::profile::validate_input(filter.raw(), 0).map_err(io::Error::other)?;
-            profile.remember(&filter);
+            profile.remember(&filter).map_err(io::Error::other)?;
         }
         Ok((profile, filter))
     }

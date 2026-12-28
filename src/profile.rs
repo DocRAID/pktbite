@@ -226,6 +226,9 @@ impl Profile {
             rules: Vec::new(),
         };
         for rule in rules {
+            if rule.trim() == "-" {
+                return Err(invalid("a saved color rule must have a color and a filter"));
+            }
             profile
                 .add_rule(&rule, AnalysisLevel::Deep)
                 .map_err(invalid)?;
@@ -236,7 +239,16 @@ impl Profile {
     /// Save-as only. A typo must not replace either a recording or another profile.
     pub fn save(&mut self, path: &Path, active: &DisplayFilter) -> io::Result<()> {
         validate_input(active.raw(), 0).map_err(invalid)?;
-        self.settings.display_filter = active.raw().to_owned();
+        let previous =
+            std::mem::replace(&mut self.settings.display_filter, active.raw().to_owned());
+        let result = self.write_settings(path);
+        if result.is_err() {
+            self.settings.display_filter = previous;
+        }
+        result
+    }
+
+    fn write_settings(&self, path: &Path) -> io::Result<()> {
         let contents = serde_json::to_vec_pretty(&self.settings).map_err(invalid)?;
         if contents.len() as u64 > MAX_PROFILE {
             return Err(invalid("profile exceeds 1 MiB"));
@@ -294,17 +306,23 @@ impl Profile {
         self.rules.len()
     }
 
-    pub fn remember(&mut self, filter: &DisplayFilter) {
+    pub fn remember(&mut self, filter: &DisplayFilter) -> Result<(), String> {
         let value = filter.raw();
+        validate_input(value, 0)?;
         if value.is_empty() {
-            return;
+            return Ok(());
         }
-        self.settings.history.retain(|s| s != value);
-        self.settings.history.insert(0, value.to_owned());
-        self.settings.history.truncate(MAX_HISTORY);
+        if let Some(index) = self.settings.history.iter().position(|s| s == value) {
+            self.settings.history[..=index].rotate_right(1);
+        } else {
+            self.settings.history.insert(0, value.to_owned());
+            self.settings.history.truncate(MAX_HISTORY);
+        }
+        Ok(())
     }
 
     pub fn set_columns(&mut self, input: &str) -> Result<(), String> {
+        validate_input(input, 0)?;
         let mut columns = Vec::new();
         let mut widths = BTreeMap::new();
         for word in input.split(',') {
@@ -343,6 +361,7 @@ impl Profile {
     }
 
     pub fn add_rule(&mut self, rule: &str, level: AnalysisLevel) -> Result<(), String> {
+        validate_input(rule, 0)?;
         if rule.trim() == "-" {
             self.settings.colors.clear();
             self.rules.clear();
@@ -421,6 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn programmatic_history_and_color_rules_must_fit_the_same_editor_as_loaded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut profile = Profile::default();
+        let valid = DisplayFilter::parse("tcp").unwrap();
+        profile.remember(&valid).unwrap();
+        for text in ["tcp\nand udp", &"x".repeat(MAX_INPUT_BYTES + 1)] {
+            let filter = DisplayFilter::parse(text).unwrap();
+            assert!(profile.remember(&filter).is_err());
+            assert!(profile
+                .add_rule(&format!("red:{text}"), AnalysisLevel::Deep)
+                .is_err());
+            assert!(profile.save(&path, &filter).is_err());
+            assert!(!path.exists());
+        }
+        assert!(profile.set_columns("time,\ninfo").is_err());
+        profile.save(&path, &valid).unwrap();
+        assert!(profile.save(&path, &DisplayFilter::default()).is_err());
+        assert_eq!(profile.initial_filter(), "tcp");
+        let loaded = Profile::load(&path).unwrap();
+        assert_eq!(loaded.history(), &["tcp"]);
+        assert_eq!(loaded.rule_count(), 0);
+    }
+
+    #[test]
     fn saved_profile_retains_order_history_and_first_matching_rule() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ops.json");
@@ -438,8 +482,8 @@ mod tests {
             .add_rule("green:port 90000", AnalysisLevel::Standard)
             .is_err());
         let filter = DisplayFilter::parse("tcp").unwrap();
-        profile.remember(&filter);
-        profile.remember(&filter);
+        profile.remember(&filter).unwrap();
+        profile.remember(&filter).unwrap();
         profile.save(&path, &filter).unwrap();
         profile.add_rule("-", AnalysisLevel::Standard).unwrap();
         assert!(profile.save(&path, &filter).is_err());

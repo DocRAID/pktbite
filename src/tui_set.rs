@@ -258,7 +258,9 @@ impl App {
                 }
             }
             if rebuilding && !self.view.rebuilding() {
-                self.profile.remember(self.view.filter());
+                self.profile
+                    .remember(self.view.filter())
+                    .map_err(io::Error::other)?;
             }
         }
         Ok(())

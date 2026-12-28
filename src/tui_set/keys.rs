@@ -321,7 +321,9 @@ impl App {
                     .set_filter(text, self.level())
                     .map_err(io::Error::other)?;
                 if !self.view.rebuilding() {
-                    self.profile.remember(self.view.filter());
+                    self.profile
+                        .remember(self.view.filter())
+                        .map_err(io::Error::other)?;
                 }
             }
             Input::Find => {
