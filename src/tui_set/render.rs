@@ -53,7 +53,13 @@ impl App {
             );
             return Ok(());
         }
-        let lines = if area.height >= 12 { 3 } else { 1 };
+        let lines = match (self.live_status.is_some(), area.height) {
+            (true, 15..) => 5,
+            (true, 12..) => 4,
+            (true, 8..) => 2,
+            (false, 12..) => 3,
+            _ => 1,
+        };
         let own_hint = matches!(self.mode, Mode::Stream | Mode::Detail);
         let notice = self.job.is_some() || self.message.is_some();
         let alert = self
@@ -113,6 +119,9 @@ impl App {
     fn header(&self, f: &mut Frame, area: Rect) {
         let source = match (&self.live_status, &self.store) {
             (Some(s), _) if s.fatal.is_some() => "ERROR".to_owned(),
+            (Some(s), _) if s.stopping && s.syncing => "SYNCING".into(),
+            (Some(s), _) if s.draining => "DRAINING".into(),
+            (Some(s), _) if s.stopping => "STOPPING".into(),
             (Some(s), _) if s.running => "LIVE".into(),
             (Some(_), _) => "STOPPED".into(),
             (_, Store::Offline(file)) if file.loading() => format!("INDEX {}%", file.percent()),
@@ -133,6 +142,7 @@ impl App {
             _ if matches!(&self.store, Store::Offline(file) if file.warning().is_some()) => {
                 Color::LightRed
             }
+            Some(s) if s.stopping || !s.running => Color::Yellow,
             _ if self.held() => Color::Yellow,
             _ => Color::LightGreen,
         };
@@ -152,7 +162,7 @@ impl App {
                 total.end - total.start
             )),
         ];
-        if let Some(status) = &self.live_status {
+        if self.live_status.is_some() {
             let (kernel, interface, unknown) = self.drops();
             spans.push(Span::raw("drop "));
             for (label, count) in [("kernel", kernel), ("iface", interface)] {
@@ -172,24 +182,72 @@ impl App {
                     }),
                 ));
             }
-            if self.recording.is_some() {
-                spans.push(Span::styled(
-                    format!("REC {} flushed  ", status.written),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            spans.push(Span::raw(format!("seen {}  ", status.received)));
+        } else {
+            let snap = &self.stats;
+            spans.push(Span::styled(
+                format!(
+                    "{} pps  {} bps  {} flows",
+                    snap.pps, snap.bps, snap.flow_count
+                ),
+                Color::LightCyan,
+            ));
         }
-        let snap = &self.stats;
-        spans.push(Span::styled(
-            format!(
-                "{} pps  {} bps  {} flows",
-                snap.pps, snap.bps, snap.flow_count
-            ),
-            Style::default().fg(Color::LightCyan),
-        ));
         let mut rows = vec![Line::from(spans)];
-        if area.height > 1 {
+        if let Some(s) = self.live_status.as_ref().filter(|_| area.height > 1) {
+            let lag = s.received.saturating_sub(s.analyzed);
+            let lag_text = format!(
+                "lag {} / {}",
+                dashboard::compact(lag),
+                dashboard::duration(s.lag_ns)
+            );
+            let lag_color = if lag == 0 { Color::Gray } else { Color::Yellow };
+            let rate = s.capture_rate;
+            let mut input = vec![Span::styled(
+                format!(
+                    " Capture {}  {} pps  {} bps  ",
+                    s.received,
+                    dashboard::compact(rate.packets),
+                    dashboard::compact(rate.bytes.saturating_mul(8))
+                ),
+                Color::LightCyan,
+            )];
+            if area.height == 2 {
+                input.push(Span::styled(lag_text, lag_color));
+                rows.push(Line::from(input));
+            } else {
+                if self.recording.is_some() {
+                    let rec = if s.recording_error.is_some() {
+                        "REC ERROR"
+                    } else if s.syncing {
+                        "SYNCING"
+                    } else {
+                        "REC"
+                    };
+                    input.push(Span::styled(
+                        format!("{rec} {} flushed  {} synced", s.written, s.synced),
+                        if s.recording_error.is_some() {
+                            Color::LightRed
+                        } else {
+                            Color::Yellow
+                        },
+                    ));
+                }
+                rows.push(Line::from(input));
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " Analysis {}  {} pps  ",
+                            s.analyzed,
+                            dashboard::compact(s.analysis_rate.packets)
+                        ),
+                        Color::Cyan,
+                    ),
+                    Span::styled(lag_text, lag_color),
+                    Span::raw(format!("  {} flows  K details", s.stats.flow_count)),
+                ]));
+            }
+        }
+        if area.height as usize > rows.len() {
             let display = if self.view.filter().is_empty() {
                 "all"
             } else {
@@ -222,10 +280,12 @@ impl App {
                 )));
             }
             match self.mode {
-                Mode::Stats=>rows.push(Line::styled(" All captured packets • not limited by the display filter",Style::default().fg(Color::Cyan))),
+                Mode::Stats=>rows.push(Line::styled(" All analyzed packets • capture clock • display filter ignored",Style::default().fg(Color::Cyan))),
                 Mode::Stream=>rows.push(Line::styled(" Session • all retained packets in both directions, independent of display filter",Style::default().fg(Color::Cyan))),
                 _=>rows.push(Line::from(tags)),
             }
+        }
+        if area.height as usize > rows.len() {
             let mut origin = vec![Span::styled(" Source   ", Style::default().fg(Color::Cyan))];
             if self.session.is_some() {
                 let bpf = if self.bpf.is_empty() {
@@ -462,11 +522,28 @@ impl App {
                 s.received, s.accepted, s.written, s.synced
             ));
             lines.push(format!(
-                "Analyzed {} (ordered frames)    lag {}    deferred to recording {}",
+                "Analyzed {}    lag {} frames / {}    deferred to recording {}",
                 s.analyzed,
                 s.received.saturating_sub(s.analyzed),
+                dashboard::duration(s.lag_ns),
                 s.analysis_queue.deferred
             ));
+            lines.push(format!(
+                "Last second: capture {} pkt / {} B    analysis {} pkt / {} B",
+                s.capture_rate.packets,
+                s.capture_rate.bytes,
+                s.analysis_rate.packets,
+                s.analysis_rate.bytes
+            ));
+            for (name, error) in [
+                ("Recording", &s.recording_error),
+                ("Analysis", &s.analysis_error),
+                ("Storage", &s.warning),
+            ] {
+                if let Some(error) = error {
+                    lines.push(format!("{name}: {error}"));
+                }
+            }
             for (name, queue) in [("Capture", s.capture_queue), ("Analysis", s.analysis_queue)] {
                 if name == "Analysis" && self.recording.is_none() {
                     continue;
@@ -494,8 +571,8 @@ impl App {
                 s.spill.retained, s.spill.synced, s.spill.pending, s.spill.pruned
             ));
             lines.push(format!(
-                "Discarded {}    cleared {}",
-                s.discarded, s.cleared
+                "Recording only {}    discarded {}    cleared {}",
+                s.recording_only, s.discarded, s.cleared
             ));
             for (name, k) in &self.kernel {
                 lines.push(String::new());
@@ -579,9 +656,7 @@ fn cell(
     use Column::*;
     let d = &p.parsed;
     let f = &p.frame;
-    let timing = |t: Option<u64>| {
-        t.map_or_else(String::new, |n| format!("{:.3} ms", n as f64 / 1_000_000.0))
-    };
+    let timing = |t: Option<u64>| t.map_or_else(String::new, |n| dashboard::duration(Some(n)));
     match c {
         No => f.id.to_string(),
         Time => time_mode.format(f.timestamp(), origin),

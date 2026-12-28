@@ -323,6 +323,60 @@ fn header_distinguishes_interface_loss_from_kernel_loss_and_unknowns() {
 }
 
 #[test]
+fn live_header_distinguishes_analysis_lag_from_loss_and_from_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 1);
+    idle(&mut app);
+    app.recording = Some("saved.pcapng".into());
+    app.live_status = Some(Status {
+        running: true,
+        received: 101,
+        analyzed: 51,
+        accepted: 100,
+        written: 90,
+        synced: 80,
+        lag_ns: Some(1_900_000_000),
+        capture_rate: pktbite::flow::Traffic {
+            packets: 31,
+            bytes: 80,
+        },
+        analysis_rate: pktbite::flow::Traffic {
+            packets: 20,
+            bytes: 50,
+        },
+        ..Default::default()
+    });
+    let screen = text(&mut app, 96, 24);
+    for expected in [
+        "Capture 101",
+        "31 pps",
+        "640 bps",
+        "Analysis 51",
+        "20 pps",
+        "lag 50 / 1.900s",
+        "REC 90 flushed",
+        "80 synced",
+        "drop kernel ?",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {screen}");
+    }
+    for (draining, syncing, phase) in [
+        (false, false, "STOPPING"),
+        (true, false, "DRAINING"),
+        (true, true, "SYNCING"),
+    ] {
+        let status = app.live_status.as_mut().unwrap();
+        status.stopping = true;
+        status.draining = draining;
+        status.syncing = syncing;
+        assert!(text(&mut app, 80, 15).contains(phase));
+    }
+    for height in 5..=15 {
+        assert!(text(&mut app, 34, height).contains("SYNCING"));
+    }
+}
+
+#[test]
 fn system_warning_never_masks_user_results_or_rejected_input() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 2);
