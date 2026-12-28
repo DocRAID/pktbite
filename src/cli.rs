@@ -70,6 +70,9 @@ pub struct Cli {
     /// Do not spill evicted packets to disk. Does not disable --write.
     #[arg(long)]
     no_spill: bool,
+    /// Skip overflow copies only for packets already synced to --write.
+    #[arg(long, requires = "write", conflicts_with = "no_spill")]
+    spill_unsynced_only: bool,
     /// Treat this IP as local when inferring direction. Repeat as needed.
     #[arg(long, value_name = "ADDRESS")]
     pub local_ip: Vec<IpAddr>,
@@ -230,6 +233,7 @@ impl Cli {
             rotate_bytes: self.rotate_bytes.unwrap_or(0),
             rotate_seconds: self.rotate_seconds.unwrap_or(0),
             spill_dir,
+            spill_unsynced_only: self.spill_unsynced_only,
             local: self.local_ip.clone(),
         }))
     }
@@ -260,6 +264,8 @@ mod tests {
             "-r in -w out",
             "-r in --filter tcp",
             "--rotate-seconds 2",
+            "--spill-unsynced-only",
+            "--spill-unsynced-only -w saved.pcapng --no-spill",
             "--rotate-bytes 0 -w f",
             "--buffer-size 0",
             "--export x",

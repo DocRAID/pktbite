@@ -20,6 +20,7 @@ fn options(output: PathBuf) -> Options {
         rotate_bytes: 0,
         rotate_seconds: 0,
         spill_dir: None,
+        spill_unsynced_only: false,
         local: Vec::new(),
     }
 }
@@ -528,6 +529,40 @@ fn clear_at_disconnect_never_republishes_old_frames_or_clears_the_restart() {
     }
     assert!(saved.next_frame().unwrap().is_none());
 }
+#[test]
+fn spill_policy_skips_only_durable_evictions_and_never_the_failed_rotation_tail() {
+    for skip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(dir.path().join("store.pcapng"));
+        opts.spill_dir = Some(dir.path().into());
+        opts.spill_unsynced_only = skip;
+        opts.rotate_bytes = 1;
+        fs::write(dir.path().join("store.0002.pcapng"), b"occupied").unwrap();
+        let mut session =
+            Session::from_inputs(opts, vec![file_source(dir.path(), 8)], None).unwrap();
+        let mut done = session.finish().unwrap();
+        assert_eq!(done.status.synced, 1);
+        assert_eq!(done.status.recording_only, u64::from(skip));
+        assert_eq!(done.status.spill.synced, 5 - u64::from(skip));
+        assert_eq!(done.status.discarded, 0);
+        assert!(done.missing.is_empty());
+        let dest = dir.path().join("backup");
+        let spill = done.spill.as_mut().unwrap();
+        assert_eq!(
+            spill.backup(&dest, &done.tail).unwrap(),
+            8 - u64::from(skip)
+        );
+        let mut reader =
+            CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
+        for id in 1 + u64::from(skip)..=8 {
+            assert_eq!(
+                reader.next_frame().unwrap().unwrap().0.ts_ns,
+                id * 1000 + 31
+            );
+        }
+    }
+}
+
 #[cfg(all(target_pointer_width = "64", any(windows, target_os = "linux")))]
 #[test]
 fn failed_restart_allocation_keeps_recording_spill_and_next_id() {

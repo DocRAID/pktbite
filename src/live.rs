@@ -37,6 +37,8 @@ pub struct Options {
     pub rotate_bytes: u64,
     pub rotate_seconds: u64,
     pub spill_dir: Option<PathBuf>,
+    /// Do not write a second copy of an eviction already synced by --write.
+    pub spill_unsynced_only: bool,
     pub local: Vec<IpAddr>,
 }
 
@@ -63,6 +65,7 @@ pub struct Status {
     pub files: u64,
     pub spill: SpillStats,
     pub discarded: u64,
+    pub recording_only: u64,
     pub cleared: u64,
     pub warning: Option<Arc<str>>,
     pub fatal: Option<Arc<str>>,
@@ -134,6 +137,7 @@ struct Ingest {
     recorder: Option<Recording>,
     spill: Option<SpillStore>,
     spill_failed: bool,
+    spill_unsynced_only: bool,
     last_spilled: u64,
     cleared_through: u64,
     discarded: u64,
@@ -162,7 +166,7 @@ impl Ingest {
             frame.id = self.sequence;
             packets.push(Arc::new(self.analyzer.process(frame, &self.local)));
         }
-        {
+        let synced = {
             let mut p = self.shared.published.lock().expect("capture publication");
             p.processed
                 .record(packets.iter().map(|packet| &packet.frame));
@@ -176,8 +180,19 @@ impl Ingest {
                 p.status.received = self.sequence;
                 p.status.capture_queue = pressure;
             }
-        }
+            if self.spill_unsynced_only {
+                let synced = p.status.synced;
+                p.status.recording_only +=
+                    self.evicted.partition_point(|p| p.frame.id <= synced) as u64;
+                synced
+            } else {
+                0
+            }
+        };
         for old in self.evicted.drain(..) {
+            if old.frame.id <= synced {
+                continue;
+            }
             if let Some(s) = self.spill.as_mut().filter(|_| !self.spill_failed) {
                 if let Err(err) = s.push(&old.frame) {
                     self.spill_failed = true;
@@ -378,6 +393,11 @@ impl Ingest {
             self.drain(rx, playback);
         });
         self.recorder = recorder;
+        if let Some(spill) = &mut self.spill {
+            if let Err(err) = spill.finish_segment() {
+                self.spill_error(err);
+            }
+        }
         if self.shared.clear.load(Ordering::Acquire) {
             self.clear();
         }
@@ -477,6 +497,7 @@ impl Session {
             recorder,
             spill: options.spill_dir.clone().map(SpillStore::new),
             spill_failed: false,
+            spill_unsynced_only: options.spill_unsynced_only && options.spill_dir.is_some(),
             last_spilled: 0,
             cleared_through: 0,
             discarded: 0,
@@ -671,15 +692,18 @@ impl Session {
         };
         owner.analyzer.finish_events(Some(&status.stats), reason);
         let emergency = std::mem::take(&mut *self.shared.emergency.lock().unwrap());
-        let mut retired = status.synced.max(owner.cleared_through);
-        if status.spill.pending == 0 && status.spill.retained == status.spill.synced {
-            retired = retired.max(owner.last_spilled);
-        }
-        let tail = Tail::recover(window, emergency, retired);
-        let missing = if owner.recorder.is_some() {
-            tail.gaps(retired, status.received)
+        let confirmed = status.synced.max(owner.cleared_through);
+        let (tail, missing) = if owner.recorder.is_some() {
+            Tail::with_spill(
+                window,
+                emergency,
+                confirmed,
+                owner.last_spilled,
+                status.spill,
+                status.received,
+            )
         } else {
-            Vec::new()
+            (Tail::from(window), Vec::new())
         };
         Ok(Completion {
             status,

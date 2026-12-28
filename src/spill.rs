@@ -22,6 +22,9 @@ const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub struct Tail {
     window: Window,
     emergency: VecDeque<Frame>,
+    // A dense rescue suffix can start before the oldest retained spill file.
+    // In that case it already contains every retained segment.
+    replaces_spill: bool,
 }
 
 impl From<Window> for Tail {
@@ -29,6 +32,7 @@ impl From<Window> for Tail {
         Self {
             window,
             emergency: VecDeque::new(),
+            replaces_spill: false,
         }
     }
 }
@@ -56,7 +60,42 @@ impl Tail {
         } else {
             window
         };
-        Self { window, emergency }
+        Self {
+            window,
+            emergency,
+            replaces_spill: false,
+        }
+    }
+
+    pub(crate) fn with_spill(
+        window: Window,
+        emergency: VecDeque<Frame>,
+        confirmed: u64,
+        last_spilled: u64,
+        spill: SpillStats,
+        received: u64,
+    ) -> (Self, Vec<std::ops::RangeInclusive<u64>>) {
+        // Above the recording/clear boundary all spill IDs are consecutive.
+        // Pruning can remove a prefix, and a failed sync leaves a suffix.
+        let unconfirmed = spill.pending + spill.retained - spill.synced;
+        let through = last_spilled.saturating_sub(unconfirmed);
+        let before = through.saturating_sub(spill.synced);
+        if before > confirmed && emergency.front().is_some_and(|f| f.id <= before) {
+            // Rescue is dense up to received, so there is no need to splice
+            // spill records in the middle or duplicate them during recovery.
+            let mut tail = Self::recover(window, emergency, confirmed);
+            tail.replaces_spill = true;
+            let gaps = tail.gaps(confirmed, received);
+            return (tail, gaps);
+        }
+        let retired = confirmed.max(through);
+        let tail = Self::recover(window, emergency, retired);
+        let mut missing = Vec::new();
+        if before > confirmed {
+            missing.push(confirmed + 1..=before);
+        }
+        missing.extend(tail.gaps(retired, received));
+        (tail, missing)
     }
 
     pub fn len(&self) -> usize {
@@ -274,7 +313,12 @@ impl SpillStore {
     }
 
     pub fn preserve_tail(&mut self, tail: &Tail) -> io::Result<PathBuf> {
-        let path = self.ensure_directory()?.join("tail.pcapng");
+        let name = if tail.replaces_spill {
+            "rescue.pcapng"
+        } else {
+            "tail.pcapng"
+        };
+        let path = self.ensure_directory()?.join(name);
         Self::save_tail(&path, tail)?;
         Ok(path)
     }
@@ -292,7 +336,7 @@ impl SpillStore {
         fs::create_dir(target)?;
         let output = StagedFile::new(&target.join("merged.pcapng"))?;
         let mut merged = Recording::create(output.path(), &[], 0, 0)?;
-        for segment in &self.segments {
+        for segment in self.segments.iter().filter(|_| !tail.replaces_spill) {
             let dest = StagedFile::new(&target.join(segment.path.file_name().unwrap()))?;
             let mut copy = dest.create()?;
             io::copy(&mut File::open(&segment.path)?, &mut copy)?;
@@ -381,6 +425,35 @@ mod tests {
             assert_eq!(f.data.as_ref(), &[i as u8 + 1; 4]);
         }
         assert!(input.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn pruned_unsynced_prefix_is_rescued_without_repeating_the_retained_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SpillStore::new(dir.path().into());
+        for n in 4..=5 {
+            store.push(&frame(n)).unwrap();
+        }
+        store.finish_segment().unwrap();
+        for (first, expected) in [(2, vec![]), (3, vec![2..=2]), (6, vec![2..=3])] {
+            let (tail, missing) = Tail::with_spill(
+                Window::default(),
+                (first..=7).map(frame).collect(),
+                1,
+                5,
+                store.stats(),
+                7,
+            );
+            assert_eq!(missing, expected);
+            let dest = dir.path().join(format!("out-{first}"));
+            store.backup(&dest, &tail).unwrap();
+            let mut reader =
+                CaptureReader::new(File::open(dest.join("merged.pcapng")).unwrap()).unwrap();
+            for n in first.min(4)..=7 {
+                assert_eq!(reader.next_frame().unwrap().unwrap().0.data[0], n as u8);
+            }
+            assert!(reader.next_frame().unwrap().is_none());
+        }
     }
 
     #[test]

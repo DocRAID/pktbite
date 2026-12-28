@@ -122,6 +122,12 @@ fn run(cli: Cli) -> io::Result<()> {
             final_status.received, final_status.accepted, final_status.written, final_status.synced, final_status.files,
             tail.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
             final_status.spill.pruned, final_status.discarded, final_status.cleared);
+        if final_status.recording_only != 0 {
+            notice!(
+                "{} evictions retained only in the synced recording (not duplicated in spill)",
+                final_status.recording_only
+            );
+        }
         if final_status.analyzed < final_status.received {
             notice!("Analysis incomplete: {} of {} frames analyzed. Check the recording and recovery counts above.",
                 final_status.analyzed, final_status.received);

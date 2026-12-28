@@ -601,7 +601,11 @@ impl Recording {
 
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
-            self.checkpoint()?;
+            // The recording worker may already have completed its terminal
+            // checkpoint. Header-only files still need their first sync.
+            if self.count == 0 || self.synced != self.count {
+                self.checkpoint()?;
+            }
             self.finished = true;
         }
         self.check_io()?;
