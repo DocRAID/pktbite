@@ -58,6 +58,46 @@ fn file_source(dir: &Path, count: u64) -> OpenDevice {
 }
 
 #[test]
+fn capture_head_and_replay_clock_are_independent_of_recorder_progress() {
+    let (source, input) = queue::channel(queue::BUDGET);
+    let monitor = input.monitor(Some(10));
+    let mut processed = meter::Meter::new(10);
+    let mut status = Status {
+        running: true,
+        analyzed: 10,
+        ..Default::default()
+    };
+    let frame = |ts_ns| Frame {
+        ts_ns,
+        original_len: 70,
+        ..Default::default()
+    };
+    source.send(frame(0)).unwrap();
+    source.send(frame(1_900_000_000)).unwrap();
+    monitor.sample(&mut status, &processed);
+    assert_eq!(
+        (status.received, status.accepted, status.analyzed),
+        (12, 0, 10)
+    );
+    assert_eq!(status.capture_queue.packets, 2);
+    assert_eq!(status.lag_ns, None);
+    processed.record([frame(0)].iter());
+    status.analyzed = 11;
+    drop(source);
+    monitor.sample(&mut status, &processed);
+    assert_eq!(status.lag_ns, Some(1_900_000_000));
+    assert!(status.draining);
+    processed.record([frame(1_900_000_000)].iter());
+    status.analyzed = 12;
+    monitor.sample(&mut status, &processed);
+    assert_eq!(status.lag_ns, Some(0));
+    let mut frames = vec![];
+    input.receive(&mut frames).unwrap();
+    frames.clear();
+    assert!(input.receive(&mut frames).is_none());
+}
+
+#[test]
 fn shutdown_drains_full_channel_without_ui_and_retains_newest_ids() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("saved.pcapng");

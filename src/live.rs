@@ -1,11 +1,12 @@
 //! Capture pumps → optional ordered recorder → analysis → published pages.
 //! Only closed, drained queues end normal shutdown, not the stop request.
+mod meter;
 mod queue;
 mod recorder;
 use crate::{
     buffer::{PacketBuffer, Window},
     extension::Publisher,
-    flow::{Analyzer, Snapshot},
+    flow::{Analyzer, Snapshot, Traffic},
     function::{self, CaptureConfig, KernelStats, OpenDevice},
     model::{AnalysisLevel, Frame, Packet},
     pcap_io::{Playback, Recording},
@@ -21,7 +22,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub const TOP_ROWS: usize = 256;
@@ -42,6 +43,15 @@ pub struct Options {
 #[derive(Clone, Default)]
 pub struct Status {
     pub running: bool,
+    pub stopping: bool,
+    pub draining: bool,
+    pub syncing: bool,
+    /// Wire packets and bytes handed off during the last wall-clock second.
+    pub capture_rate: Traffic,
+    /// Processing throughput, including recording replay, on the same clock.
+    pub analysis_rate: Traffic,
+    /// Capture-clock distance from the latest analyzed frame to the input head.
+    pub lag_ns: Option<u64>,
     pub received: u64,
     pub analyzed: u64,
     pub capture_queue: Pressure,
@@ -82,6 +92,9 @@ enum Fault {
 struct Publication {
     ring: PacketBuffer,
     status: Status,
+    processed: meter::Meter,
+    capture: Option<queue::Monitor>,
+    analysis: Option<queue::Monitor>,
 }
 
 struct Shared {
@@ -150,6 +163,8 @@ impl Ingest {
         }
         {
             let mut p = self.shared.published.lock().expect("capture publication");
+            p.processed
+                .record(packets.iter().map(|packet| &packet.frame));
             for packet in packets.drain(..) {
                 p.ring.push(packet, &mut self.evicted);
             }
@@ -187,15 +202,28 @@ impl Ingest {
     }
 
     fn publish(&self, running: bool) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
+        // Rankings and graph bins follow the capture clock of analyzed packets,
+        // not wall time at replay. Live throughput is sampled independently.
         let full = !running || self.shared.dashboard.load(Ordering::Relaxed);
-        let snapshot = Arc::new(self.analyzer.snapshot(now, if full { TOP_ROWS } else { 0 }));
+        let snapshot = Arc::new(self.analyzer.snapshot(0, if full { TOP_ROWS } else { 0 }));
         let mut p = self.shared.published.lock().expect("capture publication");
+        if !running {
+            if let Some(monitor) = p.capture.take() {
+                let Publication {
+                    status, processed, ..
+                } = &mut *p;
+                monitor.sample(status, processed);
+            }
+            if let Some(monitor) = p.analysis.take() {
+                let Publication {
+                    status, processed, ..
+                } = &mut *p;
+                monitor.sample(status, processed);
+            }
+        }
         let status = &mut p.status;
         status.running = running;
+        status.draining = false;
         let previous = std::mem::replace(&mut status.stats, snapshot);
         status.discarded = self.discarded;
         if let Some(w) = &self.recorder {
@@ -295,9 +323,11 @@ impl Ingest {
         thread::scope(|scope| {
             let _guard = StopOnDrop(&shared.stop);
             let (tx, rx) = queue::channel(queue::BUDGET);
+            shared.published.lock().unwrap().capture = Some(rx.monitor(Some(self.sequence)));
             let playback = recorder.as_ref().map(Recording::playback);
             let rx = if let Some(writer) = recorder.as_mut() {
                 let (output, analysis) = queue::channel(queue::BUDGET);
+                shared.published.lock().unwrap().analysis = Some(analysis.monitor(None));
                 let state = &shared;
                 let local = if self.analyzer.level() == AnalysisLevel::Capture {
                     Vec::new()
@@ -391,6 +421,9 @@ impl Session {
             published: Mutex::new(Publication {
                 ring: PacketBuffer::new(options.capacity),
                 status: Status::default(),
+                processed: meter::Meter::new(0),
+                capture: None,
+                analysis: None,
             }),
             emergency: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -467,6 +500,16 @@ impl Session {
     pub fn refresh(&self, window: Option<&mut Window>) -> Status {
         let p = self.shared.published.lock().expect("capture publication");
         let mut status = p.status.clone();
+        status.stopping = status.running && self.shared.stop.load(Ordering::Acquire);
+        if let Some(monitor) = &p.capture {
+            monitor.sample(&mut status, &p.processed);
+        } else {
+            status.capture_rate = Traffic::default();
+        }
+        if let Some(monitor) = &p.analysis {
+            monitor.sample(&mut status, &p.processed);
+        }
+        status.analysis_rate = p.processed.rate();
         if self.shared.clear.load(Ordering::Acquire) {
             drop(p);
             status.stats = Arc::default();

@@ -1,5 +1,6 @@
 //! Bounded MPSC handoff for already acquired frames. A stopped capture still
 //! drains to disconnection; only receiver loss can abandon a blocked sender.
+use super::{meter::Meter, Status};
 use crate::{model::Frame, pcap_io::Position};
 use std::{
     collections::VecDeque,
@@ -32,6 +33,7 @@ struct State {
     pressure: Pressure,
     producers: usize,
     disconnected: bool,
+    capture: Option<Box<Meter>>,
 }
 
 struct Queue {
@@ -48,6 +50,41 @@ pub(super) struct Delivery {
 
 pub struct FrameSender(Arc<Queue>);
 pub(super) struct Receiver(Arc<Queue>);
+
+/// Observing a queue must not keep its producers alive. A monitor never
+/// acquires the publication lock: refresh can read both in a fixed order.
+pub(super) struct Monitor(Arc<Queue>);
+
+impl Receiver {
+    pub(super) fn monitor(&self, initial: Option<u64>) -> Monitor {
+        if let Some(count) = initial {
+            self.0.state.lock().unwrap().capture = Some(Box::new(Meter::new(count)));
+        }
+        Monitor(self.0.clone())
+    }
+}
+
+impl Monitor {
+    pub(super) fn sample(&self, status: &mut Status, analyzed: &Meter) {
+        let state = self.0.state.lock().unwrap();
+        if let Some(capture) = &state.capture {
+            status.capture_queue = state.pressure;
+            status.received = capture.count;
+            status.capture_rate = capture.rate();
+            status.draining = status.running && state.producers == 0;
+            status.lag_ns = if capture.count == status.analyzed {
+                Some(0)
+            } else {
+                capture
+                    .last
+                    .zip(analyzed.last)
+                    .and_then(|(head, tail)| head.checked_sub(tail))
+            };
+        } else {
+            status.analysis_queue = state.pressure;
+        }
+    }
+}
 
 pub(super) fn channel(budget: usize) -> (FrameSender, Receiver) {
     let inner = Arc::new(Queue {
@@ -159,13 +196,21 @@ impl FrameSender {
                 "capture consumer exited",
             ));
         }
-        let wake = state.frames.is_empty();
-        state.frames.extend(frames());
+        let start = state.frames.len();
+        let State {
+            capture,
+            frames: queued,
+            ..
+        } = &mut *state;
+        queued.extend(frames());
+        if let Some(meter) = capture {
+            meter.record(queued.range(start..));
+        }
         state.pressure.packets = state.frames.len();
         state.pressure.bytes += bytes;
         state.pressure.high_water = state.pressure.high_water.max(state.pressure.bytes);
         drop(state);
-        if wake {
+        if start == 0 {
             q.ready.notify_one();
         }
         Ok(true)

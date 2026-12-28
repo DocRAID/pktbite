@@ -68,7 +68,12 @@ pub(super) fn run(
     let mut batch = Vec::with_capacity(BATCH);
     let mut checkpoint = Instant::now();
     let mut flush = checkpoint;
-    let mut update = checkpoint;
+    let sync = |writer: &mut Recording| {
+        shared.published.lock().unwrap().status.syncing = true;
+        let result = writer.checkpoint();
+        shared.published.lock().unwrap().status.syncing = false;
+        result
+    };
     let mut pressure = Pressure::default();
     let mut connected = true;
     let mut emergency = Emergency::default();
@@ -91,7 +96,7 @@ pub(super) fn run(
                 && writer.count() > writer.synced()
             {
                 checkpoint = Instant::now();
-                writer.checkpoint()
+                sync(writer)
             } else {
                 writer.flush()
             };
@@ -101,10 +106,9 @@ pub(super) fn run(
             }
             flush = Instant::now();
         }
-        if update.elapsed() >= Duration::from_millis(100) {
-            publish(received, pressure, writer);
-            update = Instant::now();
-        }
+        // Publish before forwarding: analysis must never overtake the reported
+        // recording position. Timer deliveries also expose a flush or checkpoint.
+        publish(received, pressure, writer);
         emergency.retain(&batch, writer.synced(), queue::BUDGET);
         if batch.is_empty() {
             continue;
@@ -140,7 +144,7 @@ pub(super) fn run(
         batch.clear();
     }
     if !failed && writer.count() > writer.synced() {
-        if let Err(e) = writer.checkpoint() {
+        if let Err(e) = sync(writer) {
             fail(e);
         }
     }
