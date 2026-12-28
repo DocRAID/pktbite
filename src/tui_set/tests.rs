@@ -266,6 +266,9 @@ fn header_distinguishes_interface_loss_from_kernel_loss_and_unknowns() {
     assert!(text(&mut app, 100, 20).contains("drop kernel 3  iface 12"));
     app.kernel[0].1.error = Some("counter unavailable".into());
     assert!(text(&mut app, 100, 20).contains("drop kernel 3+?  iface 12+?"));
+    app.kernel[0].1.available = false;
+    assert!(text(&mut app, 100, 20).contains("drop kernel 3+?  iface 12+?"));
+    app.mode = Mode::Kernel;
     assert!(text(&mut app, 120, 34)
         .contains("last known driver received 0    kernel dropped 0    interface dropped 7"));
 }

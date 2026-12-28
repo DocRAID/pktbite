@@ -134,8 +134,8 @@ impl App {
                     .as_mut()
                     .ok_or_else(|| io::Error::other("restart applies to live capture only"))?;
                 if session.refresh(None).running {
-                    session.stop()?;
-                    self.note("Capture stopped and pending frames drained | r restart");
+                    session.request_stop();
+                    self.note("Stopping capture; draining pending frames");
                 } else {
                     session.restart()?;
                     self.note("Capture restarted");

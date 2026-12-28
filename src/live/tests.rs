@@ -354,6 +354,91 @@ fn failed_rotation_with_disconnected_analysis_recovers_across_batch_boundaries()
 }
 
 #[test]
+fn request_stop_returns_while_pump_is_blocked_and_external_exit_still_syncs_originals() {
+    use crate::extension::{channel, EndReason};
+    for (external, record) in [(false, true), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("originals.pcapng");
+        let mut opts = options(output.clone());
+        if !record {
+            opts.path = None;
+        }
+        let (release, gate) = mpsc::sync_channel(1);
+        let source = OpenDevice {
+            iface: "lan".into(),
+            linktype: 1,
+            pump: Box::new(move |stop, tx, _| {
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(stop.load(Ordering::Acquire));
+                for n in 1..=5 {
+                    tx.send(Frame {
+                        iface: "lan".into(),
+                        linktype: 1,
+                        ts_ns: n,
+                        original_len: 1,
+                        data: [n as u8].into(),
+                        ..Frame::default()
+                    })?;
+                }
+                Ok(())
+            }),
+        };
+        let (events, sub) = channel(Default::default(), 1);
+        let mut session = Session::from_inputs(opts, vec![source], Some(events)).unwrap();
+        if external {
+            session.request_shutdown();
+        } else {
+            session.request_stop();
+        }
+        session.reap().unwrap();
+        let status = session.refresh(None);
+        assert!(status.running && status.stopping && !status.draining);
+        release.send(()).unwrap();
+        let done = session.finish().unwrap();
+        assert!(!done.status.running && !done.status.stopping && !done.status.draining);
+        assert_eq!(done.status.received, 5);
+        assert_eq!(done.status.analyzed, if external && record { 0 } else { 5 });
+        assert_eq!(
+            sub.end_reason(),
+            Some(if external && record {
+                EndReason::Partial
+            } else {
+                EndReason::Complete
+            })
+        );
+        assert!(done.missing.is_empty());
+        if record {
+            assert_eq!(done.status.synced, 5);
+            let mut file = CaptureReader::new(File::open(output).unwrap()).unwrap();
+            for n in 1..=5 {
+                assert_eq!(file.next_frame().unwrap().unwrap().0.ts_ns, n);
+            }
+        } else {
+            assert_eq!(done.tail.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn reenumeration_replaces_device_addresses_but_preserves_explicit_local_ips() {
+    let mut opts = options(PathBuf::new());
+    let nic = |name: &str, ip: u8| function::Device {
+        name: name.into(),
+        addresses: vec![[192, 0, 2, ip].into()],
+        description: None,
+    };
+    opts.capture.devices = vec![nic("a", 1), nic("b", 2)];
+    opts.local.push([192, 0, 2, 3].into());
+    assert!(refreshed_capture(&opts.capture, &[nic("a", 4)]).is_err());
+    opts.capture = refreshed_capture(&opts.capture, &[nic("b", 3), nic("a", 4)]).unwrap();
+    assert_eq!(opts.capture.devices[0].name, "a");
+    assert_eq!(
+        local_addresses(&opts),
+        [IpAddr::from([192, 0, 2, 3]), IpAddr::from([192, 0, 2, 4])]
+    );
+}
+
+#[test]
 fn capture_without_recording_skips_second_queue_and_drains_every_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path().join("unused"));

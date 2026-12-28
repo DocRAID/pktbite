@@ -101,6 +101,7 @@ struct Shared {
     published: Mutex<Publication>,
     emergency: Mutex<std::collections::VecDeque<Frame>>,
     stop: AtomicBool,
+    shutdown: AtomicBool,
     clear: AtomicBool,
     dashboard: AtomicBool,
     kernel: Vec<(String, Mutex<KernelStats>)>,
@@ -267,6 +268,14 @@ impl Ingest {
                 pressure = delivery.pressure;
                 recorded = delivery.recorded;
             }
+            // During an external shutdown the recorder remains responsible for
+            // all acquired originals, including failed writes in its rescue tail.
+            // Consume handoffs to unblock it, but skip potentially long disk replay.
+            if playback.is_some() && self.shared.shutdown.load(Ordering::Acquire) {
+                recorded = None;
+                frames.clear();
+                continue;
+            }
             if let Some(span) = &mut recorded {
                 let reader = playback.as_mut().expect("recorded handoff");
                 let mut bytes = 0;
@@ -376,6 +385,33 @@ impl Ingest {
     }
 }
 
+fn local_addresses(options: &Options) -> Vec<IpAddr> {
+    let mut local = options.local.clone();
+    for d in &options.capture.devices {
+        local.extend(&d.addresses);
+    }
+    local.sort_unstable();
+    local.dedup();
+    local
+}
+
+fn refreshed_capture(
+    config: &CaptureConfig,
+    available: &[function::Device],
+) -> io::Result<CaptureConfig> {
+    let mut updated = config.clone();
+    for device in &mut updated.devices {
+        let current = available
+            .iter()
+            .find(|d| d.name == device.name)
+            .ok_or_else(|| {
+                io::Error::other(format!("interface '{}' no longer available", device.name))
+            })?;
+        device.addresses.clone_from(&current.addresses);
+    }
+    Ok(updated)
+}
+
 pub struct Session {
     options: Options,
     links: Vec<(Arc<str>, u32)>,
@@ -427,6 +463,7 @@ impl Session {
             }),
             emergency: Mutex::default(),
             stop: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             clear: AtomicBool::new(false),
             dashboard: AtomicBool::new(false),
             kernel: links
@@ -434,12 +471,7 @@ impl Session {
                 .map(|(name, _)| (name.to_string(), Mutex::new(KernelStats::default())))
                 .collect(),
         });
-        let mut local = options.local.clone();
-        for d in &options.capture.devices {
-            local.extend(&d.addresses);
-        }
-        local.sort_unstable();
-        local.dedup();
+        let local = local_addresses(&options);
         let idle = Some(Box::new(Ingest {
             sequence: 0,
             recorder,
@@ -545,8 +577,21 @@ impl Session {
         }
     }
 
-    pub fn stop(&mut self) -> io::Result<()> {
+    /// Request an ordered stop without waiting for disk replay or sync.
+    /// Call `reap` from the UI tick or `stop` to wait for completion.
+    pub fn request_stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
+    }
+
+    /// Terminal shutdown: retain and sync originals before spending time on
+    /// optional recorded analysis. Unlike a normal stop this cannot be restarted.
+    pub fn request_shutdown(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.request_stop();
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let mut owner = worker
                 .join()
@@ -562,11 +607,17 @@ impl Session {
     }
 
     pub fn restart(&mut self) -> io::Result<()> {
+        if self.shared.shutdown.load(Ordering::Acquire)
+            || self.idle.is_none() && self.worker.is_none()
+        {
+            return Err(io::Error::other("session closed"));
+        }
         self.stop()?;
         if let Some(error) = self.refresh(None).fatal {
             return Err(io::Error::other(error.to_string()));
         }
-        let inputs = function::open(&self.options.capture)?;
+        let capture = refreshed_capture(&self.options.capture, &function::list_devices()?)?;
+        let inputs = function::open(&capture)?;
         if !inputs
             .iter()
             .map(|s| (&s.iface, s.linktype))
@@ -576,10 +627,12 @@ impl Session {
                 "interface or LINKTYPE changed; start a new recording",
             ));
         }
+        self.options.capture = capture;
+        self.idle.as_mut().expect("stopped owner").local = local_addresses(&self.options);
         self.launch(inputs)
     }
 
-    /// Reap an unexpected worker exit even when no key has been pressed.
+    /// Reap a requested stop or unexpected worker exit without waiting.
     pub fn reap(&mut self) -> io::Result<()> {
         if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             self.stop()?;
@@ -611,6 +664,8 @@ impl Session {
         let status = self.refresh(Some(&mut window));
         let reason = if status.fatal.is_some() {
             crate::extension::EndReason::Failed
+        } else if status.analyzed < status.received {
+            crate::extension::EndReason::Partial
         } else {
             crate::extension::EndReason::Complete
         };

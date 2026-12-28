@@ -184,8 +184,14 @@ impl App {
         if !hold || self.mode == Mode::Stats {
             self.stats = status.stats.clone();
         }
+        let stopped = self.live_status.as_ref().is_some_and(|s| s.stopping)
+            && !status.running
+            && status.fatal.is_none();
         self.live_status = Some(status);
         self.kernel = session.kernel();
+        if stopped && !self.exit {
+            self.note("Capture stopped and pending frames drained | r restart");
+        }
         Ok(())
     }
     fn snapshot(&mut self) -> io::Result<()> {
