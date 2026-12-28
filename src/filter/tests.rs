@@ -193,6 +193,19 @@ fn long_overlapping_needles_fold_ascii_only_and_keep_hex_exact() {
     assert!(matches(&p, "frame contains 'AAAbx'"));
 }
 #[test]
+fn literal_search_preserves_leading_trailing_and_only_spaces() {
+    let mut p = packet();
+    p.frame.data = b"GETX  GET / HTTP".as_slice().into();
+    p.parsed.payload = 0..4;
+    assert!(!Search::parse("GET ").unwrap().matches(&p));
+    assert!(!Search::parse(" GET").unwrap().matches(&p));
+    p.parsed.payload.end = p.frame.data.len();
+    for query in ["get ", " GET", "  ", "HEX:47:45 54 20"] {
+        assert!(Search::parse(query).unwrap().matches(&p));
+    }
+}
+
+#[test]
 fn search_scopes_and_invalid_hex() {
     let p = packet();
     for s in [

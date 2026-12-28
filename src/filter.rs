@@ -422,6 +422,16 @@ enum Query {
     Filter(DisplayFilter),
 }
 
+pub(crate) fn search_hex(text: &str) -> Result<Option<Arc<Pattern>>, String> {
+    let Some((prefix, value)) = text.split_once(':') else {
+        return Ok(None);
+    };
+    if !prefix.eq_ignore_ascii_case("hex") {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(Pattern::exact(parser::hex_bytes(value)?))))
+}
+
 impl Search {
     pub fn validate_level(&self, level: AnalysisLevel) -> Result<(), String> {
         if let Query::Filter(expr) = &self.0 {
@@ -431,7 +441,6 @@ impl Search {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim();
         if text.is_empty() {
             return Err("Enter a search term".into());
         }
@@ -443,10 +452,9 @@ impl Search {
                 }
                 return Ok(Self(Query::Filter(filter)));
             }
-            if prefix.eq_ignore_ascii_case("hex") {
-                return parser::hex_bytes(value)
-                    .map(|bytes| Self(Query::Hex(Arc::new(Pattern::exact(bytes)))));
-            }
+        }
+        if let Some(pattern) = search_hex(text)? {
+            return Ok(Self(Query::Hex(pattern)));
         }
         let numeric = text
             .bytes()

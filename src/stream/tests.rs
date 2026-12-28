@@ -227,6 +227,36 @@ fn snaplen_holes_are_fillable_but_not_searchable_or_padded() {
 }
 
 #[test]
+fn stream_matches_stay_in_view_after_notice_and_hex_reflow_but_not_forced_scroll() {
+    use ratatui::{backend::TestBackend, style::Color, Terminal};
+    let mut payload = vec![b'.'; 600];
+    payload.extend_from_slice(b"get ");
+    let mut view = follow(&[udp(24, &payload, payload.len() as u16)]);
+    let paint = |v: &mut StreamView, height| {
+        let mut term = Terminal::new(TestBackend::new(70, height)).unwrap();
+        term.draw(|f| v.render(f, f.area())).unwrap();
+        term.backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.bg == Color::Yellow)
+    };
+    assert!(!paint(&mut view, 12));
+    let job = view.start_search("GET ").unwrap();
+    let notice = complete(&mut view, job).unwrap();
+    assert!(notice.contains("frame #24 +600"));
+    assert!(paint(&mut view, 11));
+    view.key(KeyCode::Char('x'));
+    assert!(paint(&mut view, 9));
+    view.key(KeyCode::Home);
+    assert!(!paint(&mut view, 8));
+    assert!(search(&mut view, "HEX:67:65 74 20"));
+    assert!(!search(&mut view, "hex:47:45 54 20"));
+    assert!(!search(&mut view, " GET"));
+    assert!(view.start_search("hex:6 7").is_err());
+}
+
+#[test]
 fn partial_start_before_zero_and_overlapping_cross_chunk_search() {
     let mut view = follow(&[
         tcp(1, 0, 0, b"a\xff"),

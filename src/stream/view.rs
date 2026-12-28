@@ -92,6 +92,11 @@ impl StreamView {
     }
 
     fn viewport(&mut self, columns: usize, height: usize) {
+        // A match found before painting can lose a row to its own notice.
+        // Preserve a visible hit through reflow, not one scrolled away by hand.
+        let visible = self
+            .hit
+            .filter(|&p| (self.top..self.top + self.page).contains(&self.row_of(p)));
         if columns != self.columns {
             let anchor = (self.top < self.rows).then(|| self.at_row(self.top));
             self.columns = columns;
@@ -102,6 +107,10 @@ impl StreamView {
         }
         self.page = height;
         self.top = self.top.min(self.rows.saturating_sub(self.page));
+        if let Some(hit) = visible {
+            let row = self.row_of(hit);
+            self.top = self.top.clamp((row + 1).saturating_sub(height), row);
+        }
     }
 
     pub(super) fn highlight(&mut self, position: Position) {

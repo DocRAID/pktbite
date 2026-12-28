@@ -2,37 +2,19 @@ use super::{Action, Position, StreamJob, StreamView, STEP_BYTES, STEP_RUNS};
 use crate::pattern::Pattern;
 use std::{ops::Range, sync::Arc};
 
-fn parse(query: &str) -> Result<Pattern, String> {
+fn parse(query: &str) -> Result<Arc<Pattern>, String> {
+    if query.is_empty() {
+        return Err("Enter text or a hex: query".into());
+    }
     if query.len() > 64 * 1024 {
         return Err("Search query exceeds 64 KiB".into());
     }
-    let bytes = if let Some(hex) = query.strip_prefix("hex:") {
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        let mut high = None;
-        for b in hex.bytes().filter(|b| !b.is_ascii_whitespace()) {
-            let digit = (b as char).to_digit(16).ok_or("Invalid hex digit")? as u8;
-            if let Some(value) = high.take() {
-                bytes.push(value | digit);
-            } else {
-                high = Some(digit << 4);
-            }
-        }
-        if high.is_some() {
-            return Err("Hex search needs complete byte pairs (hex:de ad)".into());
-        }
-        bytes
-    } else {
-        query.as_bytes().to_vec()
-    };
-    if bytes.is_empty() {
-        return Err("Enter text or a hex: query".into());
-    }
-    Ok(Pattern::exact(bytes))
+    Ok(crate::filter::search_hex(query)?.unwrap_or_else(|| Pattern::text(query.to_owned())))
 }
 
 impl StreamView {
     pub fn start_search(&mut self, text: &str) -> Result<StreamJob, String> {
-        let pattern = Arc::new(parse(text)?);
+        let pattern = parse(text)?;
         Ok(StreamJob::search(Search::new(self, pattern, None, false)))
     }
 
@@ -129,14 +111,22 @@ impl Search {
                             run: self.run,
                             byte,
                         });
-                        return Some(
-                            if self.wrapped {
-                                "Search wrapped"
-                            } else {
-                                "Match found"
-                            }
-                            .into(),
-                        );
+                        let state = if self.wrapped {
+                            "Search wrapped"
+                        } else {
+                            "Match found"
+                        };
+                        let run = &view.data.runs[self.run];
+                        let position = if view.key.protocol == super::Protocol::Udp {
+                            format!("frame #{} +{byte}", run.label)
+                        } else {
+                            format!(
+                                "{} +{}",
+                                if run.side == 0 { "A>B" } else { "B>A" },
+                                run.label + byte as u64
+                            )
+                        };
+                        return Some(format!("{state}: {position} | n next • N previous"));
                     }
                     self.consumed += count;
                     self.checked += count as u64;
