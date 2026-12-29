@@ -4,6 +4,7 @@ use crate::{
     buffer::Window,
     model::Frame,
     pcap_io::{CaptureReader, Recording},
+    source::Source,
     staged::StagedFile,
 };
 use std::{
@@ -13,6 +14,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod recovery;
+
+const PREFIX: &str = ".pktbite-spill-";
+const LOCK: &str = ".active";
+const RESCUE: &str = "rescue.pcapng";
+const TAIL: &str = "tail.pcapng";
+const OVERLAP: &str = "overlapping-tail.pcapng";
 const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Original wire frames available for rescue. The recorder can be ahead
@@ -158,6 +166,7 @@ struct Segment {
     path: PathBuf,
     bytes: u64,
     count: u64,
+    last_id: u64,
 }
 
 pub struct SpillStore {
@@ -165,6 +174,8 @@ pub struct SpillStore {
     directory: Option<PathBuf>,
     segments: VecDeque<Segment>,
     writer: Option<Recording>,
+    // Field order matters: close the buffered writer before releasing the lock.
+    guard: Option<File>,
     next: u64,
     stats: SpillStats,
     segment_bytes: u64,
@@ -175,6 +186,7 @@ impl SpillStore {
         Self {
             base,
             directory: None,
+            guard: None,
             segments: VecDeque::new(),
             writer: None,
             next: 1,
@@ -222,13 +234,17 @@ impl SpillStore {
     fn ensure_directory(&mut self) -> io::Result<&Path> {
         if self.directory.is_none() {
             let mut builder = tempfile::Builder::new();
-            builder.prefix(".pktbite-spill-");
+            builder.prefix(PREFIX);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 builder.permissions(fs::Permissions::from_mode(0o700));
             }
-            self.directory = Some(builder.tempdir_in(&self.base)?.keep());
+            let dir = builder.tempdir_in(&self.base)?;
+            let guard = crate::pcap_io::create_new(&dir.path().join(LOCK))?;
+            guard.try_lock()?;
+            self.guard = Some(guard);
+            self.directory = Some(dir.keep());
         }
         Ok(self.directory.as_deref().unwrap())
     }
@@ -247,6 +263,7 @@ impl SpillStore {
             path,
             bytes: writer.bytes(),
             count: 0,
+            last_id: 0,
         });
         self.writer = Some(writer);
         Ok(())
@@ -270,6 +287,7 @@ impl SpillStore {
         self.stats.pending += 1;
         segment.bytes = writer.bytes();
         segment.count += 1;
+        segment.last_id = frame.id;
         Ok(())
     }
 
@@ -312,11 +330,24 @@ impl SpillStore {
         Ok(count)
     }
 
+    // If a segment's sync failed, the emergency window may cover the same
+    // frames. On-disk packet numbers restart at one; never guess by timestamp.
+    fn overlaps(&self, tail: &Tail) -> bool {
+        !tail.replaces_spill
+            && self.segments.back().is_some_and(|segment| {
+                tail.iter()
+                    .next()
+                    .is_some_and(|first| first.id <= segment.last_id)
+            })
+    }
+
     pub fn preserve_tail(&mut self, tail: &Tail) -> io::Result<PathBuf> {
         let name = if tail.replaces_spill {
-            "rescue.pcapng"
+            RESCUE
+        } else if self.overlaps(tail) {
+            OVERLAP
         } else {
-            "tail.pcapng"
+            TAIL
         };
         let path = self.ensure_directory()?.join(name);
         Self::save_tail(&path, tail)?;
@@ -327,6 +358,11 @@ impl SpillStore {
     /// fresh directory; a failed or interrupted copy never deletes its inputs.
     pub fn backup(&mut self, target: &Path, tail: &Tail) -> io::Result<u64> {
         self.finish_segment()?;
+        if self.overlaps(tail) {
+            return Err(io::Error::other(
+                "unconfirmed spill overlaps the recovery tail; save the tail separately",
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -342,21 +378,14 @@ impl SpillStore {
             io::copy(&mut File::open(&segment.path)?, &mut copy)?;
             copy.sync_all()?;
             drop(copy);
-            let mut reader = CaptureReader::new(BufReader::new(File::open(dest.path())?))?;
             let before = merged.count();
-            while let Some((mut frame, _)) = reader.next_frame()? {
-                // IDB 0 belongs to this temporary segment, not to the live
-                // source. A new section here would split a physical device.
-                frame.first_iface = None;
-                merged.write(&frame)?;
-            }
+            append_capture(&File::open(dest.path())?, &mut merged, false)?;
             if merged.count() - before != segment.count {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "spill segment count mismatch",
                 ));
             }
-            drop(reader);
             dest.publish()?;
         }
         for frame in tail.iter() {
@@ -375,10 +404,53 @@ impl SpillStore {
             fs::remove_file(segment.path)?;
         }
         if let Some(path) = self.directory {
+            drop(self.guard);
+            fs::remove_file(path.join(LOCK))?;
             fs::remove_dir(path)?;
         }
         Ok(())
     }
+}
+
+/// Only a capture parser error can yield a recoverable prefix. Never publish
+/// after a source change, an I/O failure, or a failed output write.
+fn append_capture(
+    input: &File,
+    merged: &mut Recording,
+    prefix: bool,
+) -> io::Result<Option<io::Error>> {
+    let source = Source::new(&input.metadata()?);
+    let recoverable = |e: &io::Error, count: u64| {
+        prefix
+            && count > 0
+            && matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            )
+    };
+    let mut reader = match CaptureReader::new(BufReader::new(input)) {
+        Ok(reader) => reader,
+        Err(e) if recoverable(&e, merged.count()) => {
+            source.check(input)?;
+            return Ok(Some(e));
+        }
+        Err(e) => return Err(e),
+    };
+    let warning = loop {
+        match reader.next_frame() {
+            Ok(Some((mut frame, _))) => {
+                // IDB 0 belongs to this temporary segment, not to the live
+                // source. A new section here would split a physical device.
+                frame.first_iface = None;
+                merged.write(&frame)?;
+            }
+            Ok(None) => break None,
+            Err(e) if recoverable(&e, merged.count()) => break Some(e),
+            Err(e) => return Err(e),
+        }
+    };
+    source.check(input)?;
+    Ok(warning)
 }
 
 #[cfg(test)]
@@ -435,7 +507,7 @@ mod tests {
             store.push(&frame(n)).unwrap();
         }
         store.finish_segment().unwrap();
-        for (first, expected) in [(2, vec![]), (3, vec![2..=2]), (6, vec![2..=3])] {
+        for (first, expected) in [(2, None), (3, Some(2..=2)), (6, Some(2..=3))] {
             let (tail, missing) = Tail::with_spill(
                 Window::default(),
                 (first..=7).map(frame).collect(),
@@ -444,7 +516,7 @@ mod tests {
                 store.stats(),
                 7,
             );
-            assert_eq!(missing, expected);
+            assert_eq!(missing, expected.as_slice());
             let dest = dir.path().join(format!("out-{first}"));
             store.backup(&dest, &tail).unwrap();
             let mut reader =

@@ -19,7 +19,10 @@ impl Source {
     }
 
     pub(crate) fn check(&self, file: &File) -> io::Result<()> {
-        let meta = file.metadata()?;
+        self.check_metadata(&file.metadata()?)
+    }
+
+    pub(crate) fn check_metadata(&self, meta: &Metadata) -> io::Result<()> {
         if meta.len() != self.len || meta.modified().ok() != self.modified {
             return Err(io::Error::other(
                 "capture changed while open; reopen the file before continuing",
