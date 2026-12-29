@@ -289,6 +289,16 @@ pub struct StreamInfo {
     pub(crate) opaque_tls: bool,
 }
 
+/// Source of the first dissection diagnostic. A short field is not evidence
+/// of malformed wire data when the capture itself was clipped.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProblemKind {
+    #[default]
+    Malformed,
+    Incomplete,
+    Analysis,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
     pub protocol: Protocol,
@@ -315,14 +325,23 @@ pub struct Parsed {
     /// Absolute, captured payload bytes only, excluding link padding and transport headers.
     pub payload: Range<usize>,
     pub problem: Option<String>,
+    pub problem_kind: ProblemKind,
 }
 
 impl Parsed {
+    pub(crate) fn report(&mut self, kind: ProblemKind, message: &str) {
+        if self.problem.is_none() {
+            self.problem_kind = kind;
+            self.problem = Some(message.into());
+        }
+    }
+
     pub(crate) fn replace_application(
         &mut self,
         stream: StreamInfo,
         info: String,
         problem: Option<String>,
+        problem_kind: ProblemKind,
         dns: Vec<DnsMeta>,
     ) {
         self.stream = Some(stream);
@@ -332,6 +351,7 @@ impl Parsed {
         if self.problem.is_none() || self.application_problem {
             self.application_problem = problem.is_some();
             self.problem = problem;
+            self.problem_kind = problem_kind;
         }
     }
     pub(crate) fn datagram(&self) -> Option<&Datagram> {
@@ -440,6 +460,23 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub fn truncated(&self) -> bool {
+        self.frame.data.len() < self.frame.original_len as usize
+    }
+
+    pub fn malformed(&self) -> bool {
+        self.parsed.problem.is_some()
+            && match self.parsed.problem_kind {
+                ProblemKind::Malformed => true,
+                ProblemKind::Incomplete => !self.truncated(),
+                ProblemKind::Analysis => false,
+            }
+    }
+
+    pub fn analysis_warning(&self) -> bool {
+        self.parsed.problem.is_some() && self.parsed.problem_kind == ProblemKind::Analysis
+    }
+
     pub fn tcp_window_bytes(&self) -> Option<u32> {
         u32::from(self.parsed.tcp?.window).checked_shl(u32::from(self.analysis.window_scale?))
     }

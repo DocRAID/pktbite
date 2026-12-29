@@ -1,4 +1,7 @@
 use super::Traffic;
+use crate::model::ProblemKind::{self, Analysis, Incomplete, Malformed};
+
+type Rejection = (ProblemKind, &'static str);
 
 const TIMEOUT: u64 = 60 * super::SECOND;
 const MAX_FRAME_DISTANCE: u64 = 65_536;
@@ -63,7 +66,7 @@ impl Window {
 }
 
 impl Datagram {
-    pub(super) fn push(&mut self, part: Part<'_>) -> Result<Option<Completed>, &'static str> {
+    pub(super) fn push(&mut self, part: Part<'_>) -> Result<Option<Completed>, Rejection> {
         if self.window.as_mut().is_none_or(|w| !w.include(&part)) {
             self.window = Some(Window {
                 first: part.frame,
@@ -75,7 +78,10 @@ impl Datagram {
                 ..Fragments::default()
             });
         }
-        let fragments = self.fragments.as_mut().ok_or("Discarded IP fragment set")?;
+        let fragments = self
+            .fragments
+            .as_mut()
+            .ok_or((Analysis, "Discarded IP fragment set"))?;
         let complete = match fragments.insert(&part) {
             Ok(complete) => complete,
             Err(reason) => {
@@ -126,24 +132,24 @@ impl Span {
 }
 
 impl Fragments {
-    fn insert(&mut self, part: &Part<'_>) -> Result<bool, &'static str> {
+    fn insert(&mut self, part: &Part<'_>) -> Result<bool, Rejection> {
         if self.frames.len() == MAX_FRAMES {
-            return Err("Too many IP fragment frames");
+            return Err((Analysis, "Too many IP fragment frames"));
         }
         if self.ipv6 != part.ipv6 {
-            return Err("Inconsistent IP fragment version");
+            return Err((Malformed, "Inconsistent IP fragment version"));
         }
         if part.bytes.len() < part.declared {
-            return Err("Truncated IP fragment");
+            return Err((Incomplete, "Truncated IP fragment"));
         }
         if part.declared == 0 || part.bytes.len() != part.declared {
-            return Err("Invalid IP fragment length");
+            return Err((Malformed, "Invalid IP fragment length"));
         }
         if part.offset % 8 != 0 || (part.more && part.declared % 8 != 0) {
-            return Err("Unaligned IP fragment");
+            return Err((Malformed, "Unaligned IP fragment"));
         }
         if part.offset == 0 && !part.more {
-            return Err("Unfragmented IP datagram");
+            return Err((Malformed, "Unfragmented IP datagram"));
         }
         // IPv4 total length includes at least its base header. IPv6 payload
         // length excludes the base header, and the fragment header disappears
@@ -151,7 +157,7 @@ impl Fragments {
         let limit = usize::from(u16::MAX) - if self.ipv6 { 0 } else { 20 };
         let end = part.offset.saturating_add(part.declared);
         if end > limit || (self.ipv6 && part.declared > limit - 8) {
-            return Err("Oversized IP fragment set");
+            return Err((Malformed, "Oversized IP fragment set"));
         }
         let start = part.offset as u16;
         let end = end as u16;
@@ -166,24 +172,24 @@ impl Fragments {
                 return Ok(false);
             }
             if next.start < end {
-                return Err("Overlapping IP fragments");
+                return Err((Malformed, "Overlapping IP fragments"));
             }
         }
         if i != 0 && self.ranges[i - 1].end > start {
-            return Err("Overlapping IP fragments");
+            return Err((Malformed, "Overlapping IP fragments"));
         }
         // A terminal fragment must be unique and rightmost. No new range
         // can follow it, even if separated from it by a hole.
         if self.ranges.len() == MAX_FRAGMENTS {
-            return Err("Too many IP fragments");
+            return Err((Analysis, "Too many IP fragments"));
         }
         if let Some(total) = self.final_end {
             if !part.more || usize::from(end) >= total {
-                return Err("Inconsistent IP fragment end");
+                return Err((Malformed, "Inconsistent IP fragment end"));
             }
         } else if !part.more {
             if i != self.ranges.len() {
-                return Err("IP fragment beyond final length");
+                return Err((Malformed, "IP fragment beyond final length"));
             }
             self.final_end = Some(usize::from(end));
         }

@@ -87,7 +87,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         let offset = usize::from(frag & 0x1fff) * 8;
         let end = (start + total).min(self.data.len());
         if end < start + total {
-            self.bad("Truncated IPv4 datagram", 2..4);
+            self.short("Truncated IPv4 datagram", 2..4);
         }
         if more && (total - size) % 8 != 0 {
             self.bad("Unaligned IPv4 fragment", 6..8);
@@ -147,7 +147,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         }
         let available = self.data.len() - off;
         if declared > available {
-            self.bad("Truncated IPv6 datagram", 4..6);
+            self.short("Truncated IPv6 datagram", 4..6);
         }
         let end = off + declared.min(available);
         self.extensions(
@@ -311,7 +311,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             }
             next = b[0];
         }
-        self.bad("Excessive IP extension nesting", 0..1);
+        self.limit("Excessive IP extension nesting", 0..1);
     }
 
     fn record_fragment(

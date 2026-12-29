@@ -27,6 +27,8 @@ type Note = (
     Option<StreamInfo>,
     String,
     Option<String>,
+    crate::model::ProblemKind,
+    bool,
 );
 
 impl Notes {
@@ -60,7 +62,16 @@ impl Notes {
         }
         serde_json::to_writer(
             &mut self.pending,
-            &(&d.dns, Keys(&d.dns), context, d.stream, &d.info, &d.problem),
+            &(
+                &d.dns,
+                Keys(&d.dns),
+                context,
+                d.stream,
+                &d.info,
+                &d.problem,
+                d.problem_kind,
+                d.application_problem,
+            ),
         )?;
         let len = self.pending.len() - start - HEADER;
         let bytes = ip.map_or(&[][..], |ip| &ip.bytes[..]);
@@ -118,7 +129,7 @@ impl Notes {
         }
         self.buffer.resize(len, 0);
         disk.read(payload, &mut self.buffer)?;
-        let (mut dns, keys, context, stream, info, problem): Note =
+        let (mut dns, keys, context, stream, info, problem, kind, application_problem): Note =
             serde_json::from_slice(&self.buffer)?;
         for (message, key) in dns.iter_mut().zip(keys) {
             message.question_key = key;
@@ -134,6 +145,8 @@ impl Notes {
         }
         packet.parsed.info = info;
         packet.parsed.problem = problem;
+        packet.parsed.problem_kind = kind;
+        packet.parsed.application_problem = application_problem;
         packet.analysis.dns_ns = dns.iter().find_map(|d| d.response_ns);
         packet.parsed.dns = dns;
         Ok(())

@@ -176,7 +176,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             }
         }
         self.layer("DNS message limit", start..end);
-        self.bad("DNS message analysis limit reached", 0..0);
+        self.limit("DNS message analysis limit reached", 0..0);
     }
 
     // Limit detail allocations, not validation: one TXT RR alone can contain

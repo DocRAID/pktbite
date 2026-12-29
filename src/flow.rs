@@ -112,6 +112,8 @@ pub struct Counters {
     pub dns_evictions: u64,
     pub dns_latency: Latency,
     pub problems: u64,
+    pub malformed: u64,
+    pub analysis_warnings: u64,
     pub truncated: u64,
     pub suspect_checksums: u64,
     pub ip_reassembled: u64,
@@ -141,6 +143,8 @@ impl Counters {
             self.dns_latency.add(dns.response_ns);
         }
         self.problems += u64::from(finding.problem);
+        self.malformed += u64::from(finding.malformed);
+        self.analysis_warnings += u64::from(finding.analysis_warning);
         self.truncated += u64::from(finding.truncated);
         self.suspect_checksums += u64::from(finding.checksum);
         self.ip_reassembled += u64::from(p.parsed.datagram().is_some());
@@ -154,6 +158,8 @@ impl Counters {
 pub struct Finding {
     pub id: u64,
     problem: bool,
+    malformed: bool,
+    analysis_warning: bool,
     truncated: bool,
     checksum: bool,
     reset: bool,
@@ -175,7 +181,9 @@ impl Finding {
         Self {
             id: p.frame.id,
             problem: p.parsed.problem.is_some(),
-            truncated: p.frame.data.len() < p.frame.original_len as usize,
+            truncated: p.truncated(),
+            malformed: p.malformed(),
+            analysis_warning: p.analysis_warning(),
             checksum: p.parsed.suspect_checksum(),
             reset: fragments::transport_ready(p)
                 && p.parsed.tcp_flags().is_some_and(|flags| flags & 4 != 0),
@@ -212,8 +220,13 @@ impl Finding {
     fn describe(self, detail: Option<&str>) -> String {
         let mut text = String::new();
         for (show, reason) in [
-            (self.problem, detail.unwrap_or("Dissection warning")),
+            (self.malformed, "Malformed"),
             (self.truncated, "Capture truncated"),
+            (self.analysis_warning, "Analysis warning"),
+            (
+                self.problem && detail.is_some_and(|s| s != "Truncated capture"),
+                detail.unwrap_or_default(),
+            ),
             (self.checksum, "Suspect checksum (possible offload)"),
             (self.reset, "TCP reset"),
             (
@@ -564,8 +577,9 @@ impl Analyzer {
             self.counters.untimed += u64::from(p.frame.timestamp_missing);
             self.counters.tcp_packets += u64::from(p.parsed.protocol == Protocol::Tcp);
             self.counters.problems += u64::from(p.parsed.problem.is_some());
-            self.counters.truncated +=
-                u64::from(p.frame.data.len() < p.frame.original_len as usize);
+            self.counters.malformed += u64::from(p.malformed());
+            self.counters.analysis_warnings += u64::from(p.analysis_warning());
+            self.counters.truncated += u64::from(p.truncated());
             if let Some(feed) = &mut self.events {
                 feed.packet(p, None, None);
             }

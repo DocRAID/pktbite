@@ -68,6 +68,9 @@ impl PacketMetadata {
 
 #[derive(Debug)]
 pub struct ProtocolAnalysis {
+    pub truncated: bool,
+    pub malformed: bool,
+    pub analysis_warning: bool,
     pub transport: Protocol,
     pub application: Option<&'static str>,
     pub network_checksum: Option<Checksum>,
@@ -85,6 +88,9 @@ impl From<&Packet> for ProtocolAnalysis {
     fn from(p: &Packet) -> Self {
         let d = &p.parsed;
         Self {
+            truncated: p.truncated(),
+            malformed: p.malformed(),
+            analysis_warning: p.analysis_warning(),
             transport: d.protocol,
             application: d.application,
             network_checksum: d.network_checksum,

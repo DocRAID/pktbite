@@ -114,6 +114,7 @@ pub(crate) fn attach_datagram(
     d.info = decoded.info;
     if d.problem.is_none() {
         d.application_problem = decoded.application_problem;
+        d.problem_kind = decoded.problem_kind;
     }
     d.problem = d.problem.take().or(decoded.problem);
     let f = d.fragment.as_mut().unwrap();
@@ -279,8 +280,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                     range: 0..0,
                 });
             }
-            s.p.problem
-                .get_or_insert_with(|| "Truncated capture".into());
+            s.p.report(ProblemKind::Incomplete, "Truncated capture");
         }
         if s.p.info.is_empty() {
             s.p.info
@@ -312,12 +312,24 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         }
     }
 
-    fn bad(&mut self, message: &str, span: Range<usize>) {
+    fn issue(&mut self, kind: ProblemKind, message: &str, span: Range<usize>) {
         if self.p.problem.is_none() {
             self.p.application_problem = self.p.application.is_some();
         }
-        self.p.problem.get_or_insert_with(|| message.to_owned());
+        self.p.report(kind, message);
         self.field("Problem", span, message);
+    }
+
+    fn bad(&mut self, message: &str, span: Range<usize>) {
+        self.issue(ProblemKind::Malformed, message, span);
+    }
+
+    fn short(&mut self, message: &str, span: Range<usize>) {
+        self.issue(ProblemKind::Incomplete, message, span);
+    }
+
+    fn limit(&mut self, message: &str, span: Range<usize>) {
+        self.issue(ProblemKind::Analysis, message, span);
     }
 
     fn header(&mut self, name: &str, start: usize, size: usize, end: usize) -> &'a [u8] {
@@ -327,7 +339,10 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         if b.len() < size {
             let message = format!("Truncated {name} header");
             self.field("Problem", 0..b.len(), &message);
-            self.p.problem.get_or_insert(message);
+            if self.p.problem.is_none() {
+                self.p.problem_kind = ProblemKind::Incomplete;
+                self.p.problem = Some(message);
+            }
         }
         b
     }
@@ -414,7 +429,11 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
                 Some(4) => (0, 0x0800),
                 Some(6) => (0, 0x86dd),
                 _ => {
-                    self.bad("Missing or invalid raw IP version", 0..len.min(1));
+                    if len == 0 {
+                        self.short("Missing raw IP version", 0..0);
+                    } else {
+                        self.bad("Missing or invalid raw IP version", 0..1);
+                    }
                     return;
                 }
             },
@@ -429,7 +448,7 @@ impl<'a, const DETAIL: bool> Parser<'a, DETAIL> {
         let mut ids = [0; 16];
         while matches!(kind, 0x8100 | 0x88a8 | 0x9100 | 0x9200) {
             if tags == 16 {
-                self.bad("Excessive VLAN nesting", 2..4);
+                self.limit("Excessive VLAN nesting", 2..4);
                 break;
             }
             let b = self.header("802.1Q VLAN", off, 4, len);

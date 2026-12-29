@@ -217,6 +217,9 @@ impl<'a> Parser<'a> {
                 } else if let Some(field) = flag_field(name) {
                     let scope = match field {
                         Flag::Problem
+                        | Flag::Malformed
+                        | Flag::Truncated
+                        | Flag::AnalysisWarning
                         | Flag::Reassembled
                         | Flag::Checksum
                         | Flag::DnsResponse
@@ -415,7 +418,10 @@ fn flag_field(name: &str) -> Option<Flag> {
         "checksum.suspect" => Flag::Checksum,
         "ip.reassembled" => Flag::Reassembled,
         "tcp.reassembled" => Flag::TcpReassembled,
-        "malformed" | "problem" => Flag::Problem,
+        "problem" => Flag::Problem,
+        "malformed" => Flag::Malformed,
+        "frame.truncated" | "truncated" => Flag::Truncated,
+        "analysis.warning" => Flag::AnalysisWarning,
         _ => return None,
     })
 }

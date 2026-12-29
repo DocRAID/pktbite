@@ -124,6 +124,7 @@ impl Expr {
                 Scope::Any,
                 Test::Number(Number::Id | Number::WireLen | Number::CapLen, _),
             )
+            | Self::Term(Scope::Any, Test::Flag(Flag::Truncated, ..))
             | Self::Term(Scope::Any, Test::Text(Text::Interface | Text::Frame, ..)) => Capture,
             Self::Term(..) => Lightweight,
         }
@@ -302,6 +303,9 @@ enum Flag {
     DnsResponse,
     DnsQuery,
     Problem,
+    Malformed,
+    Truncated,
+    AnalysisWarning,
 }
 
 impl Flag {
@@ -343,6 +347,9 @@ impl Flag {
                 parsed.suspect_checksum()
             }
             Self::Problem => p.parsed.problem.is_some(),
+            Self::Malformed => p.malformed(),
+            Self::Truncated => p.truncated(),
+            Self::AnalysisWarning => p.analysis_warning(),
         };
         value == (expected == (op == Op::Eq))
     }

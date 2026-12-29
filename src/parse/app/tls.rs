@@ -114,7 +114,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
             start = stop;
             if completed == limit && start < end {
                 self.layer("TLS message limit", start..end);
-                self.bad("Application message analysis limit reached", 0..0);
+                self.limit("Application message analysis limit reached", 0..0);
                 break;
             }
         }
@@ -162,6 +162,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
                         self.p.info = format!("{name} (segmented)");
                     } else {
                         self.p.info = format!("{name} (exceeds reassembly limit)");
+                        self.limit("TLS Hello exceeds reassembly limit", 0..0);
                     }
                 }
             }
@@ -184,7 +185,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         if start != end {
             state.opaque = true;
             self.layer("TLS handshake limit", start..end);
-            self.bad("TLS handshake analysis limit reached", 0..0);
+            self.limit("TLS handshake analysis limit reached", 0..0);
         }
         completed
     }

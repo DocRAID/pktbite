@@ -52,6 +52,7 @@ impl Messages {
             && self.parsed.dns == d.dns
             && self.parsed.info == d.info
             && self.parsed.problem == d.problem
+            && self.parsed.problem_kind == d.problem_kind
         {
             return;
         }
@@ -72,17 +73,24 @@ impl Messages {
             },
             self.parsed.info,
             self.parsed.problem,
+            self.parsed.problem_kind,
             self.parsed.dns,
         );
     }
 
-    pub(crate) fn failed(mut self, p: &mut Packet, reason: &'static str, opaque_tls: bool) {
+    pub(crate) fn failed(
+        mut self,
+        p: &mut Packet,
+        reason: &'static str,
+        kind: ProblemKind,
+        opaque_tls: bool,
+    ) {
         if self.completed.is_none() {
-            Self::unavailable(p, reason, true);
+            Self::unavailable(p, reason, Some(kind));
             return;
         }
         // A bad header invalidates the suffix, not earlier complete messages.
-        self.parsed.problem.get_or_insert_with(|| reason.into());
+        self.parsed.report(kind, reason);
         self.apply(p, opaque_tls);
     }
 
@@ -96,11 +104,12 @@ impl Messages {
             },
             "Retransmitted TLS bytes".into(),
             None,
+            ProblemKind::default(),
             Vec::new(),
         );
     }
 
-    pub(crate) fn unavailable(p: &mut Packet, reason: &'static str, error: bool) {
+    pub(crate) fn unavailable(p: &mut Packet, reason: &'static str, error: Option<ProblemKind>) {
         let kind = match p.parsed.application {
             Some("DNS") => MessageKind::Dns,
             Some("LLMNR") => MessageKind::Llmnr,
@@ -117,7 +126,8 @@ impl Messages {
                 opaque_tls: false,
             },
             reason.into(),
-            error.then(|| reason.into()),
+            error.map(|_| reason.into()),
+            error.unwrap_or_default(),
             Vec::new(),
         );
     }
@@ -263,7 +273,7 @@ impl Decoder {
                 } else {
                     "Application message analysis limit reached"
                 };
-                out.parsed.problem.get_or_insert_with(|| reason.into());
+                out.parsed.report(ProblemKind::Analysis, reason);
                 if !dns {
                     return Ok(());
                 }

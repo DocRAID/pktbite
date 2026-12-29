@@ -4,7 +4,7 @@ use super::{
     Finding, Traffic,
 };
 use crate::{
-    model::{Packet, VlanStack},
+    model::{Packet, ProblemKind, VlanStack},
     parse,
 };
 use std::{net::IpAddr, sync::Arc};
@@ -76,7 +76,7 @@ impl Fragments {
             declared: f.declared,
             bytes: &p.frame.data[f.bytes.clone()],
         });
-        let problem = match result {
+        let (kind, problem) = match result {
             Ok(None) => return None,
             Ok(Some(done)) => {
                 let set = self.0.remove(&key).expect("completed fragment set");
@@ -90,11 +90,14 @@ impl Fragments {
                     );
                     return Some((done.traffic, done.prior_findings));
                 }
-                "Reassembled IP datagram exceeds maximum length"
+                (
+                    ProblemKind::Malformed,
+                    "Reassembled IP datagram exceeds maximum length",
+                )
             }
             Err(reason) => reason,
         };
-        p.parsed.problem.get_or_insert_with(|| problem.into());
+        p.parsed.report(kind, problem);
         None
     }
 }

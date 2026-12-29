@@ -61,10 +61,15 @@ impl Applications {
                 parsed = state.decoder.accept(id, data, ports, &mut messages);
             }
         });
-        if let Err(reason) = result.and(parsed) {
+        use crate::model::ProblemKind;
+        let error = result
+            .err()
+            .map(|e| (e, ProblemKind::Analysis))
+            .or_else(|| parsed.err().map(|e| (e, ProblemKind::Malformed)));
+        if let Some((reason, kind)) = error {
             state.sequence = Sequence::default();
             state.decoder.reset_framing();
-            messages.failed(p, reason, opaque_tls);
+            messages.failed(p, reason, kind, opaque_tls);
         } else if delivered {
             messages.apply(p, opaque_tls);
         } else if !p.payload().is_empty() {
@@ -72,12 +77,12 @@ impl Applications {
             // must never consume another DNS query or double-count a response.
             if p.analysis.retransmission {
                 if ports.contains(&53) || ports.contains(&5355) {
-                    Messages::unavailable(p, "Retransmitted DNS bytes", false);
+                    Messages::unavailable(p, "Retransmitted DNS bytes", None);
                 } else if opaque_tls {
                     Messages::opaque_retry(p);
                 }
             } else {
-                Messages::unavailable(p, "TCP segment awaiting earlier bytes", false);
+                Messages::unavailable(p, "TCP segment awaiting earlier bytes", None);
             }
         }
     }

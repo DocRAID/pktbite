@@ -7,7 +7,7 @@ impl<const DETAIL: bool> Parser<'_, DETAIL> {
         self.layer("IEEE 802.3", off - 2..end);
         self.field("MAC client data length", 0..2, length);
         if end < off + length {
-            self.bad("Truncated IEEE 802.3 data", 0..2);
+            self.short("Truncated IEEE 802.3 data", 0..2);
         }
         // The length field excludes padding, even if it resembles valid LLC,
         // SNAP, transport or application bytes. Contain nested parsers too.

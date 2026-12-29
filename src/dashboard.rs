@@ -594,8 +594,8 @@ fn listing(f: &mut Frame, a: Rect, tab: Tab, s: &Snapshot, c: &mut Cursor) {
                 a,
                 0,
                 format!(
-                    "Recent {len}/{}   Enter: packet   |   {} warnings   {} truncated",
-                    n.findings, n.problems, n.truncated
+                    "Recent {len}/{}   {} malformed   {} truncated   {} analysis warnings   Enter: packet",
+                    n.findings, n.malformed, n.truncated, n.analysis_warnings
                 ),
                 Color::Cyan,
             );

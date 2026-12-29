@@ -13,6 +13,60 @@ fn frame(linktype: u32, data: &[u8]) -> Packet {
     )
 }
 
+#[test]
+fn capture_cut_and_contradictory_headers_have_distinct_filters_and_exports() {
+    use crate::{export::packet_text, filter::DisplayFilter};
+    let wire = tcp(80, b"GET /");
+    let mut a = crate::flow::Analyzer::new(2, AnalysisLevel::Standard);
+    let clipped = Frame {
+        id: 1,
+        linktype: 101,
+        original_len: wire.len() as u32,
+        data: wire[..34].into(),
+        ..Default::default()
+    };
+    let capture_only = decode(clipped.clone(), AnalysisLevel::Capture);
+    let truncated = DisplayFilter::parse("frame.truncated").unwrap();
+    assert!(truncated.validate_level(AnalysisLevel::Capture).is_ok());
+    assert!(truncated.matches(&capture_only));
+    let short = a.process(clipped, &[]);
+    assert!(DisplayFilter::parse(
+        "problem and truncated and not malformed and not analysis.warning"
+    )
+    .unwrap()
+    .matches(&short));
+    let mut invalid = udp(53, &[]);
+    invalid[24..26].copy_from_slice(&2u16.to_be_bytes());
+    let broken = a.process(
+        Frame {
+            id: 2,
+            linktype: 101,
+            original_len: invalid.len() as u32,
+            data: invalid.into(),
+            ..Default::default()
+        },
+        &[],
+    );
+    assert!(
+        DisplayFilter::parse("problem and malformed and not truncated")
+            .unwrap()
+            .matches(&broken)
+    );
+    assert!(packet_text(&short).unwrap().contains("\"truncated\": true"));
+    assert!(packet_text(&broken)
+        .unwrap()
+        .contains("\"malformed\": true"));
+    let counters = a.snapshot(0, 4).counters;
+    assert_eq!(
+        (
+            counters.truncated,
+            counters.malformed,
+            counters.analysis_warnings
+        ),
+        (1, 1, 0)
+    );
+}
+
 fn ipv4(proto: u8, payload: &[u8]) -> Vec<u8> {
     let mut b = vec![
         0x45, 0, 0, 0, 0, 0, 0, 0, 64, proto, 0, 0, 192, 0, 2, 1, 198, 51, 100, 2,
@@ -911,6 +965,12 @@ fn deep_dns_limit_preserves_the_same_valid_prefix_as_standard() {
             Some("DNS message analysis limit reached")
         );
         assert_eq!(p.tcp_reassembled_from(), (cut != 0).then_some(1));
+        let limited = crate::filter::DisplayFilter::parse(
+            "problem and analysis.warning and not malformed and not frame.truncated",
+        )
+        .unwrap();
+        assert!(limited.matches(&p) && limited.matches(&standard));
+        assert_eq!(a.snapshot(0, 4).counters.analysis_warnings, 1);
         assert!(last.matches(&p));
     }
 }
