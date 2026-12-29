@@ -9,7 +9,10 @@ use pktbite::{
     export, function,
     live::Session,
     offline::Offline,
-    spill::{SpillStore, Tail},
+    spill::{
+        recovery::{discover, Recovery},
+        SpillStore, Tail,
+    },
     testall,
     view::Store,
 };
@@ -45,6 +48,46 @@ fn run(cli: Cli) -> io::Result<()> {
         for device in function::list_devices()? {
             println!("{}", device.label());
         }
+        return Ok(());
+    }
+    if let Some(parent) = cli.list_recovery {
+        let parent = parent.unwrap_or_else(std::env::temp_dir);
+        let entries = discover(&parent)?;
+        let mut out = io::stdout().lock();
+        if entries.is_empty() {
+            writeln!(out, "No spill directories under {}", parent.display())?;
+        }
+        for path in entries {
+            let label = path.to_string_lossy().replace(char::is_control, "?");
+            match Recovery::open(&path) {
+                Ok(set) => writeln!(
+                    out,
+                    "{} | {} part(s), {} bytes | {label}",
+                    set.kind(),
+                    set.parts(),
+                    set.bytes()
+                )?,
+                Err(e) => writeln!(out, "Unavailable: {e} | {label}")?,
+            }
+        }
+        return Ok(());
+    }
+    if let (Some(directory), Some(output)) = (&cli.recover, &cli.export) {
+        let set = Recovery::open(directory)?;
+        notice!(
+            "{}: {} retained part(s); recordings and pruned packets are not included.",
+            set.kind(),
+            set.parts()
+        );
+        let report = set.merge(output, cli.recover_prefix)?;
+        if let Some(warning) = report.warning {
+            notice!("PARTIAL: {warning}; stopped before the damaged record");
+        }
+        println!(
+            "Recovered {} packets to {}. Original files retained.",
+            report.packets,
+            output.display()
+        );
         return Ok(());
     }
     let (profile, filter) = cli.display()?;
@@ -111,6 +154,12 @@ fn run(cli: Cli) -> io::Result<()> {
                 (Err(err), status, Tail::from(std::mem::take(window)))
             }
         };
+        if final_status.recording_only != 0 {
+            notice!(
+                "{} evictions retained only in the synced recording (not duplicated in spill or recovery backups)",
+                final_status.recording_only
+            );
+        }
         let recovery = recover(
             spill,
             recovery_dir,
@@ -122,12 +171,6 @@ fn run(cli: Cli) -> io::Result<()> {
             final_status.received, final_status.accepted, final_status.written, final_status.synced, final_status.files,
             tail.len(), final_status.spill.retained, final_status.spill.synced, final_status.spill.pending,
             final_status.spill.pruned, final_status.discarded, final_status.cleared);
-        if final_status.recording_only != 0 {
-            notice!(
-                "{} evictions retained only in the synced recording (not duplicated in spill)",
-                final_status.recording_only
-            );
-        }
         if final_status.analyzed < final_status.received {
             notice!("Analysis incomplete: {} of {} frames analyzed. Check the recording and recovery counts above.",
                 final_status.analyzed, final_status.received);
@@ -202,6 +245,10 @@ fn handle_spill(
     }
     if let Some(path) = store.directory() {
         notice!("Overflow segments: {}", path.display());
+        notice!(
+            "After exit: pktbite --recover \"{}\" --export recovered.pcapng",
+            path.display()
+        );
     } else if !unsaved {
         return Ok(());
     }
@@ -230,6 +277,7 @@ fn save_automatically(store: &mut SpillStore, tail: &Tail, enabled: bool) -> io:
     }
     let path = store.preserve_tail(tail)?;
     notice!("Recovered live tail: {}", path.display());
+    notice!("Find retained captures with pktbite --list-recovery [PARENT]");
     Ok(())
 }
 

@@ -13,6 +13,15 @@ use std::{io, net::IpAddr, path::PathBuf};
 #[derive(Parser)]
 #[command(
     version,
+    group(clap::ArgGroup::new("input").args(["read", "recover"])),
+    group(clap::ArgGroup::new("live_options").multiple(true).args([
+        "iface", "multi", "filter", "no_filter_prompt", "promisc", "snaplen", "kernel_buffer",
+        "buffer_size", "write", "rotate_bytes", "rotate_seconds", "spill_dir", "no_spill",
+        "spill_unsynced_only"
+    ]).conflicts_with_all(["read", "recover", "recover_prefix", "export"])),
+    group(clap::ArgGroup::new("display_options").multiple(true).args([
+        "analysis", "local_ip", "display_filter", "profile", "time", "columns", "color_rule"
+    ]).conflicts_with_all(["recover", "recover_prefix"])),
     about = "Lightweight packet capture and inspection in your terminal"
 )]
 pub struct Cli {
@@ -20,10 +29,19 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "standard")]
     pub analysis: AnalysisLevel,
     /// Open an offline pcap or pcapng file, independent of the filename suffix.
-    #[arg(short='r',long,value_name="FILE",conflicts_with_all=["iface","multi","filter","no_filter_prompt","write","promisc","spill_dir","no_spill","kernel_buffer","snaplen","buffer_size"])]
+    #[arg(short = 'r', long, value_name = "FILE")]
     pub read: Option<PathBuf>,
+    /// Find retained capture directories under PARENT (default: system temp).
+    #[arg(long, value_name = "PARENT", exclusive = true)]
+    pub list_recovery: Option<Option<PathBuf>>,
+    /// Recover retained spill files into a new --export FILE.pcapng, without deleting originals.
+    #[arg(long, value_name = "DIR", requires = "export")]
+    pub recover: Option<PathBuf>,
+    /// With --recover, stop at the first damaged record and save the valid prefix.
+    #[arg(long, requires = "recover", conflicts_with = "read")]
+    pub recover_prefix: bool,
     /// Export matching packets without opening the TUI (.json, .csv, .pcap, .pcapng).
-    #[arg(long, value_name = "FILE", requires = "read")]
+    #[arg(long, value_name = "FILE", requires = "input")]
     pub export: Option<PathBuf>,
     /// List live capture interfaces and exit.
     #[arg(long, short = 'D', exclusive = true)]
@@ -270,6 +288,16 @@ mod tests {
             "--rotate-bytes 0 -w f",
             "--buffer-size 0",
             "--export x",
+            "--recover tmp",
+            "--recover tmp -r src --export out.pcapng",
+            "--recover tmp --export out.pcapng -Y tcp",
+            "--recover tmp --export out.pcapng -i eth0",
+            "--recover-prefix -r src --export out.pcapng",
+            "--recover-prefix -Y udp",
+            "--recover-prefix -i local",
+            "--recover-prefix",
+            "--export x -i local",
+            "--list-recovery tmp -r src",
             "--multi -i eth0",
             "-r x --snaplen 12",
         ] {
@@ -291,6 +319,25 @@ mod tests {
         .unwrap();
         assert_eq!(cli.display().unwrap().1.raw(), "tcp.port == 443");
     }
+    #[test]
+    fn recovery_is_a_standalone_offline_mode() {
+        let cli = Cli::try_parse_from(["pktbite", "--list-recovery"]).unwrap();
+        assert_eq!(cli.list_recovery, Some(None));
+        let cli = Cli::try_parse_from(["pktbite", "--list-recovery", "tmp"]).unwrap();
+        assert_eq!(cli.list_recovery, Some(Some("tmp".into())));
+        let cli = Cli::try_parse_from([
+            "pktbite",
+            "--recover",
+            "dir",
+            "--recover-prefix",
+            "--export",
+            "new.pcapng",
+        ])
+        .unwrap();
+        assert!(cli.recover_prefix);
+        assert_eq!(cli.recover.as_deref(), Some(std::path::Path::new("dir")));
+    }
+
     #[test]
     fn duplicate_interfaces_open_once_and_bpf_is_separate_from_display_filter() {
         let args = Cli::try_parse_from([
