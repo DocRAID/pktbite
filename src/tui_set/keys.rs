@@ -61,7 +61,16 @@ impl App {
             Mode::Detail => {
                 let p = self.current()?;
                 match self.detail.key(code, &p) {
-                    detail::Action::Back => self.mode = Mode::List,
+                    detail::Action::Back => {
+                        self.detail = Detail::default();
+                        self.mode = Mode::List;
+                    }
+                    detail::Action::Filter(expression) => {
+                        self.apply(Input::Filter, &expression)?;
+                        self.detail = Detail::default();
+                        self.mode = Mode::List;
+                        self.note(format!("Display filter: {expression}"));
+                    }
                     detail::Action::Next => self.view.move_by(1)?,
                     detail::Action::Previous => self.view.move_by(-1)?,
                     detail::Action::Stream => self.start_stream()?,

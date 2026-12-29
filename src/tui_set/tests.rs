@@ -458,6 +458,23 @@ fn hidden_or_evicted_rows_never_redirect_packet_actions_to_the_new_tail() {
 }
 
 #[test]
+fn detail_filter_targets_the_painted_packet_and_round_trips_through_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = trace(dir.path(), 4);
+    idle(&mut app);
+    send(&mut app, Down);
+    send(&mut app, Enter);
+    send(&mut app, Down);
+    send(&mut app, Char('a'));
+    idle(&mut app);
+    assert!(app.mode == Mode::List);
+    assert_eq!(app.view.len(), 1);
+    assert_eq!(app.view.selected(), Some(2));
+    assert_eq!(app.view.filter().raw(), "frame.number == 2");
+    assert_eq!(app.profile.history()[0], "frame.number == 2");
+}
+
+#[test]
 fn opening_detail_anchors_selection_and_stops_tail_following() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = trace(dir.path(), 4);

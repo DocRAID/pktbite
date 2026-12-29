@@ -14,6 +14,7 @@ const HELP: &[&str] = &[
     "Arrows / j k    Move selection by stable packet number; PgUp/PgDn page",
     "Home / End      First / last packet; f toggle follow; g go to number",
     "Enter           Protocol tree and linked hex/ASCII; Esc to return",
+    "a in detail     Apply the selected field or protocol as a display filter",
     "v               Toggle list preview on wide or tall screens",
     "m or Space      Toggle mark; M show only marks; Esc leave focused view",
     "F or Ctrl+F     Find text, hex:de ad be ef, or filter:tcp.port == 80",

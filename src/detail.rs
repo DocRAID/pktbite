@@ -7,7 +7,9 @@ use ratatui::{
     style::{Color, Modifier, Style},
     Frame,
 };
-use std::{fmt::Write, ops::Range};
+use std::{fmt::Write, ops::Range, sync::Arc};
+
+mod selection;
 
 pub const MAX_COPY_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -21,6 +23,7 @@ pub enum Action {
     Previous,
     Stream,
     Copy(String),
+    Filter(String),
     Error(String),
 }
 
@@ -48,7 +51,7 @@ impl Row {
 
 #[derive(Default)]
 pub struct Detail {
-    id: Option<u64>,
+    source: Option<(crate::model::Frame, Analysis)>,
     layers: Vec<Layer>,
     open: Vec<bool>,
     selected: Option<Row>,
@@ -62,11 +65,27 @@ pub struct Detail {
 }
 
 impl Detail {
+    fn same_packet(&self, p: &Packet) -> bool {
+        self.source.as_ref().is_some_and(|(old, analysis)| {
+            let frame = &p.frame;
+            old.id == frame.id
+                && Arc::ptr_eq(&old.data, &frame.data)
+                && old.linktype == frame.linktype
+                && old.original_len == frame.original_len
+                && old.timestamp() == frame.timestamp()
+                && old.direction == frame.direction
+                && old.iface == frame.iface
+                && *analysis == p.analysis
+        })
+    }
+
     fn load(&mut self, p: &Packet) {
-        if self.id == Some(p.frame.id) {
+        if self.same_packet(p) {
             return;
         }
-        self.id = Some(p.frame.id);
+        // Keep the backing Arc alive so its address cannot be recycled for
+        // another capture's frame with the same number. Do not copy wire data.
+        self.source = Some((p.frame.clone(), p.analysis));
         self.layers = parse::layers(p);
         self.open.clear();
         self.open.resize(self.layers.len(), true);
@@ -131,7 +150,7 @@ impl Detail {
     /// Explicit export of the highlighted span only. A derived field has no
     /// on-wire span, and an expired selection cannot select a different frame.
     pub fn selected_bytes(&self, p: &Packet) -> Option<crate::extension::SelectedBytes> {
-        if self.id != Some(p.frame.id) {
+        if !self.same_packet(p) {
             return None;
         }
         crate::extension::SelectedBytes::new(p, self.highlight(p.frame.data.len()))
@@ -185,6 +204,7 @@ impl Detail {
         let data = &p.frame.data;
         match code {
             Char('y') => return self.copy(data),
+            Char('a') => return self.apply_filter(p),
             Tab | BackTab => self.toggle_focus(data.len()),
             Enter if self.bytes_focused || self.selected.is_some_and(|row| row.field.is_some()) => {
                 self.toggle_focus(data.len())
@@ -316,11 +336,11 @@ impl Detail {
         }
         if help != 0 {
             let hint = match (area.width, self.bytes_focused) {
-                (0..=44, _) => "Tab switch  q back  y copy  s stream",
-                (45..=104, true) => "Tab fields  hjkl move  y bytes  q back  n/N next/prev  s stream",
-                (45..=104, false) => "Tab bytes  jk move  hl fold  y value  q back  n/N next/prev  s stream",
-                (_, true) => "Tab fields  hjkl/arrows move  PgUp/Dn  Home/End  y copy bytes  n/N next/prev  s stream  Esc/q back",
-                (_, false) => "Tab bytes  jk/↑↓ move  hl/←→ fold  PgUp/Dn  Home/End  y copy value  n/N next/prev  s stream  Esc/q back",
+                (0..=44, _) => "Tab switch  a filter  q back  y copy",
+                (45..=104, true) => "Tab fields  a filter  y bytes  hjkl move  q back  n/N next/prev  s stream",
+                (45..=104, false) => "Tab bytes  a filter  y value  jk move  hl fold  q back  n/N next/prev  s stream",
+                (_, true) => "Tab fields  hjkl/arrows move  PgUp/Dn  Home/End  a filter  y copy bytes  n/N next/prev  s stream  Esc/q back",
+                (_, false) => "Tab bytes  jk/↑↓ move  hl/←→ fold  PgUp/Dn  Home/End  a filter  y copy value  n/N next/prev  s stream  Esc/q back",
             };
             line(
                 buf,
@@ -675,7 +695,7 @@ mod tests {
             ],
         };
         let detail = Detail {
-            id: Some(1),
+            source: Some((packet.frame.clone(), packet.analysis)),
             layers: vec![layer],
             open: vec![true],
             selected: Some(Row::header(0)),
@@ -719,6 +739,26 @@ mod tests {
         assert_eq!(d.key(Char('y'), &p), Action::Copy("de".into()));
         d.key(Left, &p);
         assert_eq!(d.key(Char('y'), &p), Action::Copy("88 b5".into()));
+    }
+
+    #[test]
+    fn a_second_capture_reusing_an_id_never_inherits_a_wire_selection() {
+        let (mut detail, first) = fixture();
+        let mut next = first.clone();
+        next.frame.data = (&b"other record"[..]).into();
+        next.frame.original_len = 12;
+        assert!(detail.selected_bytes(&next).is_none());
+        assert_eq!(
+            detail.key(KeyCode::Char('y'), &next),
+            Action::Copy("Frame".into())
+        );
+        assert!(detail.selected_bytes(&first).is_none());
+        assert_eq!(
+            &*detail.selected_bytes(&next).unwrap().bytes,
+            b"other record"
+        );
+        next.frame.linktype = 1;
+        assert!(detail.selected_bytes(&next).is_none());
     }
 
     #[test]
