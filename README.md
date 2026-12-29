@@ -78,7 +78,7 @@ Choose `--analysis` for live capture, offline navigation or batch export. Openin
 | `s` | Follow the selected TCP or UDP session |
 | `y` | Copy the packet summary and captured hex bytes |
 | `p` | Freeze / resume the view. Live capture and recording **continue**. Offline indexing pauses |
-| `r` | Stop live capture, drain queued packets and flush; restart on the same devices |
+| `r` | Request a stop without blocking the screen. After draining, press again to reopen the same devices with refreshed addresses |
 | `c` | Confirm clearing the live window. This does not erase the recording |
 | `e` | Export matching packets to a new `.pcapng`, `.pcap`, `.csv` or `.json` file |
 | `C`, `R`, `P` | Change columns, add a color rule, save a new profile |
@@ -88,17 +88,23 @@ Choose `--analysis` for live capture, offline navigation or batch export. Openin
 
 Packet actions target the last highlighted packet, even while filtering or following live traffic. A new filter keeps the original selection if it still matches. An expired selection is reported instead of silently reusing its row. Detail, stream, input and export operations hold the displayed window steady. On resume, a live selection may have expired. Marks follow packet IDs and expire with the live window.
 
-The live header shows kernel and interface drops separately. They can overlap; do not add them together. `?` indicates unavailable drop statistics. `Esc` cancels a job. During stream reconstruction, `q` from packet details goes back without stopping capture.
+The live header separates acquisition, processing and recording. `K` shows queue pressure, deferred work, lag and storage progress. Live acquisition and processing rates use elapsed time, not packet timestamps. Timestamp lag is unavailable without suitable packet times. Driver and interface drop counts can overlap; do not add them together. `?` indicates unavailable drop statistics. Previously reported drops survive capture restarts.
+
+`Esc` cancels a job, including export or stream save during final synchronization. Cancellation prevents publication. The OS may still need to finish the current write before the temporary file can be removed. During stream reconstruction, `q` from packet details goes back without stopping capture.
 
 ### Packet details
 
 Use `↑` / `↓` to select a field and `←` / `→`, `Space` or `Enter` to fold or expand layers. `Tab` switches between fields and bytes. Moving the byte cursor selects the corresponding field; moving through fields highlights the encoded range in both hex and ASCII. `n` / `N` move between packets. `y` copies the selected value or highlighted bytes.
+
+Press `a` **in details** to replace the display filter with the selected protocol or field, for example `tcp.dstport == 443` or the transaction ID of one particular DNS message. Not all fields have a filter. Unavailable fields and analysis-level mismatches leave the current view unchanged. Use `x` in the packet list to clear the filter.
 
 Reassembled and calculated fields have no single span in the captured frame. They do not highlight unrelated bytes. Byte focus copies only the selected bytes. Windows uses the system clipboard. Unix sends an OSC 52 request; over SSH your terminal must permit clipboard writes. Large selections may exceed the clipboard or terminal limit; use export instead. Copied data, captures, raw streams and saved filter history can contain sensitive information.
 
 ### Dashboard and expert findings
 
 `Tab` cycles through overview, conversations, endpoints, interfaces, TCP/DNS timing and expert findings. Select a conversation and press `Enter` to focus the packet list. `Enter` on a finding jumps to the packet if it is still available and visible. `Esc` returns to the list.
+
+When live rankings change, selection follows the chosen conversation rather than its row. Durations retain fractional units so short latencies are distinguishable.
 
 Overall and per-interface rates use a sliding second of wire traffic, in packets and **bits** per second. The I/O graphs use one-second bins for the recent minute. Offline rates use the capture clock, not replay speed. Untimed pcapng records contribute to totals but not rates or timing samples. A timestamp of zero is a real timestamp. The Interfaces tab separates Linux cooked v2 interface indices; TCP / DNS also shows reassembly and suspect checksum counts in deep mode.
 
@@ -144,6 +150,10 @@ Other fields include `host`, `src`, `dst`, `sport`, `dport`, `frame.number`, `tc
 
 `F` searches without changing the filter. Enter plain text, `hex:de ad be ef` for raw frame bytes, or `filter:tcp.flags.syn` for a predicate. A raw search can be cancelled even within a large frame; it never joins separate packets. The search, stream and export commands wait for the initial index and current filter pass to finish. `Esc` cancels a running job. During a display filter rebuild, it restores the previous view without adding the cancelled expression to history.
 
+Packet and stream text searches ignore ASCII case and preserve spaces, including leading and trailing spaces. Use `hex:` for exact byte matching. Stream matches stay in view when switching between ASCII and hex.
+
+`frame.truncated` means fewer bytes were captured than the reported wire length, even in capture-only mode. `malformed` indicates a decoding error not explained by the capture cut. `analysis.warning` indicates an analysis limit or other analyzer warning. `problem` matches any reported dissection problem. These differ from `checksum.suspect` and from `PARTIAL` (a file read error).
+
 ## Columns, colors and profiles
 
 Use `C` for a comma-separated list of column names, `R` for a `color:filter` rule and `P` to save a new JSON profile. Rules are tried in order, first match wins. `-` clears custom rules. A profile contains column order, colors, preview preference, active display filter and recent successful filters. It does not store packet data or automatically change capture settings.
@@ -164,13 +174,27 @@ Use `name:width` (3–256 cells) to override a width. Clipped values end in `…
 - `--rotate-bytes` and `--rotate-seconds` apply to `--write`. The first limit reached starts the next file on a whole-packet boundary, using packet timestamps. `trace.pcapng` is followed by `trace.0002.pcapng`, `trace.0003.pcapng`, etc. A single large packet can exceed the size threshold. Rotation does not delete older recordings.
 - With `-w`, recording precedes analysis. If the 32 MiB analysis queue fills, analysis catches up from flushed records in order, including across rotations. `K` shows the current lag and how many frames were deferred. Do not move, edit or delete the active recording or its rotated parts until analysis drains. A read failure stops capture with an error; the recorder still drains frames already acquired. A slow disk or a full capture queue can still cause driver drops.
 - Accepted, flushed and synced counts are distinct: only synced packets have passed a file synchronization checkpoint. Stop drains acquired packets; clearing the live window does not truncate the file or reuse packet IDs.
+- On external shutdown or terminal failure, `-w` prioritizes draining acquired packets to the recording over replaying an analysis backlog. Check the final analyzed count and reopen the recording for any missing analysis.
 - When recording, a bounded 32 MiB emergency window retains references to the newest unconfirmed originals separately from the analysis queue. Recovery combines these with the live window without repeating overlapping frames. A storage failure during replay reports both failures and any unconfirmed frame ranges no longer available for recovery.
 - The live window defaults to 10,000 packets (`--buffer-size`, maximum 1,000,000) with a 256 MiB budget for captured bytes, reassembled datagrams and variable analysis data. This is not a process memory limit. `--snaplen` defaults to 262,144 bytes and `--kernel-buffer` to 4 MiB per interface. `--promisc` is opt-in.
 - By default, evictions spill to a private directory under the system temporary directory. `--spill-dir DIR` changes the parent; `--no-spill` disables this without disabling `--write`. Spill is rolling storage, **not a lossless archive**. It uses roughly 8 MiB segments, budgets up to 10% of the volume and prunes oldest segments under space pressure. The UI reports retained, pruned and discarded counts.
+- `--spill-unsynced-only` requires `-w`. It skips duplicate spill writes for packets already synced to the recording at eviction. **Keep the recording and all rotations**: skipped packets are not in a spill backup. By default, spill is independent of recording.
 - On exit, back up retained segments plus the live window into a new directory (`merged.pcapng`), save just the window to a new pcapng file, or explicitly discard it. A failed backup leaves the originals available for retry. On terminal loss, an interrupted worker or an external shutdown request, Pktbite attempts to save an unconfirmed window as `tail.pcapng` in private spill storage before printing exit statistics. Unix handles HUP, INT, TERM and QUIT. Windows console close is best effort within the OS deadline. Forced termination and power failure cannot guarantee recovery. `--no-spill` forbids automatic recovery; without an interactive save or complete `--write` recording those packets can be lost.
 - Offline files are indexed in short steps, including large pcapng metadata blocks. Packet bytes are read on demand, and large indexes use temporary disk pages. The selected frame can remain in memory outside the normal preview cache. The live window limit does not discard earlier offline packets. Do not modify a capture while it is open. Input records above 16 MiB are rejected.
 - If a malformed or truncated record follows valid packets, the viewer displays `PARTIAL` and the read error. Use `e` to save matching packets from the intact prefix to a **new** file. No attempt is made to guess where the next valid record begins. A bad first packet or a changed source still fails, and batch `--export` never publishes a partial result. Pcapng round trips retain interface snapshot lengths and the implicit interface of untimed simple packets.
 - JSON is an array and CSV includes a header. Both include analysis fields rather than raw payload, including `vlan_stack`, `interface_index`, `dns_messages`, checksum status and reassembly origin frame numbers. The DNS list is JSON-encoded in CSV. Store `timestamp_ns` in a 64-bit integer; untimed records use JSON null or an empty CSV field. Classic pcap cannot preserve a missing timestamp; use pcapng. Raw capture exports contain only selected wire frames, not synthesized packets or automatically added dependencies.
+
+### Recover after an interruption
+
+```sh
+pktbite --list-recovery                  # system temporary directory
+pktbite --list-recovery /my/spill-dir    # parent previously given to --spill-dir
+pktbite --recover /my/spill-dir/.pktbite-spill-ABC123 --export recovered.pcapng
+```
+
+Discovery shows retained parts and bytes without opening a capture device. An active session is locked; for legacy entries without a lock, stop the old process first. Recover to a **new** `.pcapng` outside the spill directory. Original files are not removed. Numbered segments are joined in recording order, then `tail.pcapng`. A standalone `rescue.pcapng` supersedes the segments. Missing intermediate segments or an ambiguous overlap require inspecting files separately with `-r`.
+
+Recovery includes only the retained data, not pruned packets, other recordings, or a window lost before it was saved. A damaged record normally prevents publication. Add `--recover-prefix` to keep complete packets up to the **first** damaged record; the result is reported as `PARTIAL` and later parts are not appended. Source changes and output errors still abort.
 
 ## Protocol coverage and limits
 
