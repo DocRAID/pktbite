@@ -296,6 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn idle_capture_ticks_without_disconnecting_before_the_first_packet() {
+        let (tx, rx) = channel(BUDGET);
+        let mut batch = Vec::new();
+        let tick = rx.receive(&mut batch).unwrap();
+        assert!(batch.is_empty() && tick.recorded.is_none());
+        assert_eq!(tick.pressure.packets, 0);
+
+        tx.send(frame(1, 12)).unwrap();
+        drop(tx);
+        rx.receive(&mut batch).unwrap();
+        assert_eq!(batch.pop().unwrap().id, 1);
+        assert!(rx.receive(&mut batch).is_none());
+    }
+
+    #[test]
     fn closed_receiver_releases_an_already_acquired_frame() {
         let (tx, rx) = channel(size_of::<Frame>() + 1);
         tx.send(frame(1, 1)).unwrap();

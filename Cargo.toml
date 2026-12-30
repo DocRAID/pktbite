@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 # Offline analysis on Windows does not require the Npcap SDK or driver.
-npcap = ["dep:pcap"]
+npcap = ["dep:pcap", "windows-sys/Win32_System_Threading"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
