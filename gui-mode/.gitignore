@@ -1,0 +1,6 @@
+/target/
+/.cargo-home/
+*.mmdb
+!/assets/dbip-country-lite.mmdb
+*.pcap
+*.pcapng

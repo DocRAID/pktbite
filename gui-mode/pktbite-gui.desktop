@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Pktbite
+GenericName=Packet Analyzer
+GenericName[ko]=패킷 분석기
+Exec=pktbite-gui %f
+TryExec=pktbite-gui
+Icon=network-workgroup
+Terminal=false
+Categories=Network;Monitor;
+MimeType=application/vnd.tcpdump.pcap;application/x-pcapng;
+StartupWMClass=pktbite-gui
