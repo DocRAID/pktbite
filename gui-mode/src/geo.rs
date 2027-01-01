@@ -1,5 +1,15 @@
-use crate::{AppView, Scope, View, button, ui_px};
+mod ground;
+mod summary;
+
+use crate::{
+    AppView, Scope, View, button,
+    state::GlobeStyle,
+    theme::{ACCENT, AMBER, BG, BORDER, CONTROL, DIM, GREEN, PANEL, RAIL, TEXT},
+    ui_px,
+};
 use gpui::{prelude::FluentBuilder, *};
+pub(crate) use ground::globe_preview;
+use ground::{Ground, Projection, Terrain};
 use maxminddb::{Reader, geoip2};
 use pktbite::model::{Packet, VlanStack};
 use std::{
@@ -12,9 +22,8 @@ use std::{
     time::Instant,
 };
 
-const MINT: u32 = 0x52e3b6;
-const GOLD: u32 = 0xf5bf51;
-const DIM: u32 = 0x8b949e;
+const CYAN: u32 = 0x81dfff;
+const ORANGE: u32 = 0xffad52;
 // shortcut: cap crowded scenes by traffic rank; use a viewport budget when low-volume nodes must remain visible at scale.
 const MAX_NODES: usize = 180;
 const MAX_EDGES: usize = 280;
@@ -526,6 +535,7 @@ struct Drag {
 
 pub struct Bookmark {
     camera: [Camera; 3],
+    framed: bool,
     grouped: Option<bool>,
     by_asn: bool,
     expanded: HashSet<Group>,
@@ -542,6 +552,7 @@ pub struct Geo {
     mesh: Rc<Mesh>,
     mesh_key: Option<(bool, bool, bool, bool)>,
     camera: [Camera; 3],
+    framed: bool,
     mode: Option<Mode>,
     transition: Option<Transition>,
     grouped: Option<bool>,
@@ -554,7 +565,10 @@ pub struct Geo {
     picked_frame: Option<u64>,
     drag: Option<Drag>,
     hits: Rc<RefCell<Hits>>,
+    ground: Option<Entity<Ground>>,
     terrain: Rc<RefCell<Terrain>>,
+    details: Option<summary::Details>,
+    session_page: Option<usize>,
     traffic_update: Option<Instant>,
     focus: Option<FocusHandle>,
     regions: Vec<(SharedString, u64)>,
@@ -567,6 +581,7 @@ impl Geo {
     pub fn bookmark(&self) -> Bookmark {
         Bookmark {
             camera: self.camera,
+            framed: self.framed,
             grouped: self.grouped,
             by_asn: self.by_asn,
             expanded: self.expanded.clone(),
@@ -577,6 +592,7 @@ impl Geo {
 
     pub fn restore(&mut self, state: Bookmark) {
         self.camera = state.camera;
+        self.framed = state.framed;
         self.grouped = state.grouped;
         self.by_asn = state.by_asn;
         self.expanded = state.expanded;
@@ -892,6 +908,12 @@ impl Geo {
         let mut aggregate = BTreeMap::<(usize, usize), (Edge, Option<&Edge>)>::new();
         for ((a, b), &traffic) in &self.graph.edges {
             let pair = (mesh.members[a], mesh.members[b]);
+            if pair.0 == pair.1 && a != b {
+                // Summing member endpoints counted this internal packet at both ends.
+                let total = &mut mesh.nodes[pair.0].traffic;
+                total.bytes -= traffic.bytes;
+                total.packets -= traffic.packets;
+            }
             let (edge, previous) = aggregate.entry(pair).or_insert_with(|| {
                 (
                     Edge {
@@ -946,19 +968,14 @@ impl Geo {
         mesh.edge_order = (0..mesh.edges.len()).collect();
         mesh.edge_order
             .sort_by_key(|&i| std::cmp::Reverse(mesh.edges[i].traffic.bytes));
+        self.details = None;
         self.mesh = Rc::new(mesh);
         self.mesh_key = Some(key);
         self.mesh.clone()
     }
 }
 
-#[derive(Default)]
-struct Terrain {
-    map: Option<(Bounds<Pixels>, Camera, Vec<(Path, u32)>)>,
-    globe: Option<(Bounds<Pixels>, Camera, Vec<(Path, u32)>)>,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Stage {
     bounds: Bounds<Pixels>,
     area: Bounds<Pixels>,
@@ -1002,7 +1019,7 @@ impl Stage {
     }
 
     fn globe_radius(self) -> f32 {
-        f32::from(self.area.size.width.min(self.area.size.height)) * 0.47 * self.camera[1].zoom
+        f32::from(self.area.size.width.min(self.area.size.height)) * 0.441 * self.camera[1].zoom
     }
 
     fn rotation(self) -> Rotation {
@@ -1126,9 +1143,12 @@ fn disc(window: &mut Window, p: V3, r: f32, color: Hsla) {
     ));
 }
 
-fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
+fn terrain_paths(stage: Stage, mode: Mode, style: GlobeStyle) -> Vec<(Path, u32)> {
+    let atlas = mode == Mode::Globe && style == GlobeStyle::Atlas;
+    let minimal = mode == Mode::Globe && style == GlobeStyle::Minimal;
+    let fill = mode == Mode::Map || style != GlobeStyle::Wireframe;
     let mut fill_land = PathBuilder::fill();
-    let mut border = PathBuilder::stroke(px(0.75));
+    let mut border = PathBuilder::stroke(px(if atlas { 0.58 } else { 0.75 }));
     let mut grid = PathBuilder::stroke(px(0.65));
     if mode == Mode::Map {
         let top = stage.map(Coord {
@@ -1176,7 +1196,9 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
             clipped.clear();
             let first = rotated[start];
             clipped.push(stage.globe(first));
-            border.move_to(stage.globe(first).point());
+            if !minimal {
+                border.move_to(stage.globe(first).point());
+            }
             let mut a = first;
             let mut exit: Option<V3> = None;
             for &b in rotated.iter().cycle().skip(start + 1).take(rotated.len()) {
@@ -1184,13 +1206,17 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
                     (true, true) => {
                         let p = stage.globe(b);
                         clipped.push(p);
-                        border.line_to(p.point());
+                        if !minimal {
+                            border.line_to(p.point());
+                        }
                     }
                     (true, false) => {
                         let q = horizon(a, b);
                         let p = stage.globe(q);
                         clipped.push(p);
-                        border.line_to(p.point());
+                        if !minimal {
+                            border.line_to(p.point());
+                        }
                         exit = Some(q);
                     }
                     (false, true) => {
@@ -1204,19 +1230,25 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
                                 stage.globe(V3(theta.cos(), theta.sin(), 0.))
                             }));
                         }
-                        border.move_to(stage.globe(q).point());
+                        if !minimal {
+                            border.move_to(stage.globe(q).point());
+                        }
                         let p = stage.globe(b);
                         clipped.push(p);
-                        border.line_to(p.point());
+                        if !minimal {
+                            border.line_to(p.point());
+                        }
                     }
                     (false, false) => {}
                 }
                 a = b;
             }
-            append_ring(&mut fill_land, clipped.iter().copied());
+            if fill {
+                append_ring(&mut fill_land, clipped.iter().copied());
+            }
         }
         static GRATICULE: LazyLock<Vec<Vec<V3>>> = LazyLock::new(|| {
-            let parallels = (-60..=60).step_by(30).map(|lat| {
+            let parallels = (-75..=75).step_by(15).map(|lat| {
                 (-180..=180)
                     .step_by(4)
                     .map(|lon| {
@@ -1228,7 +1260,7 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
                     })
                     .collect()
             });
-            let meridians = (-180..180).step_by(30).map(|lon| {
+            let meridians = (-180..180).step_by(15).map(|lon| {
                 (-90..=90)
                     .step_by(4)
                     .map(|lat| {
@@ -1242,7 +1274,12 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
             });
             parallels.chain(meridians).collect()
         });
-        for line in GRATICULE.iter() {
+        let lines = if minimal {
+            &[][..]
+        } else {
+            GRATICULE.as_slice()
+        };
+        for line in lines {
             let mut open = false;
             for &vertex in line {
                 let p = rotation.apply(vertex);
@@ -1257,63 +1294,23 @@ fn terrain_paths(stage: Stage, mode: Mode) -> Vec<(Path, u32)> {
             }
         }
     }
-    [(fill_land, 0x273c4e), (grid, 0x2c4458), (border, 0x55748b)]
+    let [land, lines, outline] = if mode == Mode::Map {
+        [Some(CONTROL), Some(BORDER), Some(0x5c6065)]
+    } else {
+        match style {
+            GlobeStyle::Atlas => [Some(0x173767), Some(0x48729e), Some(0x669bd2)],
+            GlobeStyle::Classic => [Some(0x273c4e), Some(0x2c4458), Some(0x55748b)],
+            GlobeStyle::Wireframe => [None, Some(0x225560), Some(0x66bbbc)],
+            GlobeStyle::Minimal => [Some(0x41454b), None, None],
+        }
+    };
+    [(fill_land, land), (grid, lines), (border, outline)]
         .into_iter()
-        .filter_map(|(path, rgb)| path.build().ok().map(|p| (p, rgb)))
+        .filter_map(|(path, color)| {
+            let color = color?;
+            Some((path.build().ok()?, color))
+        })
         .collect()
-}
-
-impl Terrain {
-    fn paint(&mut self, stage: Stage, mode: Mode, window: &mut Window) {
-        let alpha = stage.weights[mode as usize];
-        if alpha <= 0. {
-            return;
-        }
-        let camera = stage.camera[mode as usize];
-        let cache = if mode == Mode::Map {
-            &mut self.map
-        } else {
-            &mut self.globe
-        };
-        if cache
-            .as_ref()
-            .is_none_or(|(area, prior, _)| *area != stage.area || *prior != camera)
-        {
-            *cache = Some((stage.area, camera, terrain_paths(stage, mode)));
-        }
-        if mode == Mode::Globe {
-            let center = stage.center(mode);
-            let radius = stage.globe_radius();
-            for (pad, intensity) in [(9., 0.05), (5., 0.09), (2., 0.28)] {
-                disc(
-                    window,
-                    center,
-                    radius + pad,
-                    tint(0x548ac0, alpha * intensity),
-                );
-            }
-            window.paint_quad(quad(
-                rect(
-                    center.0 - radius,
-                    center.1 - radius,
-                    center.0 + radius,
-                    center.1 + radius,
-                ),
-                px(radius),
-                linear_gradient(
-                    150.,
-                    linear_color_stop(tint(0x20445e, alpha), 0.),
-                    linear_color_stop(tint(0x060f1b, alpha), 1.),
-                ),
-                px(1.5),
-                tint(0x70baff, alpha * 0.8),
-                BorderStyle::Solid,
-            ));
-        }
-        for (path, rgb24) in &cache.as_ref().unwrap().2 {
-            window.paint_path(path.clone(), tint(*rgb24, alpha));
-        }
-    }
 }
 
 fn great_circle(a: V3, b: V3, t: f32) -> V3 {
@@ -1379,10 +1376,15 @@ impl Route {
             } else {
                 coord.lon
             });
-            let curve = great_circle(a_coord.sphere(), b_coord.sphere(), t);
+            let from = a_coord.sphere();
+            let to = b_coord.sphere();
+            let curve = rotation.apply(great_circle(from, to, t));
+            // Foreshorten the lift toward the limb so a fitted arc stays in the viewport.
+            let depth = curve.2.max(0.);
             let lift = pulse
-                * (0.20 + a_coord.sphere().dot(b_coord.sphere()).clamp(-1., 1.).acos() * 0.09);
-            let raised = rotation.apply(curve.scale(1. + lift));
+                * (0.20 + from.dot(to).clamp(-1., 1.).acos() * 0.09)
+                * (0.20 + 0.80 * depth * depth);
+            let raised = curve.scale(1. + lift);
             sphere = stage.globe(raised).add(offset);
             if self.returning {
                 let tangent = b.points[1].add(a.points[1].scale(-1.));
@@ -1499,8 +1501,17 @@ impl EdgeHit {
     }
 }
 
+struct Routes {
+    stage: Stage,
+    mesh: std::rc::Weak<Mesh>,
+    selected: Option<usize>,
+    atlas: bool,
+    paths: Vec<(usize, Path)>,
+}
+
 #[derive(Default)]
 struct Hits {
+    routes: Option<Routes>,
     bounds: Option<Bounds<Pixels>>,
     nodes: Vec<NodeHit>,
     edges: Vec<EdgeHit>,
@@ -1511,6 +1522,7 @@ impl Hits {
         self.bounds = None;
         self.nodes.clear();
         self.edges.clear();
+        self.routes = None;
     }
 
     fn at(&self, p: Point<Pixels>) -> Option<Hit> {
@@ -1548,6 +1560,7 @@ enum LabelAt {
     Heading(V3),
     Below(V3),
     Beside(V3),
+    Callout(V3, bool),
 }
 
 impl LabelAt {
@@ -1565,7 +1578,38 @@ impl LabelAt {
                 && !occupied.iter().any(|other| other.intersects(b))
         };
         let p = match self {
-            Self::Heading(at) => return Some(Bounds::new(at.point(), extent)).filter(fits),
+            Self::Heading(at) => {
+                let p = at.point();
+                return [p.x, area.right() - extent.width - px(6.)]
+                    .into_iter()
+                    .map(|x| Bounds::new(point(x, p.y), extent))
+                    .find(fits);
+            }
+            Self::Callout(at, _) => {
+                let side = if at.point().x < area.center().x {
+                    -1.
+                } else {
+                    1.
+                };
+                let up = if at.point().y < area.center().y {
+                    -1.
+                } else {
+                    1.
+                };
+                for offset in [0., 1.4, -1.4, 2.6, -2.6] {
+                    for sign in [side, -side] {
+                        let gap = (area.size.width * 0.056).clamp(px(20.), px(74.));
+                        let x = at.point().x + gap * sign
+                            - if sign < 0. { extent.width } else { px(0.) };
+                        let y = at.point().y + extent.height * (offset * up - 0.5);
+                        let b = Bounds::new(point(x, y), extent);
+                        if fits(&b) {
+                            return Some(b);
+                        }
+                    }
+                }
+                at.point()
+            }
             Self::Below(at) | Self::Beside(at) => at.point(),
         };
         let x = (p.x - extent.width * 0.5)
@@ -1612,49 +1656,59 @@ fn label(
         color,
         ..Default::default()
     };
-    let font_size = ui_px(11.).to_pixels(window.rem_size());
-    let height = ui_px(15.).to_pixels(window.rem_size());
+    let callout = matches!(at, LabelAt::Callout(..));
+    let font_size = ui_px(if callout { 13. } else { 12. }).to_pixels(window.rem_size());
+    let height = ui_px(if callout { 28. } else { 18. }).to_pixels(window.rem_size());
+    let padding = if callout { px(10.) } else { px(4.) };
     let line = window
         .text_system()
         .shape_line(text, font_size, &[run], None);
-    let bounds = at.place(size(line.width() + px(6.), height), area, occupied)?;
-    occupied.push(bounds);
-    if !matches!(at, LabelAt::Heading(_)) {
-        window.paint_quad(fill(bounds, tint(0x0d141c, 0.93)));
+    let bounds = at.place(size(line.width() + padding * 2., height), area, occupied)?;
+    occupied.push(bounds.dilate(px(2.)));
+    if let LabelAt::Callout(at, selected) = at {
+        let (bg, ink) = if selected {
+            (ORANGE, ORANGE)
+        } else {
+            (0x071626, CYAN)
+        };
+        let x = at.point().x.clamp(bounds.left(), bounds.right());
+        let y = at.point().y.clamp(bounds.top(), bounds.bottom());
+        let mut leader = PathBuilder::stroke(px(0.9));
+        leader.move_to(at.point());
+        leader.line_to(point((x + at.point().x) * 0.5, y));
+        leader.line_to(point(x, y));
+        built(window, leader, ink, 0.66);
+        window.paint_quad(quad(
+            bounds,
+            px(6.),
+            tint(bg, 0.96),
+            px(1.),
+            tint(ink, 0.56),
+            BorderStyle::Solid,
+        ));
+    } else if matches!(at, LabelAt::Heading(_)) {
+        window.paint_quad(fill(bounds, tint(RAIL, color.a)));
+    } else {
+        window.paint_quad(quad(
+            bounds,
+            px(3.),
+            tint(RAIL, 0.95),
+            px(1.),
+            rgb(BORDER),
+            BorderStyle::Solid,
+        ));
     }
-    let origin = bounds.origin + point(px(3.), px(0.));
+    let origin = bounds.origin + point(padding, px(0.));
     let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
     Some(bounds)
 }
 
-fn paint_wire(
-    stage: Stage,
-    mesh: &Mesh,
-    window: &mut Window,
-    cx: &mut App,
-    labels: &mut Vec<Bounds<Pixels>>,
-) {
+fn paint_wire(stage: Stage, mesh: &Mesh, window: &mut Window) {
     let alpha = stage.weights[2];
     if alpha <= 0. {
         return;
     }
-    let mut grid = PathBuilder::stroke(px(1.));
     let b = stage.bounds;
-    let start = stage.center(Mode::Wire);
-    let step = 17. * stage.camera[2].zoom.sqrt();
-    let top = f32::from(b.top());
-    let left = f32::from(b.left());
-    let mut y = top + (start.1 - top).rem_euclid(step);
-    while y < f32::from(b.bottom()) {
-        let mut x = left + (start.0 - left).rem_euclid(step);
-        while x < f32::from(b.right()) {
-            grid.move_to(V3(x, y, 0.).point());
-            grid.line_to(V3(x + 1., y, 0.).point());
-            x += step;
-        }
-        y += step;
-    }
-    built(window, grid, 0x334452, alpha * 0.65);
     for lane in &mesh.lanes {
         let top = stage.wire(V3(0.01, lane.top, 0.));
         let end = stage.wire(V3(0.99, lane.bottom, 0.));
@@ -1665,20 +1719,11 @@ fn paint_wire(
         window.paint_quad(quad(
             lane_bounds,
             px(3.),
-            tint(0x111b24, alpha * 0.7),
+            tint(PANEL, alpha * 0.82),
             px(1.),
-            tint(0x415062, alpha),
+            tint(BORDER, alpha),
             BorderStyle::Solid,
         ));
-        label(
-            window,
-            cx,
-            LabelAt::Heading(top.add(V3(6., 4., 0.))),
-            lane.label.clone(),
-            tint(0xbac8d3, alpha),
-            b,
-            labels,
-        );
     }
 }
 
@@ -1697,52 +1742,49 @@ fn ordered(
 
 struct Scene<'a> {
     stage: Stage,
-    mesh: &'a Mesh,
+    mesh: &'a Rc<Mesh>,
+    style: GlobeStyle,
     node_selected: Option<usize>,
     edge_selected: Option<usize>,
     motion_time: Option<Instant>,
 }
 
 impl Scene<'_> {
-    fn paint(&self, hits: &mut Hits, terrain: &mut Terrain, window: &mut Window, cx: &mut App) {
+    fn paint(&self, hits: &mut Hits, window: &mut Window, cx: &mut App) {
         let Self {
             stage,
             mesh,
+            style,
             node_selected,
             edge_selected,
             motion_time,
         } = *self;
-        hits.clear();
+        let globe = stage.weights[1] >= 0.5;
+        let atlas = globe && style == GlobeStyle::Atlas;
+        let (observed, chosen) = match (globe, style) {
+            (true, GlobeStyle::Classic) => (0x52e3b6, 0xf5bf51),
+            (true, GlobeStyle::Atlas | GlobeStyle::Wireframe) => (CYAN, ORANGE),
+            _ => (GREEN, ACCENT),
+        };
+        hits.nodes.clear();
         hits.bounds = Some(if stage.weights[2] >= 0.5 {
             stage.bounds
         } else {
             stage.area
         });
-        let mut labels = Vec::new();
-        paint_wire(stage, mesh, window, cx, &mut labels);
-        terrain.paint(stage, Mode::Map, window);
-        terrain.paint(stage, Mode::Globe, window);
+        paint_wire(stage, mesh, window);
+        let b = stage.bounds;
+        let shelf = Bounds::new(b.origin, size(stage.area.left() - b.left(), b.size.height));
         if mesh.shelf && stage.weights[2] < 1. {
-            let b = stage.bounds;
-            let shelf = Bounds::new(b.origin, size(stage.area.left() - b.left(), b.size.height));
             let alpha = 1. - stage.weights[2];
             window.paint_quad(quad(
                 shelf,
                 px(0.),
-                tint(0x111a22, alpha * 0.92),
+                tint(RAIL, alpha * 0.92),
                 px(1.),
-                tint(0x344452, alpha),
+                tint(BORDER, alpha),
                 BorderStyle::Solid,
             ));
-            label(
-                window,
-                cx,
-                LabelAt::Heading(V3(f32::from(b.left()) + 6., f32::from(b.top()) + 7., 0.)),
-                "OFF MAP".into(),
-                tint(DIM, alpha),
-                b,
-                &mut labels,
-            );
         }
 
         let anchor = |i: usize| {
@@ -1753,65 +1795,112 @@ impl Scene<'_> {
                 points: stage.projections(geo, mesh.wire[node.wire].wire),
             }
         };
-        let mut paths = [0.85, 1.35, 2., 2.7, 2.8].map(|w| PathBuilder::stroke(px(w)));
+        if hits.routes.as_ref().is_none_or(|cached| {
+            cached.stage != stage
+                || cached.selected != edge_selected
+                || cached.atlas != atlas
+                || cached.mesh.as_ptr() != Rc::as_ptr(mesh)
+        }) {
+            hits.edges.clear();
+            let widths = if atlas {
+                [0.8, 1., 1.25, 1.5, 2.4, 4., 8.]
+            } else {
+                [0.85, 1.35, 2., 2.7, 2.8, 0., 0.]
+            };
+            let mut paths = widths.map(|w| PathBuilder::stroke(px(w)));
+            let rotation = stage.rotation();
+            for index in ordered(&mesh.edge_order, edge_selected, MAX_EDGES) {
+                let edge = &mesh.edges[index];
+                let selected = edge_selected == Some(index);
+                let route = Route {
+                    ends: [anchor(edge.a), anchor(edge.b)],
+                    returning: edge.returning,
+                };
+                let bucket = if selected {
+                    4
+                } else {
+                    match edge.traffic.bytes {
+                        0..=999 => 0,
+                        1000..=19_999 => 1,
+                        20_000..=199_999 => 2,
+                        _ => 3,
+                    }
+                };
+                let mut hit = EdgeHit {
+                    index,
+                    segments: [(None, None); SAMPLES - 1],
+                };
+                let mut prev: Option<V3> = None;
+                let mut longitude: Option<f32> = None;
+                for j in 0..SAMPLES {
+                    let (point, alpha, lon) =
+                        route.sample(stage, rotation, j as f32 / (SAMPLES - 1) as f32);
+                    let seam = stage.weights[0] > 0.
+                        && longitude
+                            .zip(lon)
+                            .is_some_and(|(a, b)| (a - b).abs() > 180.);
+                    longitude = lon;
+                    let current = (alpha > 0.28).then_some(V3(point.0, point.1, 0.));
+                    if let Some(p) = current {
+                        if let Some(q) = prev.filter(|_| !seam) {
+                            paths[bucket].line_to(p.point());
+                            if atlas {
+                                paths[5 + usize::from(selected)].line_to(p.point());
+                            }
+                            let bounds = rect(
+                                p.0.min(q.0) - 1.,
+                                p.1.min(q.1) - 1.,
+                                p.0.max(q.0) + 1.,
+                                p.1.max(q.1) + 1.,
+                            );
+                            if stage.bounds.intersects(&bounds) {
+                                hit.segments[j - 1] = (Some(q), Some(p));
+                            }
+                        } else {
+                            paths[bucket].move_to(p.point());
+                            if atlas {
+                                paths[5 + usize::from(selected)].move_to(p.point());
+                            }
+                        }
+                    }
+                    prev = current;
+                }
+
+                if !hit.segments.iter().any(|segment| segment.0.is_some()) {
+                    continue;
+                }
+                hits.edges.push(hit);
+            }
+            let mut paths: Vec<_> = paths
+                .into_iter()
+                .enumerate()
+                .take(if atlas { 7 } else { 5 })
+                .filter_map(|(i, builder)| builder.build().ok().map(|path| (i, path)))
+                .collect();
+            // Paint the two wide glow strokes behind all routes, and the chosen route last.
+            paths.sort_unstable_by_key(|(i, _)| (*i < 5, *i));
+            hits.routes = Some(Routes {
+                stage,
+                selected: edge_selected,
+                atlas,
+                mesh: Rc::downgrade(mesh),
+                paths,
+            });
+        }
+        for (i, path) in &hits.routes.as_ref().unwrap().paths {
+            let ink = if *i == 4 || *i == 6 { chosen } else { observed };
+            window.paint_path(
+                path.clone(),
+                tint(ink, [0.6, 0.7, 0.79, 0.9, 1., 0.07, 0.16][*i]),
+            );
+        }
+
         let mut arrows = [PathBuilder::fill(), PathBuilder::fill()];
         let mut pulses = Vec::new();
         let mut animating = false;
-        let rotation = stage.rotation();
-        for index in ordered(&mesh.edge_order, edge_selected, MAX_EDGES) {
-            let edge = &mesh.edges[index];
-            let selected = edge_selected == Some(index);
-            let route = Route {
-                ends: [anchor(edge.a), anchor(edge.b)],
-                returning: edge.returning,
-            };
-            let bucket = if selected {
-                4
-            } else {
-                match edge.traffic.bytes {
-                    0..=999 => 0,
-                    1000..=19_999 => 1,
-                    20_000..=199_999 => 2,
-                    _ => 3,
-                }
-            };
-            let mut hit = EdgeHit {
-                index,
-                segments: [(None, None); SAMPLES - 1],
-            };
-            let mut prev: Option<V3> = None;
-            let mut longitude: Option<f32> = None;
-            for j in 0..SAMPLES {
-                let (point, alpha, lon) =
-                    route.sample(stage, rotation, j as f32 / (SAMPLES - 1) as f32);
-                let seam = stage.weights[0] > 0.
-                    && longitude
-                        .zip(lon)
-                        .is_some_and(|(a, b)| (a - b).abs() > 180.);
-                longitude = lon;
-                let current = (alpha > 0.28).then_some(V3(point.0, point.1, 0.));
-                if let Some(p) = current {
-                    if let Some(q) = prev.filter(|_| !seam) {
-                        paths[bucket].line_to(p.point());
-                        let bounds = rect(
-                            p.0.min(q.0) - 1.,
-                            p.1.min(q.1) - 1.,
-                            p.0.max(q.0) + 1.,
-                            p.1.max(q.1) + 1.,
-                        );
-                        if stage.bounds.intersects(&bounds) {
-                            hit.segments[j - 1] = (Some(q), Some(p));
-                        }
-                    } else {
-                        paths[bucket].move_to(p.point());
-                    }
-                }
-                prev = current;
-            }
-
-            if !hit.segments.iter().any(|segment| segment.0.is_some()) {
-                continue;
-            }
+        for hit in &hits.edges {
+            let edge = &mesh.edges[hit.index];
+            let selected = edge_selected == Some(hit.index);
             let mut marker = |progress, opacity| {
                 let Some((p, d)) = hit.marker(progress) else {
                     return;
@@ -1827,7 +1916,7 @@ impl Scene<'_> {
                         ],
                     );
                 }
-                if motion_time.is_some() {
+                if motion_time.is_some() || atlas {
                     // Bloom on approach so the destination node never hides the entire glow.
                     let approach = ((progress - 0.9) * 10.).max(0.);
                     let radius = 5. + 8. * approach + 7. * (1. - opacity);
@@ -1842,28 +1931,30 @@ impl Scene<'_> {
             } else {
                 marker(0.66, 1.);
             }
-            hits.edges.push(hit);
         }
         if animating {
             window.request_animation_frame();
         }
-        for (i, path) in paths.into_iter().enumerate() {
+        for (p, selected, radius, opacity) in pulses {
+            let ink = if selected { chosen } else { observed };
+            if atlas {
+                disc(window, p, radius * 1.8, tint(ink, opacity * 0.09));
+                disc(window, p, radius * 0.6, tint(ink, opacity * 0.35));
+            }
+            disc(window, p, radius, tint(ink, opacity * 0.24));
+        }
+        for (i, path) in arrows.into_iter().enumerate() {
             built(
                 window,
                 path,
-                if i == 4 { GOLD } else { MINT },
-                [0.42, 0.52, 0.67, 0.78, 0.97][i],
-            );
-        }
-        for (i, path) in arrows.into_iter().enumerate() {
-            built(window, path, if i == 1 { GOLD } else { MINT }, 0.9);
-        }
-        for (p, selected, radius, opacity) in pulses {
-            disc(
-                window,
-                p,
-                radius,
-                tint(if selected { GOLD } else { MINT }, opacity * 0.24),
+                if atlas {
+                    0xf2fcff
+                } else if i == 1 {
+                    chosen
+                } else {
+                    observed
+                },
+                0.98,
             );
         }
 
@@ -1871,7 +1962,20 @@ impl Scene<'_> {
             node_selected == Some(i)
                 || edge_selected.is_some_and(|j| mesh.edges[j].a == i || mesh.edges[j].b == i)
         };
-        for i in ordered(&mesh.node_order, node_selected, MAX_NODES) {
+        let endpoints = edge_selected.map(|e| (mesh.edges[e].a, mesh.edges[e].b));
+        let highlighted_nodes = node_selected
+            .into_iter()
+            .chain(endpoints.map(|(a, _)| a))
+            .chain(endpoints.and_then(|(a, b)| (a != b).then_some(b)));
+        let selected_count = highlighted_nodes.clone().count();
+        for i in mesh
+            .node_order
+            .iter()
+            .copied()
+            .filter(|&i| !highlighted(i))
+            .take(MAX_NODES - selected_count)
+            .chain(highlighted_nodes)
+        {
             let node = &mesh.nodes[i];
             let a = anchor(i);
             let (p, opacity) = stage.blend(a.points, a.points[1].2 >= 0.);
@@ -1881,7 +1985,7 @@ impl Scene<'_> {
                 continue;
             }
             let selected = highlighted(i);
-            let accent = if selected { GOLD } else { MINT };
+            let accent = if selected { chosen } else { observed };
             let radius = if selected {
                 7.
             } else if node.count > 1 {
@@ -1894,7 +1998,7 @@ impl Scene<'_> {
                 window.paint_quad(quad(
                     shape,
                     px(2.),
-                    tint(0x0d141c, opacity),
+                    tint(RAIL, opacity),
                     px(1.),
                     tint(accent, opacity),
                     BorderStyle::Solid,
@@ -1902,11 +2006,30 @@ impl Scene<'_> {
                 for x in [-6., 0., 6.] {
                     disc(window, p.add(V3(x, 0., 0.)), 1.5, tint(accent, opacity));
                 }
+            } else if atlas {
+                let ring = if selected { 16. } else { radius + 3. };
+                for (r, alpha) in [(ring + 7., 0.07), (ring + 2., 0.13), (radius + 2., 0.24)] {
+                    disc(window, p, r, tint(accent, opacity * alpha));
+                }
+                window.paint_quad(quad(
+                    rect(p.0 - ring, p.1 - ring, p.0 + ring, p.1 + ring),
+                    px(ring),
+                    transparent_black(),
+                    px(1.),
+                    tint(accent, opacity * 0.7),
+                    BorderStyle::Solid,
+                ));
+                disc(window, p, radius, tint(accent, opacity));
+                if node.pinned {
+                    disc(window, p, 1.8, tint(BG, opacity));
+                }
             } else {
-                disc(window, p, radius + 3., tint(accent, opacity * 0.19));
+                if !globe || style != GlobeStyle::Minimal {
+                    disc(window, p, radius + 3., tint(accent, opacity * 0.19));
+                }
                 disc(window, p, radius, tint(accent, opacity));
                 if node.count > 1 || node.pinned {
-                    disc(window, p, radius - 2., tint(0x122332, opacity));
+                    disc(window, p, radius - 2., tint(RAIL, opacity));
                 }
             }
             hits.nodes.push(NodeHit {
@@ -1917,8 +2040,44 @@ impl Scene<'_> {
             });
         }
 
-        // Reserve space for the selection first without changing marker hit order.
-        let limit = labels.len() + 32;
+        // Lane headings and endpoint labels must both avoid the rendered devices.
+        let mut labels = Vec::with_capacity(hits.nodes.len() + 32);
+        labels.extend(hits.nodes.iter().map(|hit| {
+            let V3(x, y, _) = hit.at;
+            if stage.weights[2] > 0.7 {
+                return rect(x - 14., y - 9., x + 14., y + 9.);
+            }
+            let r = if highlighted(hit.index) { 9. } else { 6. };
+            rect(x - r, y - r, x + r, y + r)
+        }));
+        if stage.weights[2] > 0. {
+            for lane in &mesh.lanes {
+                let top = stage.wire(V3(0.01, lane.top, 0.));
+                let bottom = stage.wire(V3(0.99, lane.bottom, 0.));
+                let area = rect(top.0, top.1, bottom.0, bottom.1).intersect(&stage.bounds);
+                label(
+                    window,
+                    cx,
+                    LabelAt::Heading(top.add(V3(6., 4., 0.))),
+                    lane.label.clone(),
+                    tint(DIM, stage.weights[2]),
+                    area,
+                    &mut labels,
+                );
+            }
+        }
+        if mesh.shelf && stage.weights[2] < 1. {
+            label(
+                window,
+                cx,
+                LabelAt::Heading(V3(f32::from(b.left()) + 6., f32::from(b.top()) + 7., 0.)),
+                "OFF MAP".into(),
+                tint(DIM, 1. - stage.weights[2]),
+                shelf,
+                &mut labels,
+            );
+        }
+        let limit = labels.len() + if atlas { 12 } else { 32 };
         for selected in [true, false] {
             for hit in &mut hits.nodes {
                 if highlighted(hit.index) != selected {
@@ -1936,16 +2095,36 @@ impl Scene<'_> {
                 };
                 let at = if wire || matches!(place.location, Some(Place::Shelf(_))) {
                     LabelAt::Below(hit.at)
+                } else if atlas {
+                    LabelAt::Callout(hit.at, selected)
                 } else {
                     LabelAt::Beside(hit.at)
+                };
+                let callout = matches!(at, LabelAt::Callout(..));
+                let text = if callout {
+                    place
+                        .label
+                        .split_once(" · ")
+                        .map_or_else(|| place.label.clone(), |(name, _)| SharedString::from(name))
+                } else {
+                    place.label.clone()
                 };
                 hit.label = label(
                     window,
                     cx,
                     at,
-                    place.label.clone(),
-                    tint(if selected { GOLD } else { 0xdce7ef }, hit.opacity),
-                    stage.bounds,
+                    text,
+                    tint(
+                        if !selected {
+                            TEXT
+                        } else if callout {
+                            BG
+                        } else {
+                            chosen
+                        },
+                        hit.opacity,
+                    ),
+                    if callout { stage.area } else { stage.bounds },
                     &mut labels,
                 );
             }
@@ -2010,6 +2189,39 @@ impl Geo {
         self.mesh_key = None;
     }
 
+    fn fit(&mut self, mode: Mode) {
+        let mut fit = Camera::default();
+        if mode == Mode::Globe && self.graph.has_location {
+            let mesh = &self.mesh;
+            let (node_selected, edge_selected) = self.highlighted(mesh);
+            let location = |i: usize| match mesh.geo[mesh.nodes[i].geo].location {
+                Some(Place::Located(c, _)) => Some(c),
+                _ => None,
+            };
+            let center = edge_selected
+                .and_then(|i| {
+                    let edge = &mesh.edges[i];
+                    match (location(edge.a), location(edge.b)) {
+                        (Some(a), Some(b)) => Some(Coord::from_sphere(great_circle(
+                            a.sphere(),
+                            b.sphere(),
+                            0.5,
+                        ))),
+                        (a, b) => a.or(b),
+                    }
+                })
+                .or_else(|| node_selected.and_then(location))
+                .or_else(|| mesh.node_order.iter().copied().find_map(location));
+            if let Some(c) = center {
+                fit.yaw = c.lon.to_radians();
+                fit.pitch = c.lat.to_radians().clamp(-1.55, 1.55);
+                self.framed = true;
+            }
+        }
+        self.inertia = None;
+        self.camera[mode as usize] = fit;
+    }
+
     fn zoom(&mut self, mode: Mode, factor: f32, at: Option<Point<Pixels>>) {
         let camera = &mut self.camera[mode as usize];
         let previous = camera.zoom;
@@ -2029,15 +2241,20 @@ impl Geo {
 
     fn pan_or_rotate(&mut self, mode: Mode, dx: f32, dy: f32, shift: bool) {
         let camera = &mut self.camera[mode as usize];
+        let zoom = camera.zoom.max(1.);
+        let sensitivity = 1. / zoom.sqrt();
         if mode == Mode::Globe && !shift {
-            camera.yaw = (camera.yaw - dx * 0.009).rem_euclid(TAU);
-            camera.pitch = (camera.pitch + dy * 0.009).clamp(-1.55, 1.55);
+            // The same angle covers more screen pixels as the globe grows.
+            let radians = 0.009 * sensitivity / zoom;
+            camera.yaw = (camera.yaw - dx * radians).rem_euclid(TAU);
+            camera.pitch = (camera.pitch + dy * radians).clamp(-1.55, 1.55);
         } else {
-            camera.pan = camera.pan.add(V3(dx, dy, 0.));
+            camera.pan = camera.pan.add(V3(dx, dy, 0.).scale(sensitivity));
         }
     }
 
     fn choose(&mut self, hit: Hit) -> u64 {
+        self.session_page = None;
         let frame = match hit {
             Hit::Node(i) => {
                 let node = &self.mesh.nodes[i];
@@ -2106,7 +2323,7 @@ impl AppView {
     fn geo_regions(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let row = ui_px(22.).to_pixels(window.rem_size());
         let count = self.geo.regions.len();
-        let rows = (f32::from(window.viewport_size().height) * 0.16 / f32::from(row))
+        let rows = (f32::from(window.viewport_size().height) * 0.11 / f32::from(row))
             .floor()
             .clamp(1., count.min(5) as f32);
         let list = &self.geo.regions_scroll;
@@ -2118,13 +2335,13 @@ impl AppView {
             .tab_index(0)
             .aria_label("Top regions by endpoint bytes")
             .aria_description("Use the arrow keys, Page Up, Page Down, Home or End to scroll.")
-            .focus_visible(|s| s.border_color(rgb(MINT)))
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
             .flex()
             .flex_shrink_0()
             .h(row * rows + px(1.))
             .px_3()
             .border_b_1()
-            .border_color(rgb(0x29313a))
+            .border_color(rgb(BORDER))
             .text_xs()
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
                 let y = scroll.offset().y;
@@ -2169,9 +2386,12 @@ impl AppView {
                                                 .flex_none()
                                                 .w(ui_px(64.))
                                                 .h(px(4.))
-                                                .bg(rgb(0x29313a))
+                                                .bg(rgb(CONTROL))
                                                 .child(
-                                                    div().h_full().w(relative(share)).bg(rgb(MINT)),
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(share))
+                                                        .bg(rgb(ACCENT)),
                                                 ),
                                         )
                                     })
@@ -2200,8 +2420,9 @@ impl AppView {
             _ => Mode::Map,
         };
         let now = Instant::now();
-        let motion = self.motion && !cx.reduce_motion();
+        let motion = self.motion && !cx.reduce_motion() && window.is_visible();
         if self.geo.picked_frame != self.selected {
+            self.geo.session_page = None;
             self.geo.selected = self.current().and_then(hosts).map(|hosts| Selection::Edge {
                 hosts,
                 from_packet: true,
@@ -2232,13 +2453,46 @@ impl AppView {
         let weights = geo.weights(mode, motion, now);
         let mesh = geo.mesh(weights, mode, grouped);
         let (node_selected, edge_selected) = geo.highlighted(&mesh);
+        // Frame the observed pair on first entry; later snapshots never turn the globe.
+        if mode == Mode::Globe && !geo.framed && geo.graph.has_location {
+            if geo.camera[1] == Camera::default() {
+                geo.fit(mode);
+            }
+            geo.framed = true;
+        }
         let motion_time = motion.then_some(now);
         if geo.transition.is_some() {
             window.request_animation_frame();
         }
         let camera = geo.camera;
         let hits = geo.hits.clone();
-        let terrain = geo.terrain.clone();
+        let style = if weights[1] > 0. {
+            self.layout.globe_style
+        } else {
+            GlobeStyle::Minimal
+        };
+        let projection = Projection {
+            camera,
+            weights,
+            style,
+            shelf: mesh.shelf,
+        };
+        if geo
+            .ground
+            .as_ref()
+            .is_none_or(|ground| ground.read(cx).projection != projection)
+        {
+            geo.ground = Some(cx.new(|_| Ground {
+                projection,
+                terrain: geo.terrain.clone(),
+            }));
+        }
+        let ground = geo
+            .ground
+            .as_ref()
+            .unwrap()
+            .clone()
+            .cached(StyleRefinement::default().size_full());
         let scene = mesh.clone();
         let handle = geo
             .focus
@@ -2251,6 +2505,7 @@ impl AppView {
             .aria_label(format!("{title} traffic visualization"))
             .aria_description("Arrow keys pan or rotate. Plus and minus zoom. N cycles devices, E cycles links. Shift reverses direction. Enter expands a group or opens the selected session.")
             .relative().flex().flex_1().min_h_0().min_w_0().overflow_hidden()
+            .child(ground)
             .child(canvas(|_, _, _| (), move |bounds, (), window, cx| {
                 let mut hits = hits.borrow_mut();
                 if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
@@ -2258,9 +2513,9 @@ impl AppView {
                     return;
                 }
                 let stage = Stage::new(bounds, camera, weights, scene.shelf);
-                Scene { stage, mesh: &scene, node_selected, edge_selected, motion_time }
-                    .paint(&mut hits, &mut terrain.borrow_mut(), window, cx);
-            }).w_full().h_full())
+                Scene { stage, mesh: &scene, style, node_selected, edge_selected, motion_time }
+                    .paint(&mut hits, window, cx);
+            }).absolute().top_0().left_0().size_full())
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 focus_on_down.focus(window, cx);
                  let geo=&mut this.geo;
@@ -2347,7 +2602,7 @@ impl AppView {
                     "right" => this.geo.pan_or_rotate(mode, -30., 0., event.keystroke.modifiers.shift),
                     "+" | "=" => this.geo.zoom(mode, 1.22, None),
                     "-" => this.geo.zoom(mode, 1. / 1.22, None),
-                    "0" => this.geo.camera[mode as usize] = Camera::default(),
+                    "0" => this.geo.fit(mode),
                     "escape" => {
                         this.geo.selected = None;
                         this.geo.picked_frame = None;
@@ -2371,28 +2626,42 @@ impl AppView {
 
         let has_regions = mode == Mode::Globe && !self.geo.regions.is_empty();
         let show_regions = has_regions && self.geo.show_regions;
+        let compact = window.viewport_size().width < ui_px(960.).to_pixels(window.rem_size())
+            || window.viewport_size().height < ui_px(580.).to_pixels(window.rem_size());
         let toolbar = div()
+            .id("geo-tools")
+            .overflow_x_scroll()
             .flex()
-            .flex_wrap()
-            .flex_shrink_0()
+            .flex_none()
             .items_center()
             .gap_2()
             .px_3()
-            .py_2()
+            .py_1()
             .border_b_1()
-            .border_color(rgb(0x29313a))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(DIM))
-                    .child(format!(
-                        "{} endpoints · {} links",
-                        self.geo.graph.hosts.len(),
-                        mesh.edges.len()
-                    )),
-            )
+            .border_color(rgb(BORDER))
+            .when(!compact, |bar| {
+                bar.child(
+                    crate::theme::heading(if mode == Mode::Globe {
+                        "Traffic atlas"
+                    } else {
+                        title
+                    })
+                    .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(format!(
+                            "{} endpoints · {} links",
+                            self.geo.graph.hosts.len(),
+                            mesh.edges.len()
+                        )),
+                )
+            })
             .when(self.geo.readers.1.is_some() && mode != Mode::Wire, |bar| {
                 bar.child(
                     button(
@@ -2432,9 +2701,9 @@ impl AppView {
             )
             .when(has_regions, |bar| {
                 let text = if show_regions {
-                    "Hide regions"
+                    if compact { "Hide top" } else { "Hide regions" }
                 } else {
-                    "Top regions"
+                    if compact { "Top" } else { "Top regions" }
                 };
                 bar.child(
                     button("geo-regions", text, show_regions)
@@ -2454,7 +2723,7 @@ impl AppView {
                     .flex_shrink_0()
                     .child(button("geo-fit", "Fit", false).on_click(cx.listener(
                         move |this, _, _, cx| {
-                            this.geo.camera[mode as usize] = Camera::default();
+                            this.geo.fit(mode);
                             cx.notify();
                         },
                     )))
@@ -2478,15 +2747,17 @@ impl AppView {
             );
 
         let selection = div()
+            .id("geo-selection")
+            .overflow_x_scroll()
             .flex()
-            .flex_shrink_0()
+            .flex_none()
             .items_center()
             .gap_2()
             .min_w_0()
             .px_3()
-            .py_2()
+            .py_1()
             .border_t_1()
-            .border_color(rgb(0x29313a));
+            .border_color(rgb(BORDER));
         let selection = if let Some(i) = node_selected
             && let Some(Selection::Node(host)) = &self.geo.selected
         {
@@ -2509,17 +2780,10 @@ impl AppView {
             let mut row = selection
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(GOLD))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(rgb(ACCENT))
                         .child(name.clone()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(DIM))
-                        .child(details),
                 )
                 .child(div().flex_1());
             if let Some((_, expanded)) = self.geo.selected_group(mode, grouped) {
@@ -2527,9 +2791,13 @@ impl AppView {
                     button(
                         "geo-expand",
                         if expanded {
-                            "Collapse group"
+                            if compact {
+                                "Collapse"
+                            } else {
+                                "Collapse group"
+                            }
                         } else {
-                            "Expand group"
+                            if compact { "Expand" } else { "Expand group" }
                         },
                         expanded,
                     )
@@ -2556,13 +2824,29 @@ impl AppView {
                         cx.notify();
                     })),
                 );
-                row = row.child(button("geo-host", "Show host packets", false).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                row = row.child(
+                    button(
+                        "geo-host",
+                        if compact {
+                            "Packets"
+                        } else {
+                            "Show host packets"
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.focus_in(Scope::Host(host.ip), View::Packets, cx);
-                    }),
-                ));
+                    })),
+                );
             }
-            row
+            row.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(details),
+            )
         } else if let Some(i) = edge_selected {
             let edge = &mesh.edges[i];
             let caption = |index: usize| {
@@ -2577,24 +2861,21 @@ impl AppView {
             selection
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(GOLD))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(rgb(ACCENT))
                         .child(format!("{} → {}", caption(edge.a), caption(edge.b))),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(DIM))
-                        .child(edge.traffic.label()),
                 )
                 .child(div().flex_1())
                 .child(
                     button(
                         "geo-session",
                         if example {
-                            "Open example session"
+                            if compact {
+                                "Example session"
+                            } else {
+                                "Open example session"
+                            }
                         } else {
                             "Open session"
                         },
@@ -2604,8 +2885,16 @@ impl AppView {
                         this.geo_open_selection(mode, grouped, cx);
                     })),
                 )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(edge.traffic.label()),
+                )
         } else {
-            selection.child(div().text_color(rgb(DIM)).child(if mode == Mode::Globe {
+            selection.child(div().flex_none().whitespace_nowrap().text_xs().text_color(rgb(DIM)).child(if mode == Mode::Globe {
                 "Drag to rotate · Shift-drag to pan · Scroll to zoom · Select a node or traffic link"
             } else {
                 "Drag to pan · Scroll to zoom · Select a node or traffic link"
@@ -2619,7 +2908,7 @@ impl AppView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(rgb(0x090f16))
+            .bg(rgb(BG))
             .child(surface);
         if mesh.nodes.is_empty() {
             graph_area = graph_area.child(
@@ -2629,8 +2918,8 @@ impl AppView {
                     .top_3()
                     .p_2()
                     .border_1()
-                    .border_color(rgb(0x29313a))
-                    .bg(rgb(0x10151b))
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
                     .child("No IP endpoints in the current packet window"),
             );
         }
@@ -2653,8 +2942,8 @@ impl AppView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(rgb(0x10151b))
-            .text_color(rgb(0xe6edf3))
+            .bg(rgb(PANEL))
+            .text_color(rgb(TEXT))
             .text_sm()
             .child(toolbar)
             .when(show_regions, |area| {
@@ -2664,15 +2953,17 @@ impl AppView {
             .child(selection)
             .child(
                 div()
+                    .id("geo-attribution")
+                    .overflow_x_scroll()
                     .flex()
-                    .flex_shrink_0()
-                    .flex_wrap()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .gap_x_3()
                     .px_3()
                     .pb_1()
                     .text_xs()
                     .text_color(rgb(DIM))
-                    .child(note)
+                    .child(div().flex_none().child(note))
                     .when(hidden_nodes > 0 || hidden_edges > 0, |row| {
                         row.child(format!(
                             "{hidden_nodes} nodes / {hidden_edges} links omitted from drawing"
@@ -2803,6 +3094,15 @@ mod tests {
         assert!(!first.intersects(&second));
         assert!(second.left() >= area.left() && second.right() <= area.right());
         assert!(at.place(size, area, &[area]).is_none());
+        let title = LabelAt::Heading(V3(6., 4., 0.));
+        let device = rect(55., 6., 83., 24.);
+        let moved = title.place(size, area, &[device]).unwrap();
+        assert!(moved.left() > device.right());
+        assert!(
+            title
+                .place(size, rect(0., 0., 166., 68.), &[device])
+                .is_none()
+        );
         assert!(
             LabelAt::Below(V3(10., 62., 0.))
                 .place(size, area, &[])
@@ -2810,6 +3110,35 @@ mod tests {
                 .bottom()
                 < px(62.)
         );
+    }
+
+    #[test]
+    fn fitted_globe_keeps_polar_routes_inside_the_canvas() {
+        let camera = Camera {
+            yaw: 0.,
+            pitch: 0.,
+            ..Default::default()
+        };
+        let stage = Stage::new(
+            rect(0., 0., 800., 400.),
+            [camera; 3],
+            Mode::Globe.weight(),
+            false,
+        );
+        let ends = [0., 180.].map(|lon| {
+            let geo = Place::Located(Coord { lon, lat: 35. }, V3::ZERO);
+            Anchor {
+                geo,
+                points: stage.projections(geo, V3::ZERO),
+            }
+        });
+        for returning in [false, true] {
+            let arc = Route { ends, returning };
+            for i in 0..=40 {
+                let (point, _, _) = arc.sample(stage, stage.rotation(), i as f32 / 40.);
+                assert!(stage.area.contains(&point.point()), "{i}: {point:?}");
+            }
+        }
     }
 
     #[test]
@@ -2958,6 +3287,70 @@ mod tests {
     }
 
     #[test]
+    fn fit_centers_a_dateline_pair_and_back_restores_camera_and_selection() {
+        let mut packet = Packet::default();
+        let mut geo = Geo::default();
+        let [a, b] = [IpAddr::from([8, 8, 8, 8]), IpAddr::from([1, 1, 1, 1])];
+        packet.parsed.src = Some(a);
+        packet.parsed.dst = Some(b);
+        for (ip, lon) in [(a, 170.), (b, -175.)] {
+            geo.locations.insert(
+                ip,
+                Location {
+                    coord: Some(Coord { lat: 0., lon }),
+                    ..Default::default()
+                },
+            );
+        }
+        geo.rebuild(1, &[Arc::new(packet)], &[0], Instant::now());
+        let mode = Mode::Globe;
+        let mesh = geo.mesh(mode.weight(), mode, false);
+        geo.choose(Hit::Edge(0));
+        geo.fit(mode);
+        assert!((geo.camera[1].yaw.to_degrees() - 177.5).abs() < 0.01);
+        geo.zoom(mode, 1.34, None);
+        let state = geo.bookmark();
+        geo.pan_or_rotate(mode, 125., 100., false);
+        geo.selected = None;
+        geo.restore(state);
+        assert_eq!(geo.highlighted(&mesh), (None, Some(0)));
+        assert_eq!(geo.camera[1].zoom, 1.34);
+        assert!((geo.camera[1].yaw.to_degrees() - 177.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn zoom_progressively_reduces_screen_motion_for_the_same_drag() {
+        for (mode, shift) in [
+            (Mode::Map, false),
+            (Mode::Wire, false),
+            (Mode::Globe, true),
+            (Mode::Globe, false),
+        ] {
+            let mut geo = Geo::default();
+            let position = |geo: &Geo| {
+                let stage = Stage::new(rect(0., 0., 800., 400.), geo.camera, mode.weight(), false);
+                let origin = Place::Located(Coord { lon: 0., lat: 0. }, V3::ZERO);
+                stage.projections(origin, V3(0.5, 0.5, 0.))[mode as usize]
+            };
+            let mut previous = f32::INFINITY;
+            for zoom in [1., 1.22, 2., 4., 8., 12.] {
+                geo.fit(mode);
+                geo.zoom(mode, zoom, None);
+                let start = position(&geo);
+                geo.pan_or_rotate(mode, 12., -9., shift);
+                let end = position(&geo);
+                let distance = start.distance(end);
+                assert!(end.0 > start.0 && end.1 < start.1);
+                assert!(distance < previous, "{mode:?} shift={shift} zoom={zoom}");
+                previous = distance;
+            }
+            geo.fit(mode);
+            geo.pan_or_rotate(mode, 12., -9., true);
+            assert_eq!(geo.camera[mode as usize].pan, V3(12., -9., 0.));
+        }
+    }
+
+    #[test]
     fn zoom_separates_cities_then_individual_hosts() {
         let mut geo = Geo::default();
         let ips = [
@@ -2990,6 +3383,9 @@ mod tests {
             let mesh = geo.mesh(mode.weight(), mode, grouped);
             assert_eq!(mesh.nodes.len(), expected);
             assert_eq!(mesh.edges.iter().map(|e| e.traffic.packets).sum::<u64>(), 2);
+            if expected == 1 {
+                assert_eq!(mesh.nodes[0].traffic.packets, 2);
+            }
         }
     }
 

@@ -1,4 +1,13 @@
-use crate::{AppView, Scope, View, button, ui_px};
+use crate::{
+    AppView, Scope, View, button,
+    chrome::hint,
+    state::clock,
+    theme::{
+        ACCENT, AMBER, BG, BLUE, BORDER, DIM, GREEN, HOVER, MONO, PANEL, PURPLE, RAIL, SELECTED,
+        TEXT,
+    },
+    ui_px,
+};
 use crossterm::event::KeyCode;
 use gpui::*;
 use pktbite::{
@@ -10,15 +19,6 @@ use ratatui::{Terminal, backend::TestBackend, style::Color};
 use std::ops::Range;
 use std::sync::Arc;
 
-const BG: u32 = 0x090d11;
-const PANEL: u32 = 0x10151b;
-const STRIPE: u32 = 0x151b22;
-const LINE: u32 = 0x29313a;
-const TEXT: u32 = 0xe6edf3;
-const DIM: u32 = 0x8b949e;
-const MINT: u32 = 0x52e3b6;
-const GOLD: u32 = 0xf5bf51;
-const PICKED: u32 = 0x47381d;
 const BYTE_COUNT: usize = 16;
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -186,9 +186,9 @@ impl Following {
                         text.push_str(cell.symbol());
                     }
                     let color = match row[0].fg {
-                        Color::LightCyan => MINT,
-                        Color::LightMagenta => 0xb5a5f2,
-                        Color::Yellow => GOLD,
+                        Color::LightCyan => BLUE,
+                        Color::LightMagenta => PURPLE,
+                        Color::Yellow => AMBER,
                         Color::DarkGray => DIM,
                         _ => TEXT,
                     };
@@ -201,7 +201,7 @@ impl Following {
         div()
             .flex()
             .flex_col()
-            .font_family("monospace")
+            .font_family(MONO)
             .text_xs()
             .children(self.rows.iter().map(|(text, color)| {
                 div()
@@ -316,7 +316,7 @@ impl AppView {
                         table_row(Some(packet), index, selected)
                             .id(("packet-row", id))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(if selected { PICKED } else { LINE })))
+                            .hover(|s| s.bg(rgb(if selected { SELECTED } else { HOVER })))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if let Some(focus) = &this.inspector.packet_focus {
                                     window.focus(focus, cx);
@@ -346,7 +346,7 @@ impl AppView {
             .min_w_0()
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
-            .font_family("monospace")
+            .font_family(MONO)
             .text_xs()
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.modifiers.modified() {
@@ -367,7 +367,7 @@ impl AppView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .min_w(ui_px(640.))
+                    .min_w(ui_px(768.))
                     .child(table_row(None, 0, false))
                     .child(if count == 0 {
                         empty("No packets match the current view").into_any_element()
@@ -419,12 +419,10 @@ impl AppView {
             ("down", "Next ›"),
             ("end", "Last »"),
         ];
-        let mut controls = bar("Packet inspector")
-            .flex_wrap()
-            .children(nav.map(|(key, label)| {
-                button(key, label, false)
-                    .on_click(cx.listener(move |this, _, _, cx| this.packet_step(key, cx)))
-            }));
+        let mut controls = bar("Packet inspector").children(nav.map(|(key, label)| {
+            button(key, label, false)
+                .on_click(cx.listener(move |this, _, _, cx| this.packet_step(key, cx)))
+        }));
         if let Some(packet) = self.current().filter(|p| supports_follow(p)) {
             let id = packet.frame.id;
             controls = controls
@@ -439,7 +437,7 @@ impl AppView {
                     button(
                         "follow-stream",
                         format!("Follow {} stream", packet.parsed.protocol),
-                        false,
+                        true,
                     )
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.start_follow(id, window, cx)),
@@ -451,7 +449,7 @@ impl AppView {
         let mut panes = div()
             .flex()
             .flex_1()
-            .min_h(ui_px(78.))
+            .min_h(ui_px(158.))
             .min_w_0()
             .overflow_hidden();
         if expanded != Some(Pane::Bytes) {
@@ -477,9 +475,9 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .h(relative(0.38))
-                    .min_h(px(83.))
+                    .min_h(ui_px(105.))
                     .border_b_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(BORDER))
                     .child(list),
             )
             .child(panes)
@@ -518,7 +516,7 @@ impl AppView {
             out.w(relative(0.43))
                 .flex_shrink_0()
                 .border_r_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(BORDER))
         };
         if let Some(detail) = &self.inspector.detail {
             out = out.child(
@@ -599,7 +597,7 @@ impl AppView {
                 div()
                     .text_color(rgb(DIM))
                     .text_size(ui_px(11.))
-                    .truncate()
+                    .whitespace_nowrap()
                     .child(format!(
                         "{:04x}–{:04x} · {} B",
                         span.start,
@@ -720,13 +718,13 @@ impl AppView {
             .stream_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        let mut header = bar("Follow transport stream").flex_wrap().child(
+        let mut header = bar("Follow transport stream").child(
             button("stream-close", "‹ Back to packet", false)
                 .on_click(cx.listener(|this, _, window, cx| this.close_follow(window, cx))),
         );
         let body = match self.inspector.follow.as_mut() {
             Some(Follow::Loading(_)) => empty("Reconstructing the session…"),
-            Some(Follow::Error(error)) => empty(error.clone()).text_color(rgb(GOLD)),
+            Some(Follow::Error(error)) => empty(error.clone()).text_color(rgb(AMBER)),
             Some(Follow::Ready(follow)) => {
                 for (i, (label, key)) in [("Both", '0'), ("A → B", '1'), ("B → A", '2')]
                     .into_iter()
@@ -775,7 +773,7 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -808,7 +806,7 @@ impl AppView {
                 div()
                     .id("stream-content")
                     .flex_1()
-                    .min_h_0()
+                    .min_h(ui_px(96.))
                     .min_w_0()
                     .overflow_scroll()
                     .p_3()
@@ -842,21 +840,20 @@ fn supports_follow(packet: &Packet) -> bool {
 fn bar(title: &'static str) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .px_3()
-        .py(ui_px(2.5))
-        .min_h(ui_px(34.))
-        .flex_shrink_0()
+        .py_2()
+        .flex_none()
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(BORDER))
         .bg(rgb(PANEL))
         .child(
             div()
                 .flex_auto()
-                .min_w_0()
-                .truncate()
-                .text_size(ui_px(13.))
+                .whitespace_nowrap()
+                .text_size(ui_px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -903,21 +900,21 @@ fn table_row(packet: Option<&Packet>, index: usize, selected: bool) -> Div {
         .flex()
         .w_full()
         .items_center()
-        .h(ui_px(if packet.is_some() { 22. } else { 27. }))
+        .h(ui_px(if packet.is_some() { 25. } else { 31. }))
         .flex_shrink_0()
         .px_2()
         .border_l_2()
         .overflow_hidden()
-        .border_color(rgb(if selected { GOLD } else { BG }))
-        .text_color(rgb(if selected { GOLD } else { TEXT }))
+        .border_color(rgb(if selected { ACCENT } else { BG }))
+        .text_color(rgb(if packet.is_none() { DIM } else { TEXT }))
         .bg(rgb(if selected {
-            PICKED
+            SELECTED
         } else if packet.is_none() {
             PANEL
         } else if index % 2 == 0 {
             BG
         } else {
-            STRIPE
+            RAIL
         }));
     let column = |value: SharedString, width| {
         div()
@@ -927,18 +924,22 @@ fn table_row(packet: Option<&Packet>, index: usize, selected: bool) -> Div {
             .truncate()
             .child(value)
     };
-    let address = |value: SharedString| {
+    let address = |id: &'static str, value: SharedString| {
         div()
-            .flex_basis(ui_px(168.))
+            .id(id)
+            .tooltip(hint(value.clone()))
+            .flex_basis(ui_px(196.))
             .flex_grow(1.)
             .flex_shrink(1.)
-            .min_w(ui_px(86.))
+            .min_w(ui_px(130.))
             .pr_2()
             .truncate()
             .child(value)
     };
     let info = |value: SharedString| {
         div()
+            .id("packet-info")
+            .tooltip(hint(value.clone()))
             .flex_basis(ui_px(360.))
             .flex_grow(3.)
             .flex_shrink(1.)
@@ -949,18 +950,25 @@ fn table_row(packet: Option<&Packet>, index: usize, selected: bool) -> Div {
     match packet {
         Some(p) => row
             .child(column(p.frame.id.to_string().into(), 70.))
-            .child(column(time(p.frame.timestamp()), 110.))
+            .child(column(
+                p.frame
+                    .timestamp()
+                    .map_or("—".into(), |ns| clock(ns).into()),
+                110.,
+            ))
             .child(address(
+                "source",
                 p.parsed.src.map_or("—".into(), |ip| ip.to_string().into()),
             ))
             .child(address(
+                "destination",
                 p.parsed.dst.map_or("—".into(), |ip| ip.to_string().into()),
             ))
             .child(
                 column(p.parsed.label().into(), 95.).text_color(rgb(if selected {
-                    GOLD
+                    AMBER
                 } else {
-                    MINT
+                    GREEN
                 })),
             )
             .child(column(p.frame.original_len.to_string().into(), 68.))
@@ -968,30 +976,15 @@ fn table_row(packet: Option<&Packet>, index: usize, selected: bool) -> Div {
         None => row
             .font_weight(FontWeight::SEMIBOLD)
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(BORDER))
             .child(column("No.".into(), 70.))
             .child(column("Time (UTC)".into(), 110.))
-            .child(address("Source".into()))
-            .child(address("Destination".into()))
+            .child(address("source", "Source".into()))
+            .child(address("destination", "Destination".into()))
             .child(column("Protocol".into(), 95.))
             .child(column("Length".into(), 68.))
             .child(info("Info".into())),
     }
-}
-
-fn time(timestamp: Option<u64>) -> SharedString {
-    let Some(ns) = timestamp else {
-        return "—".into();
-    };
-    let s = ns / 1_000_000_000;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        s / 3600 % 24,
-        s / 60 % 60,
-        s % 60,
-        ns / 1_000_000 % 1000
-    )
-    .into()
 }
 
 fn field_row(
@@ -1007,15 +1000,15 @@ fn field_row(
         .flex()
         .items_center()
         .w_full()
-        .h(ui_px(21.))
+        .h(ui_px(23.))
         .px_2()
-        .font_family("monospace")
+        .font_family(MONO)
         .text_xs()
         .cursor_pointer()
         .overflow_hidden()
-        .text_color(rgb(if selected { GOLD } else { TEXT }))
-        .bg(rgb(if selected { PICKED } else { BG }))
-        .hover(|s| s.bg(rgb(if selected { PICKED } else { STRIPE })))
+        .text_color(rgb(if selected { AMBER } else { TEXT }))
+        .bg(rgb(if selected { SELECTED } else { BG }))
+        .hover(|s| s.bg(rgb(if selected { SELECTED } else { HOVER })))
         .on_click(cx.listener(move |this, _, window, cx| {
             if let Some(focus) = &this.inspector.field_focus {
                 window.focus(focus, cx);
@@ -1025,7 +1018,11 @@ fn field_row(
         }));
     if let Some(j) = field {
         let field = &layer.fields[j];
+        let value = SharedString::from(field.value.clone());
+        let name = field.name;
+        let full = value.clone();
         out = out
+            .tooltip(move |window, cx| hint(format!("{name}: {full}"))(window, cx))
             .child(
                 div()
                     .w(px(12.))
@@ -1034,16 +1031,22 @@ fn field_row(
                     .ml_2()
                     .mr_2()
                     .border_l_1()
-                    .border_color(rgb(LINE)),
+                    .border_color(rgb(BORDER)),
             )
-            .child(div().flex_shrink_0().child(field.name))
+            .child(
+                div()
+                    .max_w(relative(0.42))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(name),
+            )
             .child(div().flex_shrink_0().mr_2().child(":"))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(if selected { GOLD } else { MINT }))
-                    .child(field.value.clone()),
+                    .text_color(rgb(if selected { AMBER } else { BLUE }))
+                    .child(value),
             );
     } else {
         let fold = div().w(px(19.)).flex_shrink_0().text_color(rgb(DIM)).child(
@@ -1074,7 +1077,10 @@ fn field_row(
         } else {
             layer.name.clone()
         };
-        out = out.child(div().min_w_0().truncate().child(name));
+        let name = SharedString::from(name);
+        out = out
+            .tooltip(hint(name.clone()))
+            .child(div().min_w_0().truncate().child(name));
     }
     out
 }
@@ -1121,26 +1127,26 @@ fn byte_row(
             cell.id((if is_ascii { "ascii-byte" } else { "hex-byte" }, i))
                 .cursor_pointer()
                 .bg(rgb(if exact {
-                    GOLD
+                    ACCENT
                 } else if on {
-                    PICKED
+                    SELECTED
                 } else {
                     BG
                 }))
                 .text_color(rgb(if exact {
                     BG
                 } else if on {
-                    GOLD
+                    AMBER
                 } else {
                     TEXT
                 }))
                 .hover(|s| {
                     s.bg(rgb(if exact {
-                        GOLD
+                        ACCENT
                     } else if on {
-                        PICKED
+                        SELECTED
                     } else {
-                        LINE
+                        HOVER
                     }))
                 })
                 .child(if is_ascii {
@@ -1163,7 +1169,7 @@ fn byte_row(
         .items_center()
         .h(ui_px(20.))
         .px_2()
-        .font_family("monospace")
+        .font_family(MONO)
         .text_xs()
         .child(
             div()
@@ -1181,7 +1187,7 @@ fn byte_row(
                 .ml_2()
                 .pl_2()
                 .border_l_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(BORDER))
                 .children(cells(true)),
         )
 }

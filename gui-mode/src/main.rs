@@ -3,7 +3,11 @@ mod capture;
 mod chrome;
 mod geo;
 mod inspector;
+mod orbit;
+mod pulse;
 mod state;
+mod telemetry;
+mod theme;
 mod timeline;
 
 use capture::{Capture, Command, Event, Snapshot, Source};
@@ -80,6 +84,9 @@ struct AppView {
     inspector: inspector::Inspector,
     analytics: analytics::Analytics,
     geo: geo::Geo,
+    telemetry: telemetry::Telemetry,
+    pulse: pulse::Pulse,
+    orbit: orbit::Orbit,
 }
 
 impl AppView {
@@ -155,6 +162,9 @@ impl AppView {
             inspector: Default::default(),
             analytics: Default::default(),
             geo: Default::default(),
+            telemetry: Default::default(),
+            pulse: Default::default(),
+            orbit: Default::default(),
         };
         Self::load_mmdb(args.mmdb, cx);
         if !args.filter.is_empty() {
@@ -264,6 +274,12 @@ impl AppView {
                         && snapshot.generation == self.meta.generation
                         && !snapshot.recovery_pending
                     {
+                        let previous = self.held.as_ref().unwrap_or(&self.meta);
+                        if previous.discarded != snapshot.discarded
+                            && matches!(self.view, View::Dashboard | View::Orbit | View::Globe)
+                        {
+                            cx.notify();
+                        }
                         self.held = Some(snapshot);
                         continue;
                     }
@@ -273,6 +289,9 @@ impl AppView {
             cx.notify();
         }
         self.advance_playback(cx);
+        if self.sync_replay() && matches!(self.view, View::Dashboard | View::Orbit | View::Globe) {
+            cx.notify();
+        }
     }
 
     fn accept(&mut self, mut snapshot: Snapshot) {
@@ -285,6 +304,9 @@ impl AppView {
             self.inspector = Default::default();
             self.analytics = Default::default();
             self.geo.reset();
+            self.telemetry = Default::default();
+            self.pulse = Default::default();
+            self.orbit = Default::default();
             self.selected = None;
             self.drawer = None;
         }

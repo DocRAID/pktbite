@@ -1,4 +1,10 @@
-use crate::{AppView, Command, Scope, Source, button, state::clock, ui_px};
+use crate::{
+    AppView, Command, Scope, Source, button,
+    chrome::hint,
+    state::clock,
+    theme::{ACCENT, AMBER, BORDER, DIM, GREEN, MONO, RAIL, row},
+    ui_px,
+};
 use gpui::{prelude::*, *};
 use pktbite::model::Packet;
 use std::{cell::Cell, rc::Rc, time::Instant};
@@ -91,6 +97,13 @@ impl Timeline {
     pub fn replaying(&self) -> bool {
         !matches!(self.play, Playback::Stopped)
     }
+    pub fn cursor_ns(&self) -> Option<u64> {
+        match self.play {
+            Playback::Paused { at, .. } => Some(at),
+            Playback::Running(..) => self.playhead(Instant::now()),
+            Playback::Stopped => None,
+        }
+    }
     fn playhead(&self, now: Instant) -> Option<u64> {
         let Playback::Running(start, ts) = self.play else {
             return None;
@@ -154,6 +167,7 @@ impl AppView {
     }
     pub fn stop_replay(&mut self) {
         self.timeline.stop();
+        self.telemetry.stop_replay();
         self.show_prefix(self.packets.len());
     }
     pub fn pause_or_play(&mut self, cx: &mut Context<Self>) {
@@ -181,6 +195,8 @@ impl AppView {
                     .map_or(0, |i| i + 1);
                 self.show_prefix(shown);
                 self.timeline.play = Playback::Running(now, start);
+                self.telemetry.stop_replay();
+                self.sync_replay();
             }
         }
         cx.notify();
@@ -247,21 +263,24 @@ impl AppView {
         }
         cx.notify();
     }
-    pub fn timebar(&self, cx: &Context<Self>) -> Div {
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .min_h(ui_px(43.))
-            .py_1()
-            .flex_wrap()
-            .flex_none()
-            .border_t_1()
-            .border_color(rgb(0x29313a))
-            .text_size(ui_px(11.))
-            .text_color(rgb(0x9aa8b8));
+    pub fn timebar(&self, width: f32, cx: &Context<Self>) -> Div {
         let offline = matches!(self.meta.source, Source::Offline(_));
+        let compact = width < 760.;
+        let controls = row()
+            .gap_1()
+            .w_full()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(ui_px(11.))
+            .text_color(rgb(DIM))
+            .when(offline, |s| {
+                s.px_2()
+                    .h(ui_px(if compact { 36. } else { 45. }))
+                    .bg(rgb(RAIL))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .when(!compact, |s| s.px_6().gap_2())
+            });
         let next = self.meta.offset + self.packets.len() as u64;
         let controls = controls.when(offline, |row| {
             row.child(
@@ -295,17 +314,24 @@ impl AppView {
         let bounds = self.timeline.bounds.clone();
         let brush = self.timeline.brush;
         let cursor = self
-            .current()
-            .and_then(|p| p.frame.timestamp())
-            .map(|ts| ts.saturating_sub(a) as f32 / (b - a).max(1) as f32);
+            .timeline
+            .cursor_ns()
+            .or_else(|| self.current().and_then(|p| p.frame.timestamp()))
+            .map(|ts| ts.min(b).saturating_sub(a) as f32 / (b - a).max(1) as f32);
         let graph = div()
             .id("scrubber")
             .flex_1()
             .min_w_0()
-            .h(px(32.))
-            .mx_2()
+            .h(ui_px(if offline { 26. } else { 18. }))
+            .mx_1()
+            .overflow_hidden()
             .cursor_pointer()
             .aria_label("Click to seek; drag to narrow the time range")
+            .tooltip(hint(format!(
+                "{} – {} UTC\nClick to seek · Drag to narrow the time range",
+                clock(a),
+                clock(b)
+            )))
             .child(
                 canvas(
                     move |b, _, _| bounds.set(Some(b)),
@@ -328,7 +354,7 @@ impl AppView {
                                 h - height,
                                 ((right - left) * w - 1.).max(1.),
                                 height,
-                                rgb(0x42bc9a).into(),
+                                rgb(GREEN).alpha(0.78).into(),
                             );
                         }
                         if let Some((left, right)) = brush {
@@ -337,11 +363,11 @@ impl AppView {
                                 0.,
                                 (right - left).abs() * w,
                                 h,
-                                rgba(0xf5bf5166).into(),
+                                rgb(ACCENT).alpha(0.4).into(),
                             );
                         }
                         if let Some(at) = cursor {
-                            paint(at * w, 0., 2., h, rgb(0xf5bf51).into());
+                            paint((at * w).min((w - 2.).max(0.)), 0., 2., h, rgb(AMBER).into());
                         }
                     },
                 )
@@ -374,21 +400,18 @@ impl AppView {
                 }),
             );
         controls
-            .child(if offline {
-                "File · UTC"
-            } else {
-                "Window · UTC"
+            .when(offline && !compact, |s| {
+                s.child(div().ml_2().flex_none().child("File"))
             })
+            .when(!compact, |s| {
+                s.child(div().flex_none().font_family(MONO).child(clock(a)))
+            })
+            .child(graph)
             .child(
                 div()
-                    .flex()
-                    .flex_1()
-                    .min_w(ui_px(244.))
-                    .items_center()
-                    .gap_1()
-                    .child(clock(a))
-                    .child(graph)
-                    .child(clock(b)),
+                    .flex_none()
+                    .font_family(MONO)
+                    .child(format!("{} UTC", clock(b))),
             )
     }
     pub fn playing(&self) -> bool {
@@ -414,10 +437,13 @@ mod tests {
         assert!(timeline.toggle_pause(at(750), Some(4096)));
         assert!(timeline.page_arrived(4096));
         assert_eq!(timeline.playhead(at(5000)), None);
+        assert_eq!(timeline.cursor_ns(), Some(2_000_000_000));
         assert!(timeline.toggle_pause(at(5000), None));
         assert_eq!(timeline.playhead(at(5250)), Some(2_500_000_000));
         assert!(timeline.toggle_pause(at(5250), Some(4097)));
         assert!(!timeline.toggle_pause(at(5500), Some(4098)));
+        timeline.stop();
+        assert_eq!(timeline.cursor_ns(), None);
     }
     #[test]
     fn replay_waits_across_pages_and_keeps_capture_order() {

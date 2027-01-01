@@ -1,24 +1,24 @@
-use crate::{AppView, Scope, View, button, ui_px};
+use crate::{
+    AppView, Scope, View, button,
+    theme::{
+        ACCENT, AMBER as GOLD, BLUE, BORDER as LINE, CONTROL, DIM, GREEN as MINT, HOVER, PANEL,
+        PURPLE, column, muted,
+    },
+    ui_px,
+};
 use gpui::{prelude::FluentBuilder, *};
-use pktbite::model::{Direction, FlowKey, Packet, Protocol};
+use pktbite::model::{Direction, Packet, Protocol};
 use std::{
     cell::Cell,
     cmp::Reverse,
     collections::{HashMap, HashSet},
     hash::Hash,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     rc::Rc,
     sync::Arc,
 };
 
-const MINT: u32 = 0x52e3b6;
-const GOLD: u32 = 0xf5bf51;
-const BLUE: u32 = 0x58bce6;
-const PURPLE: u32 = 0x928cff;
-const DIM: u32 = 0x8b949e;
-const LINE: u32 = 0x29313a;
-const PANEL: u32 = 0x10151b;
-const PALETTE: [u32; 7] = [GOLD, MINT, 0x5593ef, 0x35c8bf, PURPLE, BLUE, DIM];
+const PALETTE: [u32; 7] = [ACCENT, GOLD, MINT, 0x35c8bf, PURPLE, BLUE, DIM];
 const DIRECTIONS: [(&str, u32); 4] = [
     ("RX", MINT),
     ("TX", PURPLE),
@@ -82,7 +82,6 @@ fn scaled(mut value: f64, units: [&str; 5]) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Dashboard,
     Flows,
     Heatmap,
 }
@@ -191,10 +190,6 @@ impl Grid {
     fn seconds(self) -> f64 {
         self.width as f64 / NS as f64
     }
-
-    fn duration(self) -> f64 {
-        (self.end - self.start).saturating_add(1).max(1_000_000) as f64 / NS as f64
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -218,69 +213,17 @@ impl Sample {
 struct Bin {
     total: Sample,
     directions: [Count; 4],
-    latency: Latency,
-}
-
-#[derive(Default)]
-struct Latency {
-    sum: f64,
-    count: u64,
-    frame: Option<u64>,
-}
-
-impl Latency {
-    fn add(&mut self, ms: f64, frame: u64) {
-        self.sum += ms;
-        self.count += 1;
-        self.frame.get_or_insert(frame);
-    }
-
-    fn mean(&self) -> Option<f64> {
-        (self.count != 0).then(|| self.sum / self.count as f64)
-    }
 }
 
 struct Data {
     grid: Option<Grid>,
     bins: Vec<Bin>,
-    total: Count,
-    timed: [Count; 4],
-    latency: Latency,
     content: Content,
 }
 
-impl Data {
-    fn timed_total(&self, metric: Metric) -> u64 {
-        self.timed.iter().map(|&v| metric.get(v)).sum()
-    }
-}
-
 enum Content {
-    Dashboard(Dashboard),
     Flows(Sankey),
     Heatmap(Heatmap),
-}
-
-#[derive(Default)]
-struct Dashboard {
-    protocols: Vec<(Protocol, u64)>,
-    connections: Vec<Connection>,
-    events: Vec<Event>,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-enum ConnectionKey {
-    Session(u64),
-    Tuple(FlowKey),
-}
-
-struct Connection {
-    frame: u64,
-    src: (Option<IpAddr>, Option<u16>),
-    dst: (Option<IpAddr>, Option<u16>),
-    protocol: &'static str,
-    count: Count,
-    timed_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -289,30 +232,8 @@ struct Event {
     frame: Option<u64>,
     source: Option<IpAddr>,
     label: &'static str,
-    kind: EventKind,
-}
-
-#[derive(Clone, Copy)]
-enum EventKind {
-    Spike { ratio: f64, amount: Count },
-    Latency { ratio: f64, ms: f64 },
-    Syn,
-}
-
-impl Event {
-    fn warning(self) -> bool {
-        !matches!(self.kind, EventKind::Syn)
-    }
-
-    fn detail(self) -> String {
-        match self.kind {
-            EventKind::Spike { ratio, .. } => format!("Traffic spike · {ratio:.1}× baseline"),
-            EventKind::Latency { ratio, ms } => {
-                format!("TCP RTT spike · {ms:.1} ms ({ratio:.1}× baseline)")
-            }
-            EventKind::Syn => "TCP connection attempt".into(),
-        }
-    }
+    ratio: f64,
+    amount: Count,
 }
 
 fn direction_index(direction: Direction) -> usize {
@@ -352,19 +273,17 @@ fn traffic_event(grid: Grid, col: usize, label: &'static str, sample: Sample, ra
         frame: sample.example.map(|(frame, _)| frame).or(sample.frame),
         source: sample.example.map(|(_, ip)| ip),
         label,
-        kind: EventKind::Spike {
-            ratio,
-            amount: sample.count,
-        },
+        ratio,
+        amount: sample.count,
     }
 }
 
 fn latest(events: &mut Vec<Event>) {
-    events.sort_unstable_by_key(|e| (Reverse(e.range.0), Reverse(e.warning()), e.label, e.frame));
+    events.sort_unstable_by_key(|e| (Reverse(e.range.0), e.label, e.frame));
     events.truncate(EVENTS);
 }
 
-fn service(p: &Packet) -> &'static str {
+pub(crate) fn service(p: &Packet) -> &'static str {
     if let Some(app) = p.parsed.application {
         return app;
     }
@@ -402,6 +321,14 @@ pub struct HeatFilter {
 }
 
 impl HeatFilter {
+    pub(super) fn services(only_service: Option<&'static str>, except: &[&'static str]) -> Self {
+        Self {
+            only_service,
+            hidden_services: except.iter().copied().collect(),
+            ..Self::default()
+        }
+    }
+
     fn active(&self) -> bool {
         self.direction.is_some()
             || !self.hidden_protocols.is_empty()
@@ -775,12 +702,7 @@ impl AppView {
         let mut bins: Vec<_> = (0..grid.map_or(0, |g| g.len))
             .map(|_| Bin::default())
             .collect();
-        let mut total = Count::default();
-        let mut timed = [Count::default(); 4];
-        let mut latency = Latency::default();
         let mut protocols = HashMap::new();
-        let mut connections = HashMap::new();
-        let mut events = Vec::new();
         let mut flows = FlowCounts::default();
         let mut service_totals = HashMap::new();
         let mut service_bins = HashMap::new();
@@ -795,45 +717,6 @@ impl AppView {
             let bytes = u64::from(p.frame.original_len);
             let mut heat_label = None;
             match mode {
-                Mode::Dashboard => {
-                    *protocols.entry(p.parsed.protocol).or_default() += bytes;
-                    let key = if p.analysis.session != 0 {
-                        Some(ConnectionKey::Session(p.analysis.session))
-                    } else {
-                        p.flow_key().map(ConnectionKey::Tuple)
-                    };
-                    if let Some(key) = key {
-                        let connection = connections.entry(key).or_insert_with(|| Connection {
-                            frame: p.frame.id,
-                            src: (p.parsed.src, p.parsed.src_port),
-                            dst: (p.parsed.dst, p.parsed.dst_port),
-                            protocol: p.parsed.label(),
-                            count: Count::default(),
-                            timed_bytes: 0,
-                        });
-                        connection.count.add(bytes);
-                        if ts.is_some() {
-                            connection.timed_bytes += bytes;
-                        }
-                    }
-                    if let Some(ts) = ts
-                        && p.parsed.tcp.is_some_and(|tcp| tcp.syn() && !tcp.has_ack())
-                        && !p.analysis.retransmission
-                    {
-                        // Keep a bounded log even when the capture contains many SYNs.
-                        let event = Event {
-                            range: (ts, ts),
-                            frame: Some(p.frame.id),
-                            source: p.parsed.src,
-                            label: "TCP",
-                            kind: EventKind::Syn,
-                        };
-                        events.push(event);
-                        if events.len() >= 2 * EVENTS {
-                            latest(&mut events);
-                        }
-                    }
-                }
                 Mode::Flows => {
                     if self
                         .analytics
@@ -866,73 +749,21 @@ impl AppView {
                     heat_label = Some(label);
                 }
             }
-            total.add(bytes);
             if let Some((ts, g)) = ts.zip(grid) {
                 let dir = direction_index(p.frame.direction);
                 let col = g.index(ts);
-                timed[dir].add(bytes);
                 let bin = &mut bins[col];
                 bin.total.add(bytes, p);
                 bin.directions[dir].add(bytes);
-                if mode == Mode::Dashboard
-                    && let Some(rtt) = p.analysis.rtt_ns
-                {
-                    let ms = rtt as f64 / 1e6;
-                    latency.add(ms, p.frame.id);
-                    bin.latency.add(ms, p.frame.id);
-                }
                 if let Some(label) = heat_label {
                     let row = service_bins
                         .entry(label)
                         .or_insert_with(|| vec![Sample::default(); g.len]);
                     row[col].add(bytes, p);
                 }
-            } else if mode == Mode::Dashboard
-                && let Some(rtt) = p.analysis.rtt_ns
-            {
-                latency.add(rtt as f64 / 1e6, p.frame.id);
             }
         }
         let content = match mode {
-            Mode::Dashboard => {
-                let mut connections: Vec<_> = connections.into_values().collect();
-                let order = |a: &Connection, b: &Connection| {
-                    b.count
-                        .bytes
-                        .cmp(&a.count.bytes)
-                        .then_with(|| a.frame.cmp(&b.frame))
-                };
-                if connections.len() > 8 {
-                    connections.select_nth_unstable_by(8, order);
-                    connections.truncate(8);
-                }
-                connections.sort_unstable_by(order);
-                if let Some(g) = grid {
-                    for (i, bin) in bins.iter().enumerate() {
-                        if let Some(ratio) = spike(i, |j| bins[j].total.count.bytes as f64) {
-                            events.push(traffic_event(g, i, "All traffic", bin.total, ratio));
-                        }
-                        if let Some(ratio) = spike(i, |j| bins[j].latency.mean().unwrap_or(0.)) {
-                            events.push(Event {
-                                range: g.range(i),
-                                frame: bin.latency.frame,
-                                source: None,
-                                label: "TCP",
-                                kind: EventKind::Latency {
-                                    ratio,
-                                    ms: bin.latency.mean().unwrap_or(0.),
-                                },
-                            });
-                        }
-                    }
-                }
-                latest(&mut events);
-                Content::Dashboard(Dashboard {
-                    protocols: ranked(protocols, 9),
-                    connections,
-                    events,
-                })
-            }
             Mode::Flows => {
                 let layout = flows.layout();
                 if self.analytics.flow_protocol.is_none() {
@@ -995,18 +826,11 @@ impl AppView {
         let data = Rc::new(Data {
             grid,
             bins,
-            total,
-            timed,
-            latency,
             content,
         });
         self.analytics.cache = Some((self.revision, mode, Rc::clone(&data)));
         data
     }
-}
-
-fn column() -> Div {
-    div().flex().flex_col().min_w_0().min_h_0()
 }
 
 fn row() -> Div {
@@ -1025,18 +849,6 @@ fn panel() -> Div {
 
 fn title(label: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(label.into())
-}
-
-fn muted(label: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(rgb(DIM)).child(label.into())
-}
-
-fn display_endpoint((ip, port): (Option<IpAddr>, Option<u16>)) -> String {
-    match (ip, port) {
-        (Some(ip), Some(port)) => SocketAddr::new(ip, port).to_string(),
-        (Some(ip), None) => ip.to_string(),
-        _ => "—".into(),
-    }
 }
 
 fn spread() -> Div {
@@ -1233,27 +1045,16 @@ impl AppView {
         self.focus_scopes(scopes, View::Packets, frame, cx);
     }
 
-    fn analytics_header(
-        &mut self,
-        heading: &'static str,
-        mode: Mode,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut header = row()
+    fn flow_header(&mut self, cx: &mut Context<Self>) -> Div {
+        row()
             .flex_shrink_0()
             .flex_wrap()
             .justify_between()
-            .child(title(heading).text_size(ui_px(22.)))
+            .child(title("Flow graph").text_size(ui_px(22.)))
             .child(spread())
-            .child(
-                row()
-                    .child(muted("Current packet window"))
-                    .child(self.range_controls(cx)),
-            );
-        if mode == Mode::Flows {
-            header = header.child(self.metric_controls(mode, cx));
-        }
-        header
+            .child(muted("Current packet window"))
+            .child(self.range_controls(cx).flex_wrap())
+            .child(self.metric_controls(Mode::Flows, cx))
     }
 
     fn range_controls(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1569,384 +1370,79 @@ impl AppView {
         &mut self,
         events: &[Event],
         grid: Option<Grid>,
-        heat: bool,
         metric: Metric,
         cx: &mut Context<Self>,
     ) -> Div {
         let base = grid.map_or(0, |g| g.start);
-        let mut list = column().child(
+        let list = column().child(
             row()
                 .pb_1()
-                .child(title(if heat { "Events" } else { "Event log" }))
+                .child(title("Events"))
                 .child(spread())
                 .child(muted("UTC")),
         );
         if events.is_empty() {
-            return list.child(muted("No traffic spikes or other events in this window"));
+            return list.child(muted("No traffic spikes in this window"));
         }
-        if heat {
-            list = list.child(
-                row()
-                    .px_1()
-                    .py_1()
-                    .bg(rgb(LINE))
-                    .child(muted("Time").w(ui_px(112.)))
-                    .child(muted("Severity").w(ui_px(80.)))
-                    .child(muted("Service").w(ui_px(68.)))
-                    .child(muted("Event").flex_1())
-                    .child(muted("Example source").w(ui_px(126.)))
-                    .child(muted("Volume").w(ui_px(75.))),
-            );
-        }
-        list.children(events.iter().copied().enumerate().map(|(i, event)| {
+        list.child(
+            row()
+                .px_1()
+                .py_1()
+                .bg(rgb(LINE))
+                .child(muted("Time").w(ui_px(112.)))
+                .child(muted("Severity").w(ui_px(80.)))
+                .child(muted("Service").w(ui_px(68.)))
+                .child(muted("Event").flex_1())
+                .child(muted("Example source").w(ui_px(126.)))
+                .child(muted("Volume").w(ui_px(75.))),
+        )
+        .children(events.iter().copied().enumerate().map(|(i, event)| {
             let time = clock(event.range.0, base, true);
-            let color = if event.warning() { GOLD } else { MINT };
             let source = event.source.map_or_else(|| "—".into(), |ip| ip.to_string());
-            let mut entry = row()
+            row()
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .px_1()
                 .py_1()
                 .text_xs()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x1d2832)))
-                .child(div().w(ui_px(112.)).flex_shrink_0().truncate().child(time));
-            if heat {
-                let amount = match event.kind {
-                    EventKind::Spike { amount, .. } => metric.format(metric.get(amount)),
-                    _ => "—".into(),
-                };
-                entry = entry
-                    .child(
-                        row()
-                            .w(ui_px(80.))
-                            .flex_shrink_0()
-                            .child(dot(color))
-                            .child(if event.warning() { "Warning" } else { "Info" }),
-                    )
-                    .child(
-                        div()
-                            .w(ui_px(68.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(event.label),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(event.detail()))
-                    .child(
-                        div()
-                            .w(ui_px(126.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(source),
-                    )
-                    .child(div().w(ui_px(75.)).flex_shrink_0().truncate().child(amount));
-            } else {
-                let detail = if event.source.is_some() {
-                    format!("{} · {source}", event.detail())
-                } else {
-                    event.detail()
-                };
-                entry = entry
-                    .child(dot(color))
-                    .child(div().flex_1().min_w_0().truncate().child(detail));
-            }
-            entry
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(div().w(ui_px(112.)).flex_shrink_0().truncate().child(time))
+                .child(
+                    row()
+                        .w(ui_px(80.))
+                        .flex_none()
+                        .child(dot(GOLD))
+                        .child("Warning"),
+                )
+                .child(
+                    div()
+                        .w(ui_px(68.))
+                        .flex_none()
+                        .truncate()
+                        .child(event.label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Traffic spike · {:.1}× baseline", event.ratio)),
+                )
+                .child(div().w(ui_px(126.)).flex_none().truncate().child(source))
+                .child(
+                    div()
+                        .w(ui_px(75.))
+                        .flex_none()
+                        .truncate()
+                        .child(metric.format(metric.get(event.amount))),
+                )
                 .id(("analytics-event", i))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_analytics_range(
-                        event.range,
-                        event.frame,
-                        heat.then_some(event.label),
-                        cx,
-                    )
+                    this.open_analytics_range(event.range, event.frame, Some(event.label), cx)
                 }))
         }))
     }
-}
-
-fn number_card(
-    label: &str,
-    value: String,
-    detail: String,
-    samples: Vec<Option<f64>>,
-    color: u32,
-) -> Div {
-    let peak = samples
-        .iter()
-        .flatten()
-        .copied()
-        .fold(0., f64::max)
-        .max(1e-9);
-    let mut card = panel().flex_1().px_3().py_2().gap_1().child(
-        row()
-            .flex_wrap()
-            .justify_between()
-            .child(
-                column()
-                    .flex_grow(1.)
-                    .flex_basis(ui_px(110.))
-                    .child(muted(SharedString::from(label.to_owned())))
-                    .child(title(value).text_size(ui_px(23.)).truncate()),
-            )
-            .when(!samples.is_empty(), |r| {
-                r.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |b, _, w, _| paint_line(w, b, &samples, peak, color),
-                    )
-                    .w(relative(0.35))
-                    .h(px(38.))
-                    .flex_shrink_0(),
-                )
-            }),
-    );
-    if !detail.is_empty() {
-        card = card.child(muted(detail).truncate());
-    }
-    card
-}
-
-impl AppView {
-    pub fn dashboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let data = self.analytics_data(Mode::Dashboard);
-        let Content::Dashboard(dashboard) = &data.content else {
-            unreachable!();
-        };
-        let grid = data.grid;
-        let duration = grid.map(Grid::duration);
-        let rate = |metric: Metric, amount| {
-            duration.map_or_else(
-                || "—".into(),
-                |seconds| metric.format_rate(metric.rate(amount, seconds)),
-            )
-        };
-        let samples = |metric: Metric| {
-            data.bins
-                .iter()
-                .map(|bin| Some(metric.get(bin.total.count) as f64))
-                .collect()
-        };
-        let missing = data.total.packets - data.timed_total(Metric::Packets);
-        let live = self
-            .meta
-            .rate
-            .filter(|_| self.meta.query.is_empty() && self.analytics.window_seconds.is_none());
-        let metrics = row()
-            .flex_shrink_0()
-            .items_stretch()
-            .child(number_card(
-                "Throughput",
-                live.map_or_else(
-                    || rate(Metric::Bytes, data.timed_total(Metric::Bytes)),
-                    |r| Metric::Bytes.format_rate(r.bytes as f64 * 8.),
-                ),
-                if live.is_some() {
-                    "Live · last second".into()
-                } else {
-                    format!("{} on wire", Metric::Bytes.format(data.total.bytes))
-                },
-                samples(Metric::Bytes),
-                MINT,
-            ))
-            .child(number_card(
-                "Packets/s",
-                live.map_or_else(
-                    || rate(Metric::Packets, data.timed_total(Metric::Packets)),
-                    |r| Metric::Packets.format_rate(r.packets as f64),
-                ),
-                if live.is_some() {
-                    "Live · last second".into()
-                } else if missing > 0 {
-                    format!("{missing} without timestamps")
-                } else {
-                    format!("{} observed", data.total.packets)
-                },
-                samples(Metric::Packets),
-                PURPLE,
-            ))
-            .child(number_card(
-                "Kernel drop rate",
-                self.meta
-                    .drop_percent()
-                    .map_or_else(|| "—".into(), |p| format!("{p:.2}%")),
-                if self.meta.kernel.has_totals() {
-                    format!(
-                        "{} dropped · {} at NIC",
-                        self.meta.kernel.dropped, self.meta.kernel.interface_dropped
-                    )
-                } else {
-                    "No kernel measurements".into()
-                },
-                Vec::new(),
-                GOLD,
-            ))
-            .child(number_card(
-                "Latency · TCP RTT",
-                data.latency
-                    .mean()
-                    .map_or_else(|| "—".into(), |ms| format!("{ms:.2} ms")),
-                if data.latency.count == 0 {
-                    "No TCP RTT samples".into()
-                } else {
-                    format!("{} samples · mean", data.latency.count)
-                },
-                data.bins.iter().map(|bin| bin.latency.mean()).collect(),
-                BLUE,
-            ));
-        let legend = row()
-            .flex_wrap()
-            .children(DIRECTIONS.iter().enumerate().map(|(i, &(name, color))| {
-                row().child(dot(color)).child(muted(format!(
-                    "{name} {}",
-                    rate(Metric::Bytes, data.timed[i].bytes)
-                )))
-            }));
-        let graph = panel()
-            .flex_1()
-            .child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .child(title("Network traffic"))
-                    .child(legend),
-            )
-            .child(self.traffic_chart(Rc::clone(&data), Mode::Dashboard, Metric::Bytes, cx));
-        let protocols = panel()
-            .w(relative(0.33))
-            .flex_shrink_0()
-            .child(
-                row()
-                    .justify_between()
-                    .child(title("Protocol distribution"))
-                    .child(muted("By wire bytes")),
-            )
-            .when(dashboard.protocols.is_empty(), |p| {
-                p.child(muted("No packets match this view"))
-            })
-            .children(
-                dashboard
-                    .protocols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(protocol, bytes))| {
-                        let fraction = bytes as f32 / data.total.bytes.max(1) as f32;
-                        let label = protocol.name();
-                        row()
-                            .id(("overview-protocol", i))
-                            .cursor_pointer()
-                            .rounded_sm()
-                            .hover(|s| s.bg(rgb(0x1d2832)))
-                            .child(div().w(ui_px(51.)).text_xs().truncate().child(label))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(bar(fraction, PALETTE[i % PALETTE.len()])),
-                            )
-                            .child(
-                                muted(format!("{:.1}%", fraction * 100.))
-                                    .w(ui_px(48.))
-                                    .flex_shrink_0()
-                                    .text_right(),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focus_analytics(
-                                    Scope::Protocol(label),
-                                    grid,
-                                    View::Dashboard,
-                                    cx,
-                                )
-                            }))
-                    }),
-            );
-        let top = panel()
-            .flex_1()
-            .child(
-                row()
-                    .justify_between()
-                    .child(title("Top connections"))
-                    .child(muted("By wire bytes")),
-            )
-            .child(connection_line(
-                ["Source", "Destination", "Protocol", "Rate", "Packets"],
-                false,
-            ))
-            .when(dashboard.connections.is_empty(), |p| {
-                p.child(muted("No decoded IP connections"))
-            })
-            .children(dashboard.connections.iter().map(|conn| {
-                let id = conn.frame;
-                let speed = rate(Metric::Bytes, conn.timed_bytes);
-                let packets = conn.count.packets.to_string();
-                connection_line(
-                    [
-                        &display_endpoint(conn.src),
-                        &display_endpoint(conn.dst),
-                        conn.protocol,
-                        &speed,
-                        &packets,
-                    ],
-                    true,
-                )
-                .id(("analytics-connection", id))
-                .when(self.selected == Some(id), |r| {
-                    r.bg(rgb(0x382e1c)).border_color(rgb(GOLD))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.focus_analytics(Scope::Session(id), grid, View::Packets, cx);
-                }))
-            }));
-        let event_log = panel()
-            .w(relative(0.46))
-            .flex_shrink_0()
-            .child(self.event_rows(&dashboard.events, data.grid, false, Metric::Bytes, cx));
-        column()
-            .id("dashboard-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .p_3()
-            .gap_3()
-            .child(self.analytics_header("Overview", Mode::Dashboard, cx))
-            .child(metrics)
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .min_h(ui_px(240.))
-                    .flex_auto()
-                    .flex_shrink_0()
-                    .child(graph)
-                    .child(protocols),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .child(top)
-                    .child(event_log),
-            )
-            .into_any_element()
-    }
-}
-
-fn connection_line(fields: [&str; 5], clickable: bool) -> Div {
-    let [source, destination, protocol, rate, packets] =
-        fields.map(|field| SharedString::from(field.to_owned()));
-    row()
-        .border_t_1()
-        .border_color(rgb(LINE))
-        .px_1()
-        .py_1()
-        .text_xs()
-        .when(clickable, |r| {
-            r.cursor_pointer().hover(|s| s.bg(rgb(0x1d2832)))
-        })
-        .child(div().flex_1().min_w_0().truncate().child(source))
-        .child(div().flex_1().min_w_0().truncate().child(destination))
-        .child(div().w(ui_px(54.)).truncate().child(protocol))
-        .child(div().w(ui_px(68.)).truncate().child(rate))
-        .child(div().w(ui_px(64.)).truncate().text_right().child(packets))
 }
 
 fn paint_ribbons(
@@ -2024,7 +1520,7 @@ fn flow_node<T>(
         .text_xs()
         .min_w_0()
         .when(center, |r| {
-            r.bg(rgb(0x161f27)).border_1().border_color(rgb(LINE))
+            r.bg(rgb(CONTROL)).border_1().border_color(rgb(LINE))
         })
         .child(div().truncate().flex_1().min_w_0().child(label))
         .child(muted(metric.format(node.amount)).truncate().flex_shrink_0())
@@ -2039,7 +1535,8 @@ fn host_label(group: Group<Option<IpAddr>>) -> String {
 }
 
 impl AppView {
-    pub fn flows(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn flows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let stacked = window.viewport_size().width < ui_px(1100.).to_pixels(window.rem_size());
         let data = self.analytics_data(Mode::Flows);
         let Content::Flows(flow) = &data.content else {
             unreachable!();
@@ -2095,7 +1592,7 @@ impl AppView {
         let labeled = div()
             .relative()
             .flex_1()
-            .min_h(ui_px(320.))
+            .min_h(ui_px(354.))
             .min_w_0()
             .child(graph)
             .when(flow.protocols.is_empty(), |r| {
@@ -2120,7 +1617,7 @@ impl AppView {
                 .id(("flow-source", i));
                 if let Group::Item(Some(ip)) = node.group {
                     el.cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1d2832)))
+                        .hover(|s| s.bg(rgb(HOVER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.focus_analytics(Scope::Host(ip), grid, View::Flows, cx)
                         }))
@@ -2160,7 +1657,7 @@ impl AppView {
                 .id(("flow-destination", i));
                 if let Group::Item(Some(ip)) = node.group {
                     el.cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1d2832)))
+                        .hover(|s| s.bg(rgb(HOVER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.focus_analytics(Scope::Host(ip), grid, View::Flows, cx)
                         }))
@@ -2206,6 +1703,7 @@ impl AppView {
             );
         let columns = column()
             .flex_1()
+            .when(stacked, |e| e.flex_none())
             .gap_2()
             .p_2()
             .child(
@@ -2219,7 +1717,7 @@ impl AppView {
             .child(chips);
         let talker_max = flow.talkers.first().map_or(1, |(_, n)| *n);
         let talks = panel()
-            .w(relative(0.24))
+            .when(!stacked, |e| e.w(relative(0.24)))
             .flex_shrink_0()
             .child(title("Top talkers"))
             .child(muted("Endpoint volume · sent + received"))
@@ -2236,7 +1734,7 @@ impl AppView {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1d2832)))
+                    .hover(|s| s.bg(rgb(HOVER)))
                     .child(
                         row()
                             .text_xs()
@@ -2264,10 +1762,11 @@ impl AppView {
             .restrict_scroll_to_axis()
             .p_3()
             .gap_3()
-            .child(self.analytics_header("Flow graph", Mode::Flows, cx))
+            .child(self.flow_header(cx))
             .child(
                 div()
                     .flex()
+                    .when(stacked, |e| e.flex_col())
                     .flex_auto()
                     .flex_shrink_0()
                     .min_h(ui_px(392.))
@@ -2531,12 +2030,13 @@ impl AppView {
             )
             .child(
                 row()
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         muted(hovered.unwrap_or_else(|| format!("{bucket} buckets · UTC")))
                             .truncate(),
                     )
-                    .child(legend),
+                    .child(legend.flex_wrap()),
             )
     }
 
@@ -2610,7 +2110,7 @@ impl AppView {
             muted("Drag across the chart or service cells to select a time range")
         };
         let cells = self.heat_cells(Rc::clone(&data), heat, cx);
-        let events = self.event_rows(&heat.events, data.grid, true, metric, cx);
+        let events = self.event_rows(&heat.events, data.grid, metric, cx);
         div()
             .flex()
             .flex_1()

@@ -1,4 +1,4 @@
-use crate::Query;
+use crate::{Query, telemetry::Ledger};
 use pktbite::{
     buffer::{DEFAULT_BUFFER_CAPACITY, Window},
     function::{self, CaptureConfig, Device},
@@ -20,12 +20,14 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_BYTES: usize = 32 * 1024 * 1024;
 const REFRESH: Duration = Duration::from_millis(150);
+// Collect new frame IDs independently of the slower UI mailbox.
+const SAMPLE: Duration = Duration::from_millis(25);
 const QUANTUM: Duration = Duration::from_millis(8);
 const TIME_BLOCK: u64 = 1024;
 const LEVEL: AnalysisLevel = AnalysisLevel::Deep;
@@ -84,6 +86,7 @@ pub struct Snapshot {
     /// A changed query replaces the old page before any new matches are published.
     pub query: Query,
     pub packets: Vec<Arc<Packet>>,
+    pub ledger: Arc<Ledger>,
     /// Raw frame reached by the last explicit jump or time seek.
     pub landed: Option<u64>,
     pub offset: u64,
@@ -242,7 +245,9 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => break,
                 }
             } else if live {
-                match commands.recv_timeout(REFRESH.saturating_sub(last_publish.elapsed())) {
+                match commands
+                    .recv_timeout(SAMPLE.min(REFRESH.saturating_sub(last_publish.elapsed())))
+                {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -265,6 +270,11 @@ impl Worker {
             } else if live && last_publish.elapsed() >= REFRESH {
                 self.publish(true);
                 last_publish = Instant::now();
+            } else if let Engine::Live(live) = &mut self.engine
+                && let Some(session) = &live.session
+            {
+                session.refresh(Some(&mut live.window));
+                live.observe(&self.filter);
             }
             if let Engine::File(file) = &mut self.engine {
                 if file.working() {
@@ -423,6 +433,7 @@ impl Worker {
                         Engine::Live(live) => {
                             live.matches.clear();
                             live.tested = 0;
+                            live.filtered = Arc::new(live.all.filtered());
                         }
                         Engine::Empty => {}
                     }
@@ -512,7 +523,7 @@ impl Worker {
                     Ok(()) => {
                         let changed = live.refresh(&session);
                         live.session = Some(session);
-                        if idle_tick && !changed && live.status.running {
+                        if idle_tick && !changed && !live.dirty && live.status.running {
                             return;
                         }
                         !live.status.running
@@ -649,7 +660,11 @@ struct LiveState {
     session: Option<Session>,
     window: Window,
     matches: VecDeque<Arc<Packet>>,
+    all: Arc<Ledger>,
+    filtered: Arc<Ledger>,
+    observed: u64,
     tested: u64,
+    dirty: bool,
     status: Status,
     kernel: function::KernelStats,
     time_range: Option<(u64, u64)>,
@@ -675,18 +690,13 @@ impl LiveState {
             || self.kernel.error != kernel.error;
         self.kernel = kernel;
         record_time(&mut self.time_range, self.status.stats.first_timestamp);
-        if self.window.last_id() != last {
-            let start = last
-                .map_or(1, |id| id + 1)
-                .max(self.window.first_id().unwrap_or(1));
-            if let Some(end) = self.window.last_id() {
-                for id in start..=end {
-                    record_time(
-                        &mut self.time_range,
-                        self.window.get(id).and_then(|p| p.frame.timestamp()),
-                    );
-                }
-            }
+        if self.status.running
+            && !self.window.is_empty()
+            && let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
+            && now.as_secs() > self.all.end()
+        {
+            Arc::make_mut(&mut self.all).advance(now.as_secs());
+            self.dirty = true;
         }
         last != self.window.last_id()
             || counters_changed
@@ -699,20 +709,54 @@ impl LiveState {
             || previous.warning != self.status.warning
     }
 
-    fn publish(&mut self, out: &mut Snapshot, filter: &Query) {
-        if filter.is_empty() {
-            out.packets.extend(self.window.iter().cloned());
-        } else if let (Some(first), Some(last)) = (self.window.first_id(), self.window.last_id()) {
-            while self.matches.front().is_some_and(|p| p.frame.id < first) {
-                self.matches.pop_front();
-            }
-            for id in (self.tested + 1).max(first)..=last {
+    fn observe(&mut self, filter: &Query) {
+        let (Some(first), Some(last)) = (self.window.first_id(), self.window.last_id()) else {
+            return;
+        };
+        if self.observed < last {
+            let ledger = Arc::make_mut(&mut self.all);
+            ledger.retain_from(first);
+            for id in (self.observed + 1).max(first)..=last {
                 let packet = self.window.get(id).expect("dense live window");
-                if filter.matches(packet) {
-                    self.matches.push_back(packet.clone());
-                }
+                record_time(&mut self.time_range, packet.frame.timestamp());
+                ledger.add(packet);
             }
-            self.tested = last;
+            if first > self.observed + 1 {
+                ledger.gap();
+            }
+            self.observed = last;
+            self.dirty = true;
+        }
+        if filter.is_empty() || (self.tested == last && self.filtered.end() >= self.all.end()) {
+            return;
+        }
+        let ledger = Arc::make_mut(&mut self.filtered);
+        ledger.retain_from(first);
+        while self.matches.front().is_some_and(|p| p.frame.id < first) {
+            self.matches.pop_front();
+        }
+        for id in (self.tested + 1).max(first)..=last {
+            let packet = self.window.get(id).expect("dense live window");
+            if filter.matches(packet) {
+                ledger.add(packet);
+                self.matches.push_back(packet.clone());
+            }
+        }
+        ledger.advance(self.all.end());
+        if first > self.tested + 1 {
+            ledger.gap();
+        }
+        self.tested = last;
+    }
+
+    fn publish(&mut self, out: &mut Snapshot, filter: &Query) {
+        self.observe(filter);
+        self.dirty = false;
+        if filter.is_empty() {
+            out.ledger = Arc::clone(&self.all);
+            out.packets.extend(self.window.iter().cloned());
+        } else {
+            out.ledger = Arc::clone(&self.filtered);
             out.packets.extend(self.matches.iter().cloned());
         }
         for packet in &out.packets {
@@ -843,6 +887,8 @@ struct FileState {
     time_range: Option<(u64, u64)>,
     time_blocks: Vec<Option<(u64, u64)>>,
     timeline: crate::timeline::Histogram,
+    all: Arc<Ledger>,
+    filtered: Arc<Ledger>,
     matches: Matches,
     scanned: u64,
     offset: u64,
@@ -864,6 +910,8 @@ impl FileState {
             time_range: None,
             time_blocks: Vec::new(),
             timeline: Default::default(),
+            all: Arc::default(),
+            filtered: Arc::default(),
             matches: Matches::default(),
             scanned: 0,
             offset: 0,
@@ -930,6 +978,7 @@ impl FileState {
 
     fn reset_filter(&mut self, filter: &Query) {
         self.matches = Matches::default();
+        self.filtered = Arc::default();
         self.scanned = if filter.is_empty() {
             self.file.len()
         } else {
@@ -1007,19 +1056,23 @@ impl FileState {
         let start = Instant::now();
         if self.scanned < self.file.len() {
             self.file.check_source()?;
+            let ledger = Arc::make_mut(&mut self.filtered);
             while self.scanned < self.file.len() && start.elapsed() < QUANTUM {
                 let id = self.scanned + 1;
                 self.file.visit(id, None, |packet| {
                     if filter.matches(packet) {
                         self.matches.push(id);
+                        ledger.add(packet);
                     }
                     Ok(())
                 })?;
                 self.scanned = id;
             }
         } else if self.file.loading() {
-            let filtered = !filter.is_empty();
+            let all = Arc::make_mut(&mut self.all);
+            let mut filtered = (!filter.is_empty()).then(|| Arc::make_mut(&mut self.filtered));
             self.file.step(|packet| {
+                all.add(packet);
                 self.bytes = self
                     .bytes
                     .saturating_add(u64::from(packet.frame.original_len));
@@ -1031,8 +1084,11 @@ impl FileState {
                     self.time_blocks.push(None);
                 }
                 record_time(&mut self.time_blocks[block], timestamp);
-                if filtered && filter.matches(packet) {
+                if let Some(ledger) = &mut filtered
+                    && filter.matches(packet)
+                {
                     self.matches.push(packet.frame.id);
+                    ledger.add(packet);
                 }
             })?;
             self.scanned = self.file.len();
@@ -1099,6 +1155,11 @@ impl FileState {
 
     fn publish(&mut self, out: &mut Snapshot, filter: &Query) -> io::Result<()> {
         out.total = self.file.len();
+        out.ledger = Arc::clone(if filter.is_empty() {
+            &self.all
+        } else {
+            &self.filtered
+        });
         out.bytes = self.bytes;
         out.time_range = self.time_range;
         out.timeline.clone_from(&self.timeline);
@@ -1144,6 +1205,7 @@ impl FileState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::Report;
     use pktbite::{model::Frame, pcap_io::Recording};
     use std::{
         sync::atomic::AtomicU64,
@@ -1198,6 +1260,63 @@ mod tests {
     }
 
     #[test]
+    fn live_sample_and_filter_survive_raw_eviction_without_counting_twice() {
+        use crate::telemetry::{Availability, SECOND};
+        use pktbite::buffer::PacketBuffer;
+        let mut live = LiveState::default();
+        let mut ring = PacketBuffer::new(90);
+        let mut old = vec![];
+        let query = Query::parse("frame.number >= 11").unwrap();
+        let mut frozen = Snapshot::default();
+        for id in 1..=240 {
+            let packet = Packet {
+                frame: Frame {
+                    id,
+                    original_len: 64,
+                    ts_ns: (id + 100) * SECOND,
+                    ..Frame::default()
+                },
+                ..Packet::default()
+            };
+            ring.push(Arc::new(packet), &mut old);
+            if id % 30 == 0 {
+                live.window.sync_from(&ring.window);
+                live.observe(&query);
+            }
+            if id == 60 {
+                live.publish(&mut frozen, &query);
+            }
+        }
+        let mut snapshot = Snapshot::default();
+        live.publish(&mut snapshot, &query);
+        assert_eq!(snapshot.packets.len(), 90);
+        let report = Report::build(&snapshot.ledger, 300);
+        assert_eq!(report.totals.packets, 230);
+        assert_eq!(report.availability(report.range), Availability::Partial);
+        let earlier = Report::build(&frozen.ledger, 300);
+        assert_eq!(earlier.availability(earlier.range), Availability::Expired);
+        assert_eq!(earlier.totals.packets, 50);
+        let mut clear = Snapshot::default();
+        live.publish(&mut clear, &Query::default());
+        assert_eq!(Report::build(&clear.ledger, 300).totals.packets, 240);
+        // A producer overrun, unlike ordinary raw expiry, loses observations.
+        for id in 241..=350 {
+            let p = Packet {
+                frame: Frame {
+                    id,
+                    ts_ns: (id + 100) * SECOND,
+                    ..Frame::default()
+                },
+                ..Packet::default()
+            };
+            ring.push(Arc::new(p), &mut old);
+        }
+        live.window.sync_from(&ring.window);
+        live.observe(&Query::default());
+        assert!(Report::build(&live.all, 300).partial);
+    }
+
+    #[test]
     fn filtered_offsets_cross_empty_words_and_jump_to_next_match() {
         let mut matches = Matches::default();
         let ids = [2, 64, 65, 193, 206, 1024];
@@ -1244,7 +1363,11 @@ mod tests {
             drop(recording);
 
             let mut file = FileState::new(Offline::open(&path, Vec::new(), LEVEL).unwrap());
-            finish(&mut file, &Query::default());
+            let unfiltered = finish(&mut file, &Query::default());
+            let missing = u64::from(ext == "pcapng");
+            let full = Report::build(&unfiltered.ledger, 60);
+            assert_eq!(full.totals.bytes, (total - missing) * 14);
+            assert_eq!(full.untimed, missing);
             let query = Query::parse("frame.number >= 4").unwrap();
             file.reset_filter(&query);
             let page = finish(&mut file, &query);
@@ -1254,10 +1377,13 @@ mod tests {
             );
             assert_eq!(page.packets.first().unwrap().frame.id, 4);
             assert_eq!(page.packets.len(), PAGE_SIZE);
+            let filtered = Report::build(&page.ledger, 3600);
+            assert_eq!(filtered.totals.packets, total - 3 - missing);
 
             file.navigate(Command::Page(page.packets.len() as u64), &query)
                 .unwrap();
             let next = finish(&mut file, &query);
+            assert!(Arc::ptr_eq(&next.ledger, &page.ledger));
             assert_eq!(
                 next.packets.iter().map(|p| p.frame.id).collect::<Vec<_>>(),
                 [destination, total]
